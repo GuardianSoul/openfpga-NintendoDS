@@ -1,0 +1,94 @@
+name: Game report
+description: How a game runs on the core, and exactly what goes wrong. Reports show on the game list.
+title: "[Report] "
+labels: [compatibility]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Say **what** goes wrong and **where**. "Broken" or "doesn't work" alone can't be fixed and doesn't change the game's status on the [game list](https://guardiansoul.github.io/openfpga-NintendoDS/compatibility.html).
+        The Pocket has no touchscreen, microphone or wireless; those are listed in the README, not here.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      placeholder: Pokémon HeartGold Version
+    validations:
+      required: true
+  - type: input
+    id: code
+    attributes:
+      label: Game code
+      description: Four characters on the cartridge label (NTR-IPKE-USA → IPKE), or in your ROM manager.
+      placeholder: IPKE
+  - type: dropdown
+    id: region
+    attributes:
+      label: Region
+      options:
+        - USA
+        - Europe
+        - Japan
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Core version
+      description: Shown in the Pocket's core list, e.g. 0.5.4.
+      placeholder: 0.5.4
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - Playable (played into normal gameplay, no problems seen)
+        - Minor issues (playable with small glitches, sound or speed problems)
+        - Major issues (crashes, hangs or too broken to play)
+        - Boots (reaches the title or first scenes; not played further)
+        - Doesn't boot (black or white screen, or a hang before the title)
+    validations:
+      required: true
+  - type: dropdown
+    id: kinds
+    attributes:
+      label: What kind of problem
+      description: Tick every kind you saw. For a game that plays fine, tick the last one.
+      multiple: true
+      options:
+        - Graphics glitches or lines
+        - Slowdown or low frame rate
+        - Sound or music
+        - Crash or freeze
+        - Saving or loading a save
+        - Controls or touch
+        - Doesn't start (black or white screen)
+        - Something else
+        - "Nothing: it plays fine"
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where in the game
+      description: The level, scene, menu or moment where it happens, so it can be found again. For a game that plays fine, how far you played.
+      placeholder: "Mario Kart DS, Shroom Ridge, the last corner with many karts"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What goes wrong
+      description: What you see or hear, how often, and whether it happens every time. A photo or short video helps.
+      placeholder: "A black line flashes across the top screen for one frame each lap; the race keeps full speed."
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Core settings you changed
+      description: Optional. Screen layout, touch mode or anything else you set in Core Settings.
+      placeholder: "Screen Layout: Top Only"

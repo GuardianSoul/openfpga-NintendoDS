@@ -1,0 +1,535 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nintendo DS Game List</title>
+<meta name="description" content="How games run on the Nintendo DS core for Analogue Pocket, and what goes wrong in each, from tests and players' reports.">
+<link rel="stylesheet" href="site.css">
+<script>try { const t = localStorage.getItem('nds-theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .row select { flex: 1 1 0; }
+  .search input { flex: 1 1 0; }
+  .toolbar { position: sticky; top: 52px; z-index: 5; margin: 0 -20px 4px; padding: 10px 20px 2px;
+             background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  .toolbar .row { margin-bottom: 8px; }
+  .toolbar::after { content: ""; position: absolute; left: 20px; right: 20px; top: 100%; height: 14px; pointer-events: none;
+                    border-top: 1px solid var(--line); background: linear-gradient(rgb(15 50 90 / 12%), transparent);
+                    opacity: 0; transition: opacity 0.2s; }
+  .toolbar.stuck::after { opacity: 1; }
+  ul.plain { list-style: none; margin: 0; padding: 0; }
+  #matches li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 16px; }
+  #matches li:nth-child(even), #list details:nth-child(even) { background: var(--alt); }
+  .more { margin: 18px 0 8px; font-weight: 700; }
+  #list:empty + .more { margin-top: 4px; }
+  .code { font: 12px/1.4 var(--mono); color: var(--muted); }
+  #list details { padding: 0 16px; scroll-margin-top: 180px; }
+  #matches li + li, #list details + details { border-top: 1px solid var(--line); }
+  summary { display: flex; gap: 12px; align-items: center; padding: 11px 0; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary .name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 750; }
+  summary .name .muted { display: block; font-weight: 500; font-size: 0.82rem; }
+  details[open] > summary { border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+  #list details[open] { padding-bottom: 8px; background: var(--surface); box-shadow: inset 3px 0 0 var(--accent); }
+  #list summary:hover { color: var(--accent); }
+  #list details:hover:not([open]) { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+  .badge { display: inline-block; font-size: 0.8rem; font-weight: 800; white-space: nowrap; padding: 3px 10px; border-radius: 999px;
+           color: #fff; background: var(--c, var(--muted)); }
+  .badge.s-playable { --c: var(--ok); } .badge.s-minor { --c: var(--warn); } .badge.s-major, .badge.s-none { --c: var(--bad); }
+  .badge.s-boots { --c: var(--boots); } .badge.s-unknown { --c: var(--faint); }
+  :root[data-theme="dark"] .badge { color: var(--c); background: color-mix(in srgb, var(--c) 18%, transparent); }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .badge { color: var(--c); background: color-mix(in srgb, var(--c) 18%, transparent); } }
+  .reports { margin: 0 0 12px; }
+  .reports li { margin: 0 0 12px; }
+  .reports li.vague { opacity: 0.75; }
+  /* What goes wrong: the kinds of problem, where, and what is seen or heard. */
+  .kind { display: inline-block; font-size: 0.72rem; font-weight: 750; line-height: 1.55; padding: 0 8px; border-radius: 999px; white-space: nowrap;
+          color: var(--k); background: color-mix(in srgb, var(--k) 12%, transparent); border: 1px solid color-mix(in srgb, var(--k) 35%, transparent); }
+  .k-graphics { --k: #8b5cf6; } .k-slowdown { --k: #d9730d; } .k-audio { --k: #0f9e8e; } .k-crash { --k: #d64545; }
+  .k-save { --k: #a06a2c; } .k-controls { --k: #1588dc; } .k-boot { --k: #b03060; } .k-other { --k: #6b7785; }
+  .problem { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: var(--alt); border: 1px solid var(--line); }
+  .problem p { margin: 0; }
+  .notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .levels li { display: grid; grid-template-columns: 8.5rem 1fr; gap: 12px; align-items: baseline; padding: 6px 0; }
+  .levels .badge { justify-self: start; }
+  #summary { margin: 4px 0 10px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 10px; margin-top: 24px; }
+  .stats:empty { display: none; }
+  .stat { padding: 12px 14px; border-radius: 10px; background: rgb(255 255 255 / 12%); border: 1px solid rgb(255 255 255 / 20%);
+          backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: var(--hero-text); }
+  .stat b { display: block; font-size: 1.6rem; line-height: 1.1; color: var(--c, var(--hero-text)); }
+  .stat span { font-size: 0.8rem; color: var(--hero-muted); display: inline-flex; align-items: center; gap: 6px; }
+  .stats .votes { grid-column: 1 / -1; margin: -2px 0 0; font-size: 0.8rem; color: var(--hero-muted); }
+  .stat span::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--c, #fff); }
+  .bar { grid-column: 1 / -1; display: flex; height: 8px; border-radius: 2px; overflow: hidden; background: rgb(255 255 255 / 15%); }
+  .bar i { display: block; background: var(--c); }
+  .stat.s-playable, .bar .s-playable { --c: #6ee79a; } .stat.s-minor, .bar .s-minor { --c: #ffd166; }
+  .stat.s-major, .bar .s-major, .stat.s-none, .bar .s-none { --c: #ff8a80; } .stat.s-boots, .bar .s-boots { --c: #c3c6ff; }
+  @media (max-width: 560px) {
+    .row select { flex: 1 1 40%; min-width: 0; }
+    .toolbar { margin: 0 -16px 4px; padding: 8px 16px 0; }
+    .toolbar::after { left: 0; right: 0; }
+    #list details { scroll-margin-top: 230px; }
+    .levels li { grid-template-columns: 1fr; gap: 2px; padding: 8px 0; }
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+  .chip { height: 34px; padding: 0 13px; font-size: 0.86rem; font-weight: 700; border-radius: 999px; color: var(--c);
+          background: var(--surface); border: 1.5px solid color-mix(in srgb, currentColor 55%, transparent); }
+  .chip.s-playable { --c: var(--ok); } .chip.s-minor { --c: var(--warn); } .chip.s-major, .chip.s-none { --c: var(--bad); } .chip.s-boots { --c: var(--boots); }
+  .chip:hover:not(:disabled) { opacity: 1; border-color: currentColor; }
+  .chip[aria-pressed="true"] { background: currentColor; border-color: currentColor; }
+  .chip[aria-pressed="true"] span { color: var(--surface); }
+  .vote-title { margin: 0; font-weight: 700; }
+  .vote-note { margin-top: -2px; }
+  .open { height: 32px; padding: 0 14px; font-size: 0.86rem; }
+  .add-note { margin: 0 0 14px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--alt); }
+  .add-note p { margin: 0 0 6px; font-weight: 700; font-size: 0.92rem; }
+  .add-note .hows { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 10px; font-size: 0.9rem; }
+  .add-note .hows label { display: inline-flex; align-items: center; gap: 6px; }
+  .add-note input[type="radio"] { height: 16px; width: 16px; accent-color: var(--accent); }
+  .add-note input[type="text"] { width: 100%; height: 38px; margin: 0 0 10px; }
+  .add-note textarea { font: inherit; width: 100%; min-height: 64px; padding: 8px 10px; border-radius: 10px; resize: vertical;
+                       border: 1px solid var(--line); background: var(--field); color: var(--text); margin: 0 0 8px; }
+  .add-note textarea:focus { outline: none; border-color: var(--accent); }
+  .add-note .row { display: flex; align-items: center; gap: 10px; margin: 0; }
+  .add-note button { height: 32px; padding: 0 14px; font-size: 0.86rem; }
+  .add-note button.plain { background: transparent; color: var(--muted); }
+  .add-note .need { color: var(--bad); font-weight: 700; }
+  .kind-picks { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+  .kind-picks label { cursor: pointer; position: relative; }
+  .kind-picks input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .kind-picks .kind { font-size: 0.82rem; padding: 3px 11px; }
+  .kind-picks input:checked + .kind { color: #fff; background: var(--k); border-color: var(--k); }
+  .kind-picks input:focus-visible + .kind { outline: 2px solid var(--link); outline-offset: 2px; }
+  .player-notes { margin: 4px 0 14px; }
+  .pn-title { margin: 0 0 6px; font-weight: 700; font-size: 0.92rem; }
+  .facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+  .fact { font-size: 0.8rem; padding: 2px 10px; border-radius: 999px; background: var(--alt); border: 1px solid var(--line); color: var(--muted); }
+  .fact b { color: var(--text); margin-left: 2px; }
+  .player-notes li { margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: var(--alt); border: 1px solid var(--line); }
+  .player-notes li p { margin: 0 0 4px; line-height: 1.5; overflow-wrap: anywhere; }
+  .player-notes .meta { font-size: 0.78rem; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; }
+  .player-notes .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--c); margin-right: 4px; }
+  .dot.s-playable { --c: var(--ok); } .dot.s-minor { --c: var(--warn); } .dot.s-major, .dot.s-none { --c: var(--bad); } .dot.s-boots { --c: var(--boots); }
+  .where-line { margin: 0 0 2px; font-weight: 700; }
+  .where-line span { font: 700 10.5px/1 var(--mono); letter-spacing: 0.12em; color: var(--accent); margin-right: 6px; }
+  .kinds { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 4px; }
+  summary .kinds { margin: 3px 0 0; }
+  .theme { width: 34px; height: 34px; padding: 0; justify-content: center; background: rgb(255 255 255 / 14%); color: var(--hero-text); font-size: 1rem; }
+</style>
+</head>
+<body>
+<header class="top"><nav>
+  <a class="brand" href="https://github.com/GuardianSoul/openfpga-NintendoDS">Nintendo DS core</a>
+  <a class="tab" href="compatibility.html" aria-current="page">Game list</a>
+  <a class="tab" href="https://github.com/GuardianSoul/openfpga-NintendoDS#setup">Setup</a>
+  <button id="theme" class="theme" type="button" aria-label="Light or dark" title="Light or dark">◐</button>
+</nav></header>
+<header class="hero"><div class="wrap">
+  <p class="kicker">NINTENDO DS · ANALOGUE POCKET</p>
+  <h1>Nintendo DS game list</h1>
+  <p class="lead">How games run on the Nintendo DS core for Analogue Pocket, voted by players.</p>
+  <div id="stats" class="stats" aria-hidden="true"></div>
+</div></header>
+<main>
+
+  <section class="panel">
+    <h2>Games</h2>
+    <p class="muted" id="find-note">Vote how your games run; below Playable, say what goes wrong and where. Missing a game? Search for it to add it.</p>
+    <div class="toolbar">
+      <div class="row search">
+        <input id="filter" type="search" placeholder="Find or add a game by name or game code" autocomplete="off" aria-label="Find a game">
+      </div>
+      <div class="row">
+        <select id="core" aria-label="Core version"><option value="">Any core</option></select>
+        <select id="status" aria-label="Status"><option value="">Any status</option></select>
+        <select id="kind" aria-label="Problem"><option value="">Any problem</option></select>
+        <select id="region" aria-label="Region">
+          <option value="">Any region</option><option>USA</option><option>Europe</option><option>Japan</option><option>Other</option>
+        </select>
+        <select id="sort" aria-label="Sort">
+          <option value="name">Sort: name</option><option value="best">Sort: runs best</option>
+          <option value="worst">Sort: runs worst</option><option value="votes">Sort: most votes</option>
+          <option value="recent">Sort: newest vote</option>
+        </select>
+      </div>
+    </div>
+    <p id="summary" class="muted">Loading…</p>
+    <div id="list" class="card bleed"></div>
+    <p id="more-title" class="more hidden">Not in the list yet</p>
+    <ul id="matches" class="plain card bleed"></ul>
+  </section>
+
+  <section class="panel">
+    <h2>Status levels</h2>
+    <ul class="plain levels">
+      <li><span class="badge s-playable">Playable</span> Played into normal gameplay with no problems seen</li>
+      <li><span class="badge s-minor">Minor issues</span> Playable with small graphics or sound glitches</li>
+      <li><span class="badge s-major">Major issues</span> Starts, but crashes, hangs or is too broken to play</li>
+      <li><span class="badge s-boots">Boots</span> Reaches the title or the first scenes; not played further</li>
+      <li><span class="badge s-none">Doesn't boot</span> Black or white screen, or a hang before the title</li>
+    </ul>
+    <p class="muted" style="margin-top:12px">A vote or report below Playable says what goes wrong (graphics, slowdown, sound,
+      crash, saves, controls…), where in the game it happens and what you see or hear. The Pocket has no touchscreen, microphone or wireless; see the
+      <a href="https://github.com/GuardianSoul/openfpga-NintendoDS#pocket-limitations">README</a>.</p>
+  </section>
+
+  <footer class="muted">Part of the Nintendo DS core for Analogue Pocket:
+    <a href="https://github.com/GuardianSoul/openfpga-NintendoDS">source and README</a>. Game names and codes come from
+    <a href="https://github.com/libretro/libretro-database">libretro-database</a>
+    (<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>), which builds on No-Intro.</footer>
+</main>
+<script src="compat.js?v=2"></script>
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const CACHE = 'nds-compat-issues', CACHE_MS = 10 * 60 * 1000;
+  const CLASSES = { 'Playable': 's-playable', 'Minor issues': 's-minor', 'Major issues': 's-major',
+                    'Boots': 's-boots', "Doesn't boot": 's-none' };
+  const voting = Boolean(Compat.VOTES);
+  let games = null, entries = [], data = { issues: [], seeds: [], versions: null }, votes = {}, mine = {}, latest = {},
+      playerNotes = {}, myNotes = {};
+  const opened = new Set();    // entries the reader has open, kept open across redraws
+  const notes = new Map();     // a vote's outcome, shown under that game's buttons
+  const drafts = new Map();    // a note being typed, kept while the list redraws
+  const ownNote = new Map();   // the note this visitor just saved, shown in the list until a reload
+  const pending = new Map();   // game key → a status below Playable picked but not sent until it says what goes wrong
+  const PLACES = [['handheld', 'Handheld'], ['dock', 'Dock'], ['both', 'Both']];
+  const PLACEHOLDERS = { where: 'For example: Mario Kart DS, Shroom Ridge, the last corner', far: 'For example: the title screen and the first town',
+                         what: 'For example: a black line flashes across the top screen for one frame; the music slows down in battles' };
+
+  const version = () => data.versions?.[0] || '';   // votes count for the latest release
+  for (const s of Compat.STATUSES) $('status').append(new Option(s, s));
+  for (const [k, , short] of Compat.KINDS) if (k !== 'none') $('kind').append(new Option(short, k));
+  if (!voting) $('find-note').textContent = 'How games run on the latest core.';
+
+  const escape = (text) => { const span = document.createElement('span'); span.textContent = text; return span.innerHTML; };
+  const badge = (s) => `<span class="badge ${CLASSES[s] || 's-unknown'}">${escape(s || 'No votes yet')}</span>`;
+  const kindTags = (kinds) => (kinds || []).filter((k) => k !== 'none').length ? `<span class="kinds">${kinds.filter((k) => k !== 'none')
+    .map((k) => `<span class="kind k-${escape(k)}">${escape(Compat.kindLabel(k))}</span>`).join('')}</span>` : '';
+  const whereLine = (text, label = 'WHERE') => (text ? `<p class="where-line"><span>${label}</span>${escape(text)}</p>` : '');
+  const id = (key) => 'game-' + key.replace(/[^a-z0-9]/gi, '-');
+
+  // Light, dark or the system's choice, remembered on this browser only (applied early in <head>).
+  const themes = ['', 'light', 'dark'];
+  $('theme').addEventListener('click', () => {
+    const next = themes[(themes.indexOf(document.documentElement.dataset.theme || '') + 1) % themes.length];
+    if (next) document.documentElement.dataset.theme = next; else delete document.documentElement.dataset.theme;
+    try { localStorage.setItem('nds-theme', next); } catch (e) {}
+  });
+
+  function cached() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CACHE));
+      return saved && Date.now() - saved.at < CACHE_MS ? saved.issues : null;
+    } catch (e) { return null; }
+  }
+
+  async function issues() {
+    const hit = cached();
+    if (hit) return hit;
+    const fresh = await Compat.fetchIssues();
+    try { localStorage.setItem(CACHE, JSON.stringify({ at: Date.now(), issues: fresh })); } catch (e) {}
+    return fresh;
+  }
+
+  function rebuild() {
+    entries = Compat.build(data.issues, data.seeds, games, data.versions, votes, $('core').value);
+    showList();
+  }
+
+  // Games from the full game list that match the filter but aren't in the list yet.
+  function showMatches() {
+    const query = $('filter').value.trim(), listed = new Set(entries.map((e) => e.key));
+    const found = query.length < 2 || $('status').value || $('kind').value ? [] :
+      Compat.search(games, query, $('region').value, 20).filter((g) => !listed.has(g.key)).slice(0, 10);
+    $('more-title').classList.toggle('hidden', !found.length);
+    $('matches').innerHTML = found.map((g) => `<li><span>${escape(g.name)} <span class="muted">(${escape(g.region)})</span><br>` +
+      `<span class="code">${escape(g.serials.slice(0, 4).join(', '))}${g.serials.length > 4 ? ', …' : ''}</span></span>` +
+      `<button class="open" data-key="${escape(g.key)}">${voting ? 'Vote' : 'Show'}</button></li>`).join('');
+  }
+
+  // Opens a game's entry, adding an empty one if nobody has voted on it yet.
+  function openGame(key) {
+    if (!entries.some((e) => e.key === key)) {
+      const game = games?.byKey.get(key);
+      if (!game) return;
+      const entry = Compat.entryFor(game);
+      // The same game's entry without a region gives way to this one.
+      const old = entries.findIndex((e) => !e.region && Compat.nameKey(e.name) === Compat.nameKey(game.name));
+      if (old >= 0) entry.reports = entries[old].reports;
+      if (old >= 0) entries.splice(old, 1);
+      entries.push(Compat.decide(entry, votes, data.versions, $('core').value));
+    }
+    opened.add(key);
+    $('filter').value = ''; $('status').value = ''; $('region').value = ''; $('kind').value = '';
+    if ($('core').value) { $('core').value = ''; rebuild(); } else showList();
+    document.getElementById(id(key))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function voteBlock(e) {
+    if (!voting) return '';
+    if (!e.key) {
+      const n = Compat.nameKey(e.name);
+      const picks = Compat.REGIONS.filter((r) => games?.byKey.has(`${n}|${r}`))
+        .map((r) => `<button class="open" data-key="${escape(`${n}|${r}`)}">${escape(r)}</button>`).join(' ');
+      return picks ? `<p class="muted">Which version do you have? ${picks}</p>` : '';
+    }
+    const v = version();
+    if (!data.versions?.length) return '<p class="muted">Voting is unavailable right now; try again later.</p>';
+    const counts = votes[`${e.key}|${v}`] || {}, chosen = mine[`${e.key}|${v}`], picked = pending.get(e.key);
+    const shown = picked || chosen;
+    const note = notes.get(e.key) || (picked ? 'Say what goes wrong to send your vote.'
+      : chosen ? 'Your vote is in. Tap it again to take it back.' : 'Tap how it runs for you.');
+    return `<p class="vote-title">How does it run on the latest core (${escape(v)})?</p>` +
+      `<div class="chips">` + Compat.STATUSES.map((s) => `<button class="chip ${CLASSES[s]}" data-key="${escape(e.key)}" ` +
+        `data-status="${escape(s)}" aria-pressed="${shown === s}"><span>${escape(s)}${counts[s] ? ' · ' + counts[s] : ''}</span></button>`).join('') +
+      `</div><p class="muted vote-note">${note}</p>` + (shown ? noteForm(e, v, shown, Boolean(picked)) : '') + playerNotesBlock(e);
+  }
+
+  // With a vote: where it was played. Below Playable the vote must also say what
+  // goes wrong, where and what happens; sending: the vote waits on this form and goes out with it.
+  function noteForm(e, v, chosen, sending) {
+    const k = `${e.key}|${v}`, own = myNotes[k] || {}, draft = drafts.get(k) || own;
+    const radios = (list, name, picked) => list.map(([value, label]) => `<label><input type="radio" name="${name}-${escape(k)}" ` +
+      `data-field="${name}" value="${value}"${picked === value ? ' checked' : ''}>${escape(label)}</label>`).join('');
+    const need = Compat.EXPLAINED[chosen] || [];
+    const kinds = need.includes('kinds') ? `<p>What goes wrong? <span class="muted">Pick all that apply.</span></p><div class="kind-picks">` +
+      Compat.KINDS.filter(([id]) => id !== 'none').map(([id, , short]) => `<label><input type="checkbox" data-field="kinds" value="${id}"` +
+        `${(draft.kinds || []).includes(id) ? ' checked' : ''}><span class="kind k-${id}">${escape(short)}</span></label>`).join('') + '</div>' : '';
+    const problem = need.length ? kinds +
+      `<p>${chosen === 'Boots' ? 'How far did you get?' : 'Where in the game?'}</p><input type="text" name="scene" maxlength="120" ` +
+      `placeholder="${escape(chosen === 'Boots' ? PLACEHOLDERS.far : PLACEHOLDERS.where)}" value="${escape(draft.scene || '')}">` +
+      `<p>What do you see or hear?</p><textarea name="text" maxlength="280" placeholder="${escape(PLACEHOLDERS.what)}">` +
+      `${escape(draft.text || '')}</textarea>` : '';
+    const label = sending ? 'Send vote' : own.place || own.text || own.scene ? 'Update note' : 'Add note';
+    return `<form class="add-note" data-key="${escape(e.key)}" data-status="${escape(chosen)}"${sending ? ' data-sending="1"' : ''}>` + problem +
+      `<p>Where did you play?</p><div class="hows">${radios(PLACES, 'place', draft.place)}</div>` +
+      `<div class="row"><button type="submit">${label}</button>${sending ? '<button type="button" class="plain cancel">Cancel</button>' : ''}` +
+      `<span class="muted note-state">${notes.get(`note|${k}`) || ''}</span></div></form>`;
+  }
+
+  // Players' notes for the latest core, and for the version the status comes from if that's older.
+  function playerNotesBlock(e) {
+    const versions = [...new Set([version(), e.version].filter(Boolean))];
+    const all = versions.flatMap((v) => (playerNotes[`${e.key}|${v}`] || []).map((n) => ({ ...n, version: v })));
+    if (!all.length) return '';
+    const short = { handheld: 'Handheld', dock: 'Dock', both: 'Handheld + Dock' };
+    const facts = PLACES.map(([value]) => [value, all.filter((n) => n.place === value).length])
+      .filter(([, n]) => n).map(([value, n]) => `<span class="fact">${escape(short[value])} <b>${n}</b></span>`).join('');
+    const day = (at) => new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    const items = all.filter((n) => n.text || n.scene).slice(0, 10).map((n) => {
+      const meta = [`<span class="dot ${CLASSES[n.status] || 's-unknown'}"></span>${escape(n.status)}`,
+        ...(n.place ? [escape(short[n.place])] : []), ...(n.version !== version() ? [`core ${escape(n.version)}`] : []), day(n.at)].join(' · ');
+      return `<li>${kindTags(n.kinds)}${whereLine(n.scene)}${n.text ? `<p>${escape(n.text)}</p>` : ''}<div class="meta">${meta}</div></li>`;
+    }).join('');
+    return `<div class="player-notes"><p class="pn-title">What players report</p>` +
+      (facts ? `<div class="facts">${facts}</div>` : '') + (items ? `<ul class="plain">${items}</ul>` : '') + '</div>';
+  }
+
+  // The note form's fields.
+  function readForm(form) {
+    return { place: form.querySelector('input[data-field="place"]:checked')?.value || '',
+             kinds: [...form.querySelectorAll('input[data-field="kinds"]:checked')].map((i) => i.value),
+             scene: (form.elements.scene?.value || '').trim(), text: (form.elements.text?.value || '').trim() };
+  }
+
+  async function saveNote(form) {
+    const key = form.dataset.key, v = version(), k = `${key}|${v}`, note = readForm(form);
+    const gap = Compat.missing(form.dataset.status, note);
+    if (gap) {
+      drafts.set(k, note);
+      notes.set(`note|${k}`, `<span class="need">${escape(gap)}</span>`);
+      return showList();
+    }
+    if (form.dataset.sending) return castVote(key, form.dataset.status, note);
+    const button = form.querySelector('button');
+    button.disabled = true;
+    try {
+      await Compat.sendNote(key, v, note);
+      remember(k, mine[k], note);
+      notes.set(`note|${k}`, Object.values(note).some((x) => x.length) ? 'Thanks, your note is saved.' : 'Your note is removed.');
+    } catch (error) {
+      notes.set(`note|${k}`, `<span class="warn">Your note wasn’t saved: ${escape(error.message.replace(/\.$/, ''))}.</span>`);
+    }
+    showList();
+  }
+
+  // Shows this visitor's note in the list at once, until a reload.
+  function remember(k, status, note) {
+    const said = Object.values(note).some((x) => x.length);
+    if (said) myNotes[k] = note; else delete myNotes[k];
+    const list = (playerNotes[k] || []).filter((n) => n !== ownNote.get(k));
+    const entry = { status, ...note, text: note.text.replace(/\s+/g, ' '), at: Date.now() };
+    if (said) { list.unshift(entry); ownNote.set(k, entry); } else ownNote.delete(k);
+    playerNotes[k] = list;
+    drafts.delete(k);
+  }
+
+  // One report from GitHub or the maintainer's tests, with each problem it describes.
+  function reportItem(r) {
+    const source = r.url ? `<a href="${escape(r.url)}" target="_blank" rel="noopener">#${r.number}</a>` : escape(r.tested || '');
+    const meta = [source, r.version ? 'core ' + escape(r.version) : '', escape(r.date || ''),
+                  r.serial ? `<span class="code">${escape(r.serial)}</span>` : ''].filter(Boolean).join(' · ');
+    const head = `${r.resolved ? '<span class="badge s-playable">Fixed</span>' : badge(r.status)} <span class="muted">${meta}</span>`;
+    if (r.vague) return `<li class="vague">${head}<p class="muted">This report doesn’t say what goes wrong and where, so it doesn’t count.</p></li>`;
+    const problems = r.problems.filter((p) => p.text || p.where).map((p) => {
+      const text = p.text.length > 500 ? p.text.slice(0, 500) + '…' : p.text;
+      return `<div class="problem">${kindTags(p.kinds)}${whereLine(p.where)}${text ? `<p class="notes">${escape(text)}</p>` : ''}</div>`;
+    }).join('');
+    return `<li>${head}${problems}${r.settings ? `<p class="muted">Settings: ${escape(r.settings)}</p>` : ''}</li>`;
+  }
+
+  function showList() {
+    const words = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean), status = $('status').value;
+    const region = $('region').value, sort = $('sort').value, core = $('core').value, kind = $('kind').value;
+    const rank = (e) => (e.status ? Compat.STATUSES.indexOf(e.status) : Compat.STATUSES.length);
+    const count = (e) => Object.values(votes[`${e.key}|${e.version}`] || {}).reduce((a, b) => a + b, 0);
+    const voted = (e) => Object.values(votes[`${e.key}|${core}`] || {}).some((n) => n > 0)
+      || e.reports.some((r) => !r.vague && r.status && !Compat.compareVersions(r.rank, core));
+    // What goes wrong in a game: the kinds its reports and players' notes name on the version its status comes from.
+    const kindsOf = (e) => Compat.sortKinds([...(e.kinds || []), ...(playerNotes[`${e.key}|${e.version}`] || [])
+      .filter((n) => n.status !== 'Playable').flatMap((n) => n.kinds || [])]);
+    // The game's newest vote or report, on the picked version or any.
+    const newest = (e) => Math.max(0, ...Object.entries(latest)
+      .filter(([k]) => e.key && (core ? k === `${e.key}|${core}` : k.startsWith(e.key + '|'))).map(([, at]) => Number(at) || 0),
+      ...e.reports.map((r) => Date.parse(r.date) || 0));
+    const order = { best: (a, b) => rank(a) - rank(b), worst: (a, b) => (!a.status - !b.status) || rank(b) - rank(a),
+                    votes: (a, b) => count(b) - count(a), recent: (a, b) => newest(b) - newest(a) }[sort];
+    const shown = entries.filter((e) => opened.has(e.key) || ((!core || voted(e)) && (!status || e.status === status)
+      && (!region || e.region === region) && (!kind || kindsOf(e).includes(kind)) &&
+      words.every((w) => (e.name + ' ' + e.serials.join(' ') + ' ' + e.region).toLowerCase().includes(w))))
+      .sort((a, b) => (order ? order(a, b) : 0) || a.sortName.localeCompare(b.sortName) || a.region.localeCompare(b.region));
+    $('list').innerHTML = shown.map((e) => {
+      // Reports, newest first: players' GitHub reports and the maintainer's tests.
+      const reports = e.reports.slice(0, 10).map(reportItem).join('');
+      const total = Object.values(votes[`${e.key}|${e.version}`] || {}).reduce((a, b) => a + b, 0);
+      return `<details id="${id(e.key || e.name)}" data-key="${escape(e.key)}"${opened.has(e.key) ? ' open' : ''}>` +
+        `<summary><span class="name">${escape(e.name)} <span class="muted">${escape(e.region)}` +
+        `${e.version && e.version !== version() && !core ? (e.region ? ' · ' : '') + 'on core ' + escape(e.version) : ''}${total ? ' · ' + total + (total === 1 ? ' vote' : ' votes') : ''}` +
+        `</span>${kindTags(kindsOf(e))}</span>${badge(e.status)}</summary>` + voteBlock(e) +
+        (reports ? `<ul class="reports plain">${reports}</ul>` : '') +
+        `<p class="muted">Something specific wrong? <a href="${escape(Compat.reportUrl(e, version()))}" target="_blank" rel="noopener">` +
+        `Report a problem on GitHub</a> (account needed).</p></details>`;
+    }).join('');
+    const rated = core ? entries.filter(voted) : entries;
+    const counts = Compat.STATUSES.map((s) => [s, rated.filter((e) => e.status === s).length]).filter(([, n]) => n);
+    const allVotes = Object.values(votes).reduce((sum, v) => sum + Object.values(v).reduce((a, b) => a + b, 0), 0);
+    const voteCount = Object.entries(votes).filter(([k]) => k.endsWith(`|${version()}`))
+      .reduce((sum, [, v]) => sum + Object.values(v).reduce((a, b) => a + b, 0), 0);
+    $('stats').innerHTML = `<div class="stat"><b>${rated.length}</b><span>games</span></div>` +
+      counts.map(([s, n]) => `<div class="stat ${CLASSES[s]}"><b>${n}</b><span>${escape(s)}</span></div>`).join('') +
+      `<div class="bar">${counts.map(([s, n]) => `<i class="${CLASSES[s]}" style="flex:${n}"></i>`).join('')}</div>` +
+      (voting && allVotes ? `<p class="votes">${voteCount} ${voteCount === 1 ? 'vote' : 'votes'} on the latest core, ${allVotes} in total</p>` : '');
+    $('summary').innerHTML = `${rated.length} games${core ? ' rated on core ' + escape(core) : ''}` + (counts.length ? ': ' + counts.map(([s, n]) => `${n} ${escape(s.toLowerCase())}`).join(', ') : '') +
+      (shown.length < rated.length ? `. Showing ${shown.length}.` : '.') + ($('summary').dataset.note || '') +
+      (words.length && !shown.length && games && !Compat.search(games, $('filter').value, $('region').value, 1).length ? ' No game matches that name.' : '');
+    showMatches();
+  }
+
+  // A tap on a status. Below Playable the vote waits until the form says what goes wrong.
+  function tapStatus(button) {
+    const key = button.dataset.key, k = `${key}|${version()}`, status = button.dataset.status;
+    if (pending.get(key) === status) { pending.delete(key); notes.delete(key); return showList(); }
+    if (mine[k] === status) return castVote(key, '');   // a second tap withdraws
+    if (Compat.EXPLAINED[status]) { pending.set(key, status); notes.delete(key); return showList(); }
+    pending.delete(key);
+    castVote(key, status);
+  }
+
+  async function castVote(key, status, problem) {
+    const v = version(), k = `${key}|${v}`;
+    for (const chip of document.querySelectorAll(`.chip[data-key="${CSS.escape(key)}"]`)) chip.disabled = true;
+    try {
+      await Compat.sendVote(key, v, status, problem);
+      const counts = (votes[k] = { ...(votes[k] || {}) });
+      if (mine[k]) counts[mine[k]] = Math.max(0, (counts[mine[k]] || 1) - 1);
+      if (status) counts[status] = (counts[status] || 0) + 1;
+      mine[k] = status;
+      pending.delete(key);
+      if (status) latest[k] = Date.now();
+      // A note goes with its vote: it follows a new status and leaves with a withdrawn vote.
+      const said = ownNote.get(k);
+      if (status && said) said.status = status;
+      if (problem) remember(k, status, problem);
+      if (!status) {
+        delete myNotes[k];
+        if (said) playerNotes[k] = (playerNotes[k] || []).filter((n) => n !== said);
+        ownNote.delete(k);
+      }
+      notes.set(key, status ? 'Thanks, your vote is in. Tap it again to take it back.' : 'Your vote is taken back.');
+      rebuild();
+    } catch (error) {
+      notes.set(problem ? `note|${k}` : key, `<span class="warn">Your vote wasn’t saved: ${escape(error.message.replace(/\.$/, ''))}.</span>`);
+      showList();
+    }
+  }
+
+  // The filter bar gets a shadow while it floats over the list.
+  const bar = document.querySelector('.toolbar');
+  const floating = () => bar.classList.toggle('stuck', bar.getBoundingClientRect().top <= parseFloat(getComputedStyle(bar).top) + 0.5
+    && $('list').getBoundingClientRect().top < bar.getBoundingClientRect().bottom);
+  addEventListener('scroll', floating, { passive: true });
+  addEventListener('resize', floating);
+  $('matches').addEventListener('click', (event) => {
+    const button = event.target.closest('button.open');
+    if (button) openGame(button.dataset.key);
+  });
+  $('list').addEventListener('click', (event) => {
+    const chip = event.target.closest('button.chip'), pick = event.target.closest('button.open');
+    if (chip) tapStatus(chip);
+    if (pick) openGame(pick.dataset.key);
+    if (event.target.closest('button.cancel')) {
+      const key = event.target.closest('form').dataset.key;
+      pending.delete(key); drafts.delete(`${key}|${version()}`); showList();
+    }
+  });
+  $('list').addEventListener('submit', (event) => {
+    const form = event.target.closest('form.add-note');
+    if (!form) return;
+    event.preventDefault();
+    saveNote(form);
+  });
+  // Keep what's typed or picked if the list redraws before it's saved.
+  $('list').addEventListener('input', (event) => {
+    const form = event.target.closest('form.add-note');
+    if (form) drafts.set(`${form.dataset.key}|${version()}`, readForm(form));
+  });
+  $('list').addEventListener('toggle', (event) => {
+    const key = event.target.dataset?.key;
+    if (key) event.target.open ? opened.add(key) : opened.delete(key);
+  }, true);
+  for (const name of ['status', 'region', 'sort', 'kind']) $(name).addEventListener('change', showList);
+  $('filter').addEventListener('input', showList);
+  $('core').addEventListener('change', rebuild);
+
+  (async () => {
+    const [gameText, seeds, versions, reports, counts, own, times, saidNotes, ownNotes] = await Promise.all([
+      fetch('games.tsv').then((r) => (r.ok ? r.text() : '')).catch(() => ''),
+      fetch('compatibility.json').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+      Compat.fetchVersions().catch(() => null),
+      issues().catch(() => []),
+      voting ? Compat.fetchVotes().catch(() => { $('summary').dataset.note = ' <span class="warn">Votes couldn’t be loaded; try again later.</span>'; return {}; }) : {},
+      voting ? Compat.fetchMine().catch(() => ({})) : {},
+      voting ? Compat.fetchLatest().catch(() => ({})) : {},
+      voting ? Compat.fetchNotes().catch(() => ({})) : {},
+      voting ? Compat.fetchMyNotes().catch(() => ({})) : {},
+    ]);
+    games = gameText ? Compat.loadGames(gameText) : null;
+    data = { issues: reports, seeds, versions };
+    for (const v of versions || []) $('core').append(new Option(`Core ${v}`, v));
+    votes = counts; mine = own; latest = times; playerNotes = saidNotes; myNotes = ownNotes;
+    // Find this visitor's own note in the list, so changing it replaces it there.
+    for (const [k, said] of Object.entries(myNotes)) {
+      const found = (playerNotes[k] || []).find((n) => n.place === said.place && n.text === said.text && n.scene === said.scene);
+      if (found) ownNote.set(k, found);
+    }
+    rebuild();
+  })();
+})();
+</script>
+</body>
+</html>

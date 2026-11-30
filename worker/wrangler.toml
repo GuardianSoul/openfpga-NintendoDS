@@ -1,0 +1,9 @@
+name = "nintendo-ds-game-list"
+main = "vote.js"
+compatibility_date = "2026-10-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nintendo-ds-game-list"
+# The id `npx wrangler d1 create nintendo-ds-game-list` prints.
+database_id = "06946bb3-cf6d-43df-803b-0fdc4b54e16c"

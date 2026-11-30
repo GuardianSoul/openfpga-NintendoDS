@@ -22,3 +22,5 @@ firmware.bin
 *.ndz
 *.rbf
 *.sof
+# Cloudflare wrangler state of the game list vote service (worker/)
+.wrangler/

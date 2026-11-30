@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: MIT */
+/* The game list's look. It follows the PlayStation core's game list, in the
+   DS's colours: the system menu's blue and its grid of squares in the header,
+   rounded type, light (Polar White) and dark (Onyx). */
+:root {
+  --grid: rgb(30 70 110 / 7%); --bg: #eaf0f5; --surface: #ffffff; --text: #0f1a26; --muted: #48586a; --faint: #8b99a8; --line: #d2dce6; --alt: #f0f5f9;
+  --hero: #0f6fc0; --hero-2: #2ba3ec; --hero-text: #ffffff; --hero-muted: #d7ecfb;
+  --field: #ffffff; --accent: #1588dc; --accent-text: #ffffff; --link: #0f72c4;
+  --shadow: 0 1px 2px rgb(15 50 90 / 8%), 0 8px 24px rgb(15 50 90 / 8%);
+  --ok: #1a7f37; --warn: #b25e00; --bad: #c62828; --boots: #5b5fd6; --code: #eef3f7;
+  --round: "Nunito", ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "Arial Rounded MT Bold", "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --grid: rgb(120 170 220 / 5%); --bg: #0a0e13; --surface: #141a21; --text: #eef3f8; --muted: #a3b0be; --faint: #5f6c7a; --line: #26303b; --alt: #19212a;
+    --hero: #0a2240; --hero-2: #0f4b80; --hero-text: #ffffff; --hero-muted: #a9cbe8;
+    --field: #10151b; --accent: #4cb3f5; --accent-text: #06121c; --link: #6cc0f7; --shadow: 0 1px 0 rgb(255 255 255 / 3%) inset;
+    --ok: #5ccf7d; --warn: #f0b04f; --bad: #ff7a70; --boots: #9ea2ff; --code: #1a2129; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --grid: rgb(120 170 220 / 5%); --bg: #0a0e13; --surface: #141a21; --text: #eef3f8; --muted: #a3b0be; --faint: #5f6c7a; --line: #26303b; --alt: #19212a;
+  --hero: #0a2240; --hero-2: #0f4b80; --hero-text: #ffffff; --hero-muted: #a9cbe8;
+  --field: #10151b; --accent: #4cb3f5; --accent-text: #06121c; --link: #6cc0f7; --shadow: 0 1px 0 rgb(255 255 255 / 3%) inset;
+  --ok: #5ccf7d; --warn: #f0b04f; --bad: #ff7a70; --boots: #9ea2ff; --code: #1a2129; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+/* Below the header, the DS system menu's grid of squares. */
+body { margin: 0; background-color: var(--bg); color: var(--text); font: 15.5px/1.6 var(--round); -webkit-font-smoothing: antialiased;
+       background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+       background-size: 16px 16px; }
+
+.top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--hero) 88%, transparent);
+       backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid rgb(255 255 255 / 12%); }
+.top nav { max-width: 880px; margin: 0 auto; padding: 0 20px; height: 52px; display: flex; align-items: center; gap: 22px; }
+.top .brand { font-weight: 800; margin-right: auto; white-space: nowrap; color: var(--hero-text); text-decoration: none; }
+.top a.tab { color: var(--hero-muted); text-decoration: none; font-size: 0.92rem; font-weight: 650; white-space: nowrap;
+             height: 52px; display: flex; align-items: center; border-bottom: 3px solid transparent; }
+.top a.tab:hover { color: var(--hero-text); }
+.top a.tab[aria-current="page"] { color: var(--hero-text); border-bottom-color: var(--hero-text); }
+
+/* The header band: the DS menu's sky blue with its grid of squares and a
+   lighter strip along the bottom like the menu's bottom bar. */
+.hero { color: var(--hero-text); position: relative; overflow: hidden;
+        background: linear-gradient(170deg, var(--hero) 0%, var(--hero-2) 100%); }
+.hero::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+                background-image: linear-gradient(rgb(255 255 255 / 10%) 1px, transparent 1px),
+                                  linear-gradient(90deg, rgb(255 255 255 / 10%) 1px, transparent 1px);
+                background-size: 16px 16px;
+                -webkit-mask-image: linear-gradient(100deg, transparent 10%, #000 85%); mask-image: linear-gradient(100deg, transparent 10%, #000 85%); }
+.hero::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 6px; background: rgb(255 255 255 / 22%); }
+.hero .wrap { position: relative; max-width: 880px; margin: 0 auto; padding: 36px 20px 40px; }
+.hero .kicker { font: 700 11px/1 var(--mono); letter-spacing: 0.16em; color: var(--hero-muted); margin: 0 0 12px; }
+.hero .lead { color: var(--hero-muted); margin: 0; max-width: none; }
+.hero a { color: #e2f3ff; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+.card:empty { display: none; }
+
+main { max-width: 880px; margin: 0 auto; padding: 32px 20px 80px; }
+h1 { font-size: clamp(1.75rem, 6vw, 2.25rem); font-weight: 800; line-height: 1.15; margin: 0 0 10px; letter-spacing: -0.02em; }
+h2 { font-size: 1.05rem; font-weight: 800; margin: 0 0 12px; }
+p { margin: 0 0 12px; }
+.lead { color: var(--muted); font-size: 1.05rem; margin-bottom: 40px; max-width: 58ch; }
+.panel { margin: 0 0 44px; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.muted { color: var(--muted); font-size: 0.9rem; }
+.warn { color: var(--bad); font-weight: 650; }
+.hidden { display: none; }
+
+input, select { font: inherit; height: 42px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line);
+                background: var(--field); color: var(--text); min-width: 0; max-width: 100%; }
+input::placeholder { color: var(--faint); }
+input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+button, .button { font: inherit; font-weight: 700; font-size: 0.92rem; border: 0; border-radius: 999px; height: 38px; padding: 0 16px;
+                  cursor: pointer; background: var(--accent); color: var(--accent-text); white-space: nowrap; transition: opacity 0.15s;
+                  display: inline-flex; align-items: center; text-decoration: none; }
+button:hover, .button:hover { opacity: 0.85; text-decoration: none; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
+footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); line-height: 1.7; }
+
+@media (max-width: 560px) {
+  main { padding: 24px 16px 56px; }
+  .hero .wrap { padding: 24px 16px 28px; }
+  .lead { margin-bottom: 28px; }
+  .panel { margin-bottom: 36px; }
+  .top nav { padding: 0 16px; gap: 16px; }
+  .card.bleed { margin: 0 -16px; border-radius: 0; border-left: 0; border-right: 0; }
+}
