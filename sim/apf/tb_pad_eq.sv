@@ -11,12 +11,13 @@ module tb_pad_eq;
     assign w_a = drv_a ? val_a : 1'bz;
     assign w_b = drv_b ? val_b : 1'bz;
     io_pad_controller_ref u_ref (.clk, .reset_n(1'b1), .pad_1wire_w(w_a), .cont1_key(ka), .cont1_joy(ja), .cont1_trig(ta), .rx_timed_out(to_a));
-    io_pad_controller u_new (.clk, .reset_n(1'b1), .pad_1wire_w(w_b), .cont1_key(kb), .cont1_joy(jb), .cont1_trig(tb), .rx_timed_out(to_b));
+    reg [18:0] hb = 0; always @(posedge clk) hb <= hb + 1'b1;   // apf_top's count, the heartbeat
+    io_pad_controller u_new (.clk, .reset_n(1'b1), .heartbeat_cnt(hb), .pad_1wire_w(w_b), .cont1_key(kb), .cont1_joy(jb), .cont1_trig(tb), .rx_timed_out(to_b));
     initial begin
         u_ref.auto_poll_cnt = 0; u_ref.heartbeat_cnt = 0; u_ref.rx_timeout = 0; u_ref.state = 0; u_ref.tr_state = 1; u_ref.auto_poll_queue = 0; u_ref.heartbeat_queue = 0;
         u_ref.reset_tr_n = 0; u_ref.rx_word_done = 0; u_ref.tx_word_done = 0; u_ref.tx_word_start = 0; u_ref.tx_word_start_1 = 0; u_ref.cnt = 0;
-        u_new.heartbeat_cnt = 0; u_new.rx_timeout = 0; u_new.state = 0; u_new.tr_state = 1; u_new.auto_poll_queue = 0; u_new.heartbeat_queue = 0;
-        u_new.reset_tr_n = 0; u_new.rx_word_done = 0; u_new.tx_word_done = 0; u_new.tx_word_start = 0; u_new.tx_word_start_1 = 0; u_new.cnt = 0;
+        u_new.rx_timeout = 0; u_new.state = 0; u_new.tr_state = 1; u_new.auto_poll_queue = 0; u_new.heartbeat_queue = 0;
+        u_new.reset_tr_n = 0; u_new.rx_word_done = 0; u_new.tx_word_done = 0; u_new.tx_word_start = 0; u_new.cnt = 0;
         u_ref.s00.stage_1 = 1; u_ref.s00.stage_2 = 1; u_ref.s00.o = 1; u_new.s00.stage_1 = 1; u_new.s00.stage_2 = 1; u_new.s00.o = 1;
     end
     // the same answers on both lines, in the controller's bit shape, after its 32 command bits
@@ -34,7 +35,8 @@ module tb_pad_eq;
     endtask
     always @(posedge clk) begin
         cyc <= cyc + 1;
-        if (ka !== kb || ja !== jb || ta !== tb || w_a !== w_b) begin
+        // (the joy word as core_top_ds reads it: rtl/apf/io_pad_controller.v keeps bits 10:8 and 2:0 ORed, in 8 and 0)
+        if (ka !== kb || {ja[31:11], 2'b00, |ja[10:8], ja[7:3], 2'b00, |ja[2:0]} !== jb || ta !== tb || w_a !== w_b) begin
             if (cyc > 16 && errs < 8) $display("cycle %0d: key %h %h joy %h %h trig %h %h wire %b %b", cyc, ka, kb, ja, jb, ta, tb, w_a, w_b);
             if (cyc > 16) errs <= errs + 1;
         end

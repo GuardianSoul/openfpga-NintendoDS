@@ -81,9 +81,16 @@ module nds_spi (
     wire [1:0] rdev  = go ? n_dev : dev;
 
     // ---- firmware flash
-    logic        f_hold, f_wel, f_wait;
+    logic        f_wel, f_wait;
     logic [7:0]  f_cmd;
     logic [2:0]  f_pos;
+    // chip select held: a command byte sets f_pos to 1 (it saturates at 7, never wraps) and every release clears
+    // both, so it is f_pos != 0, a view
+`ifdef SPI_FH_MUT
+    wire         f_hold = f_pos > 3'd1;                // (mutant: the command byte not counted)
+`else
+    wire         f_hold = f_pos != 3'd0;
+`endif
     logic [17:0] f_ra;          // next byte address
     // the incrementer in a DSP block (nds_dsp_add): the chip is short of LABs
     logic [18:0] f_ra1;
@@ -140,7 +147,7 @@ module nds_spi (
             en <= 1'b0; ie <= 1'b0; hold <= 1'b0; m16 <= 1'b0; busy <= 1'b0;
             dev <= '0; baud <= '0; tmr <= '0; sd <= '0; irq <= 1'b0; pwr_off <= 1'b0;
             io_rdata <= '0;
-            f_hold <= 1'b0; f_wel <= 1'b0; f_wait <= 1'b0;
+            f_wel <= 1'b0; f_wait <= 1'b0;
             f_cmd <= '0; f_pos <= '0; f_ra <= '0;
             p_hold <= 1'b0; p_rd <= 1'b0; p_reg <= '0;
             p_r0 <= '0; p_r2 <= 1'b0; p_r3 <= '0; p_r4 <= '0;
@@ -159,7 +166,12 @@ module nds_spi (
             // transfer time; a firmware byte still on its way holds busy
             if (go) begin
                 busy <= 1'b1;
-                tmr <= (9'd64 << n_baud) - 9'd1;
+                // (64 << baud) - 1: 63, 127, 255 or 511, its three top bits from the baud, no shift or subtract
+`ifdef SPI_TMR_MUT
+                tmr <= {n_baud == 2'd3, n_baud[1], n_baud[0], 6'h3F};   // (mutant: baud 2 loses bit 6)
+`else
+                tmr <= {n_baud == 2'd3, n_baud[1], n_baud != 2'd0, 6'h3F};
+`endif
             end else if (busy && tick) begin
                 if (tmr != 9'd0) tmr <= tmr - 9'd1;
                 else if (!f_wait) begin busy <= 1'b0; irq <= ie; end
@@ -190,7 +202,7 @@ module nds_spi (
             // firmware flash: commands
             if (f_go) begin
                 if (!f_hold) begin
-                    f_hold <= 1'b1; f_cmd <= v; f_pos <= 3'd1; sd <= 8'h00;
+                    f_cmd <= v; f_pos <= 3'd1; sd <= 8'h00;
                     if (v == 8'h04) f_wel <= 1'b0;
                     if (v == 8'h06) f_wel <= 1'b1;
                 end else begin
@@ -217,7 +229,7 @@ module nds_spi (
             // chip select release
             if (rel) case (rdev)
                 2'd0: p_hold <= 1'b0;
-                2'd1: begin f_hold <= 1'b0; f_pos <= '0; f_cmd <= '0; end
+                2'd1: begin f_pos <= '0; f_cmd <= '0; end
                 2'd2: t_pos <= '0;
                 default: ;
             endcase

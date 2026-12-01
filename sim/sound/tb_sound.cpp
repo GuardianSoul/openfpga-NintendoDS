@@ -209,7 +209,6 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
     auto& run = r.sound__DOT__u_run__DOT__mem;   // row e: w4-w7 (40 bits each)
     auto& cb = r.sound__DOT__g_cb__DOT__u_cb__DOT__mem;     // capture buffers: 4u + word
     auto& ff = r.sound__DOT__u_fifo__DOT__mem;
-    auto& tg = r.sound__DOT__u_tag__DOT__mem;
     for (int i = 0; i < 16; i++)
     {
         const spu::ChanSnap& c = sn.ch[i];
@@ -239,9 +238,13 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
                (u64)(c.adpcmvalloop & 0xFFFF) << 24;
         for (int k = 0; k < 4; k++) { cram[k * 32 + i] = (u32)w[k]; wset(run[i], k * 40, 40, w[k + 4]); }
         // FIFO words in [rp, rp + level) belong to read lap 0 (and 1 after a wrap)
-        for (int k = 0; k < 8; k++) { ff[i * 8 + k] = c.fifo[k]; tg[i * 8 + k] = 3; }
+        for (int k = 0; k < 8; k++) ff[i * 8 + k] = (u64)c.fifo[k] | (3ull << 32);
         if (level > 0)
-            for (u32 k = c.rp / 4; k < wabs; k++) tg[i * 8 + (k & 7)] = (k / 8) & 3;
+            for (u32 k = c.rp / 4; k < wabs; k++)
+            {
+                auto& word = ff[i * 8 + (k & 7)];
+                word = (u32)word | (u64)((k / 8) & 3) << 32;
+            }
     }
     for (int u = 0; u < 2; u++)
     {
@@ -608,11 +611,10 @@ static int run_scenario(const Scenario& sc)
                            (u32)w0, (u32)(w4 & 0xFFFF), rpos, (s16)(w4 >> 16), (u32)((w6 & 0x3FFFFF) << 2),
                            ((s32)(w6 >> 22 << 25)) >> 25, (u32)((w5 >> 26) & 31), (s16)w7, (u32)((w7 >> 16) & 0x7F));
                     auto& ff = rtl.m->rootp->sound__DOT__u_fifo__DOT__mem;
-                    auto& tg = rtl.m->rootp->sound__DOT__u_tag__DOT__mem;
                     printf("  melonDS FIFO wp %u:", c.wp);
                     for (int k = 0; k < 8; k++) printf(" %08X", c.fifo[k]);
                     printf("\n  RTL FIFO wp %u rlap %u wlap %u:", (u32)((w5 >> 31) & 7), (u32)((w5 >> 34) & 3), (u32)((w5 >> 36) & 3));
-                    for (int k = 0; k < 8; k++) printf(" %u:%08X", (u32)tg[n * 8 + k], (u32)ff[n * 8 + k]);
+                    for (int k = 0; k < 8; k++) printf(" %u:%08X", (u32)((ff[n * 8 + k] >> 32) & 3), (u32)ff[n * 8 + k]);
                     printf("\n  src %08X pnt %X len %X\n", c.srcaddr, c.looppos, c.length);
                     if (n != g_watch) { bad++; break; }
                 }

@@ -20,7 +20,8 @@ module gpu3d_fpass #(
     // TR3 (gpu3d_raster, no edge marking): the line buffers are three slots
     // (line mod 3); the pass clears its own line at x (it has read it), not
     // the line above, whose slot holds the line two below now
-    parameter bit TR3 = 0
+    parameter bit TR3 = 0,
+    parameter bit EDGE = 1            // gpu3d_raster FEAT_EDGE (0: dispcnt[5] is 0 here)
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -192,6 +193,12 @@ module gpu3d_fpass #(
 
     logic [22:0]   fp_col, fp_bcol;
     logic [31:0]   fp_attr;
+    // RW: without fog (FPSKIP takes F_EM straight to F_5) and without edge marking, F_EM's three loads equal their
+    // sources through F_5: fp_cur changes only at F_5's end and fp_bot at F_3; em_col / em_attr then depend on
+    // fp_cur alone (em is 0). So they are wires, not registers
+    localparam bit RW = !FOG && FPSKIP && !EDGE;
+    logic [22:0]   fp_col_q, fp_bcol_q;
+    logic [31:0]   fp_attr_q;
     // edge marking of the current pixel: one neighbour per cycle as its
     // read arrives (F_3 left, F_3B above, F_4A below, F_EM right; the clear
     // values off the screen edge), accumulated in em_acc
@@ -239,6 +246,13 @@ module gpu3d_fpass #(
         assign fl_p[gv_g_flane] = 17'($signed(fl_x[gv_g_flane]) * $signed({1'b0, fl_f[gv_g_flane]}));
     end
     endgenerate
+`ifdef FPASS_RW_MUT
+    assign fp_col  = RW ? e_color(fp_nxt) : fp_col_q;                  // (mutant: the next pixel's colour)
+`else
+    assign fp_col  = RW ? em_col : fp_col_q;
+`endif
+    assign fp_bcol = RW ? e_color(fp_bot) : fp_bcol_q;
+    assign fp_attr = RW ? em_attr : fp_attr_q;
     always_comb begin
         logic [4:0] cov;
         fp_out = fp_col;
@@ -278,6 +292,9 @@ module gpu3d_fpass #(
     // ------------------------------------------------------------------
     // final pass engine (ScanlineFinalPass), nine cycles per pixel
     // ------------------------------------------------------------------
+    // line f starts once line f+1 is rendered: lines_done >= fp_done + 2 is lines_done - fp_done >= 2,
+    // one 9-bit subtract (no borrow, and above 1), not an adder and a compare
+    wire [8:0]   fp_ahead = {1'b0, lines_done} - {1'b0, fp_done};
     always_ff @(posedge clk) begin
         px_valid   <= 1'b0;
         frame_done <= 1'b0;
@@ -292,8 +309,13 @@ module gpu3d_fpass #(
         end else case (fst)
         F_IDLE: begin
             // line f needs line f+1 rendered (or f = 191 and the frame done)
+`ifdef G3D_FPSTART_MUT
             if (fp_run && fp_done != 8'd192 &&
-                ({1'b0, lines_done} >= {1'b0, fp_done} + 9'd2 || lines_done == 8'd192)) begin
+                ((!fp_ahead[8] && fp_ahead[7:0] != 8'd0) || lines_done == 8'd192)) begin   // (mutant: >= 1)
+`else
+            if (fp_run && fp_done != 8'd192 &&
+                ((!fp_ahead[8] && fp_ahead[7:1] != 7'd0) || lines_done == 8'd192)) begin
+`endif
                 fp_y <= fp_done; fy3 <= fd3;
                 fst <= F_0;
             end
@@ -337,19 +359,19 @@ module gpu3d_fpass #(
         end
         F_EM: begin
             // lower-layer density product
-            fp_attr <= em_attr;
+            fp_attr_q <= em_attr;
             fp_ecol <= em_col;
             fog_dt <= fog_d;                                            // top density
             fr_t0 <= fog_q; fq_dd <= $signed(8'(fr_t1) - 8'(fog_q)); fr_spec <= fz_spec;   // lower: T0
             if (FPSKIP && !(FOG && dispcnt[7])) begin
-                fp_col <= em_col;                // F_FT's colour without fog
-                fp_bcol <= e_color(fp_bot);      // F_4's
+                fp_col_q <= em_col;              // F_FT's colour without fog
+                fp_bcol_q <= e_color(fp_bot);    // F_4's
                 fst <= F_5;
             end else fst <= F_FT;
         end
         F_FT: begin
             // fog on the top pixel; lower-layer density
-            fp_col <= (FOG && dispcnt[7] && fp_attr[15]) ? fog_out : fp_ecol;
+            fp_col_q <= (FOG && dispcnt[7] && fp_attr[15]) ? fog_out : fp_ecol;
             fm_a <= fq_dd; fm_b <= fq_frac;                             // lower-layer density product
             fst <= (FPSKIP && !dispcnt[4]) ? F_5 : F_4W;               // (the lower layer: AA only)
         end
@@ -359,7 +381,7 @@ module gpu3d_fpass #(
         end
         F_4: begin
             // fog on the lower pixel (only seen through AA)
-            fp_bcol <= (FOG && dispcnt[7] && fp_attr[3:0] != 0 && fp_bot[47+10])   // fog flag: attr bit 15, packed bit 10
+            fp_bcol_q <= (FOG && dispcnt[7] && fp_attr[3:0] != 0 && fp_bot[47+10])   // fog flag: attr bit 15, packed bit 10
                      ? fog_out
                      : e_color(fp_bot);
             fst <= F_5;

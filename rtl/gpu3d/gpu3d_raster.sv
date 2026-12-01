@@ -41,6 +41,10 @@ module gpu3d_raster #(
     // offsets floor(ad * f / xdiff) (f = ix or xdiff - ix) are formed in
     // P12 on one lane, (ad * f * R) >> 37, exact for ad * f < 2^27 (see g_lrec)
     parameter bit RECIP = 1,
+    parameter bit RPACK = 1,        // gpu3d_front unified reciprocal ROM
+    parameter bit EDGE_W_PACK = 0,  // DS vertex records with replicated colour nibbles
+    parameter bit DT20_M10K = 1,    // use a recovered reciprocal block for the P20 delay ring
+    parameter bit DT20_PACK = 1,    // combine the P20 tag and depth in one delay ring
     // DS-verified rules (AGENTS.md: the real DS is ground truth; 0 = melonDS)
     // DS_AA0: an AA pixel of coverage 0 over a transparent lower pixel keeps
     // its colour with alpha 0 (hwref cap3d ui_text, aa_over_2d)
@@ -400,11 +404,29 @@ module gpu3d_raster #(
     assign lt_bot = lbg_q[pp_sl_q[1]];
     assign fpb_q  = lbg_q[fpb_sl_q[1]];
     end else begin : g_lb4
+    // LBZ (NOEDGE): an entry's edge flags (attr 3-0) and AA coverage (attr 12-8) are only ever written as 0 (every
+    // write: the clears, an opaque pixel's attr with no edge flags or coverage, a translucent one's kept from the
+    // destination's), so the slot RAMs leave those 9 bits out and their reads put the zeros back: the 3:1 selects
+    // of the pipeline's and the final pass's reads take 62 bits, not 71
+    localparam bit LBZ = NOEDGE;
+    localparam int LS = LBZ ? LW - 9 : LW;
+    function automatic [LS-1:0] lb_st(input [LW-1:0] e);
+        lb_st = LBZ ? LS'({e[70:57], e[51], e[46:0]}) : LS'(e);
+    endfunction
+    function automatic [LW-1:0] lb_ld(input [LS-1:0] r);
+`ifdef G3D_LBZ_MUT
+        lb_ld = LBZ ? LW'({r[LS-1 -: 14], 5'd0, 1'b0, 4'd0, r[46:0]}) : LW'(r);   // (mutant: attr bit 4 lost too)
+`else
+        lb_ld = LBZ ? LW'({r[LS-1 -: 14], 5'd0, r[47], 4'd0, r[46:0]}) : LW'(r);
+`endif
+    endfunction
+    logic [3:0][LS-1:0] lbs_q;
     for (gv_g_lb = 0; gv_g_lb < (TR3 ? 3 : 4); gv_g_lb = gv_g_lb + 1) begin : g_lb
-        gpu3d_ram #(.W(LW), .AW(8)) u_top (
-            .clk, .we(lbt_we && lbt_waddr[9:8] == 2'(gv_g_lb)), .waddr(lbt_waddr[7:0]), .wdata(lbt_wdata),
+        gpu3d_ram #(.W(LS), .AW(8)) u_top (
+            .clk, .we(lbt_we && lbt_waddr[9:8] == 2'(gv_g_lb)), .waddr(lbt_waddr[7:0]), .wdata(lb_st(lbt_wdata)),
             .raddr((ll_ack && ll_slot == 2'(gv_g_lb)) ? ll_x : pp_rd && sl20 == 2'(gv_g_lb) ? T20.x : fpt_raddr[7:0]),
-            .rdata(lbt_q[gv_g_lb]));
+            .rdata(lbs_q[gv_g_lb]));
+        assign lbt_q[gv_g_lb] = lb_ld(lbs_q[gv_g_lb]);
         if (FEAT_LOWER) begin : g_bot
             gpu3d_ram #(.W(LW), .AW(8)) u_bot (
                 .clk, .we(lbb_we && lbb_waddr[9:8] == 2'(gv_g_lb)), .waddr(lbb_waddr[7:0]), .wdata(lbb_wdata),
@@ -463,7 +485,7 @@ module gpu3d_raster #(
     logic [7:0]  fp_y, fp_done;
     wire         fp_clr_ack = fp_clr_req && !pxt_we && !clr_we;
     assign fp_line = fp_y;
-    gpu3d_fpass #(.DS_AA0(DS_AA0), .FOG(FEAT_FOG), .FPSKIP(FPSKIP), .FPCLR(FPCLR), .TR3(TR3)) u_fpass (
+    gpu3d_fpass #(.DS_AA0(DS_AA0), .FOG(FEAT_FOG), .FPSKIP(FPSKIP), .FPCLR(FPCLR), .TR3(TR3), .EDGE(FEAT_EDGE)) u_fpass (
         .clk, .rst, .dispcnt(dcnt), .clear_attr1, .clear_depth, .fog_color, .fog_offset,
         .tbl_we, .tbl_sel, .tbl_addr, .tbl_data, .frame_go, .lines_done,
         .top_raddr(fpt_raddr), .bot_raddr(fpb_raddr), .top_q(fpt_q), .bot_q(fpb_q),
@@ -505,11 +527,17 @@ module gpu3d_raster #(
     assign tex_req = pp_tex_req; assign tex_addr = pp_tex_addr;
     assign pal_req = pp_pal_req; assign pal_addr = pp_pal_addr;
 
-    gpu3d_front #(.AREA(AREA || DSHARE), .RECIP(RECIP), .DS_TOON(DS_TOON), .DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .VYS_M10K(VYS_M10K),
+    // Retain the renderer's polygon mode, depth, fog, alpha and ID.
+    // Texture coordinate transforms are complete before vertices reach the raster.
+    // Mask geometry-only lanes before the header RAM shares the two word positions.
+    wire [127:0] render_header = {ps_data[127:64], ps_data[63:32] & 32'h3FFF_FFFF,
+                                                 ps_data[31:0] & 32'h3F1F_C830};
+    localparam bit SPAN_ENDPOINTS = !AREA && !DSHARE && DS_LIN17 && RECIP && !SPO;
+    gpu3d_front #(.AREA(AREA || DSHARE), .RPACK(RPACK), .EDGE_W_PACK(EDGE_W_PACK), .RECIP(RECIP), .DS_TOON(DS_TOON), .DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .SPAN_ENDPOINTS(SPAN_ENDPOINTS), .VYS_M10K(VYS_M10K),
                   .DS_YPERSP(DS_YPERSP), .DS_XPERSP16(DS_XPERSP16), .DS_AACOV(DS_AACOV), .DS_AAYCOV(DS_AAYCOV), .DS_TEXRND(DS_TEXRND),
                   .FEAT_TOON(FEAT_TOON), .FEAT_SHADOW(FEAT_SHADOW), .VREG(VREG), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .TOONR(TR), .YNW(YNW), .YP16(YP16)) u_front (
         .clk, .rst, .dispcnt(dcnt), .fill_all(dispcnt[4] || dispcnt[5]), .alpharef(aref), .frame_start,
-        .ps_line_req, .ps_line_y, .ps_valid, .ps_ready, .ps_type, .ps_data, .ps_vdata,
+        .ps_line_req, .ps_line_y, .ps_valid, .ps_ready, .ps_type, .ps_data(render_header), .ps_vdata,
         .fe_desc, .fe_wr, .nx_full(nx_hold), .pipe_idle, .pipe_lp,
         .y, .y3, .clr_x, .clr_we, .st_clr, .lines_done, .lines_go(r_go), .frame_go, .fp_done, .fp_run,
         .busy, .dbg_phase, .dbg_span);
@@ -540,6 +568,9 @@ module gpu3d_raster #(
     // pixel enters P14 it is copied to sd_late, which P15-P22 read: the last
     // span's pixels are then at least 14 stages ahead, past P22.
     span_t      sd_nx, sd_cur, sd_late, sd_late2, fe_desc;   // sd_late2: TXD, below
+    // TXD: sd_late2's texture format != 0 (textured), registered with it from sd_late, so P20's shade pairs
+    // take one flag where they tested three texparam bits (sd_late2.texparam -> p21_sh was a timing path)
+    logic       sd_late2_tx;
     logic [7:0] y, lines_done;
     logic [8:0] clr_x;
     logic       clr_we, st_clr, frame_go;
@@ -637,22 +668,39 @@ module gpu3d_raster #(
     logic [11:0] dt_x20;              // {lp (LOV), covrst, part, x} of the P20 pixel
     logic [9:0]  dt_ix10;             // ix of the P10 pixel (registered: the ring is read for P9)
     logic [9:0]  dt_ix9;
+    logic [8:0]  ed_x13;             // early depth's P13 {lp, x}
     // the rings are M10Ks with a registered read (gpu3d_dring: the same
     // values as the MLAB rings they were, ~1 LAB per 20 bits); dly_en is
     // the clocks dly_wp moves on
     wire         dly_en = adv && !rst;
-    gpu3d_dring #(.W(12), .AW(5), .D((AREA ? 17 : 21) + TXD + PXD), .K(2), .STYLE("MLAB")) u_dt20 (   // (rc15f room: an MLAB column, its M10K to the ARM9 register file; the same registered read)
-        .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata({LOV && wk_tag.lp, wk_tag.covrst, wk_tag.part, wk_tag.x}),
-        .rdata(dt_x20));
     // RMERGE: u_dt10 shares an M10K with u_dz (g_rmz)
     localparam bit RM = RMERGE && TXD > 0 && !AREA;
+    localparam bit PACK_DT = DT20_PACK && DT20_M10K && RM && EDEPTH && NOEDGE && !FEAT_AA;
     logic [23:0] p13_z, p20_z;
-    generate if (RM) begin : g_rmz
+    generate if (PACK_DT) begin : g_depth_tag
+        // Both fields already belong to P13. Share one K=2 read for P20.
+        // Without coverage and edge marking, covrst and part are zero.
+        logic [8:0] depth_xy;
+`ifdef G3D_DEPTH_TAG_PHASE_MUT
+        localparam int D = 6 + TXD + PXD;
+`else
+        localparam int D = 7 + TXD + PXD;
+`endif
+        gpu3d_dring #(.W(33), .AW(5), .D(D), .K(2)) u_depth (
+            .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata({ed_x13, p13_z}),
+            .rdata({depth_xy, p20_z}));
+        assign dt_x20 = {depth_xy[8], 3'b000, depth_xy[7:0]};
+    end else begin : g_separate_tag
+        gpu3d_dring #(.W(12), .AW(5), .D((AREA ? 17 : 21) + TXD + PXD), .K(2), .STYLE(DT20_M10K ? "M10K" : "MLAB")) u_dt20 (
+            .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata({LOV && wk_tag.lp, wk_tag.covrst, wk_tag.part, wk_tag.x}),
+            .rdata(dt_x20));
+    end
+    if (RM && !PACK_DT) begin : g_rmz
         gpu3d_dring2 #(.W0(10), .D0(10), .W1(24), .D1(7 + TXD + PXD), .C(9), .AW(5)) u_dtz (
             .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata0(wk_tag.ix), .wdata1(p13_z),
             .rdata0(dt_ix9), .rdata1(p20_z));
     end else begin : g_t10
-        gpu3d_dring #(.W(10), .AW(5), .D(AREA ? 6 : 10), .K(1)) u_dt10 (
+        gpu3d_dring #(.W(10), .AW(5), .D(AREA ? 6 : 10), .K(1), .STYLE("MLAB")) u_dt10 (
             .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata(wk_tag.ix), .rdata(dt_ix9));
     end endgenerate
     // register the ring's output with the stage, so P11's factor multiply
@@ -871,7 +919,9 @@ module gpu3d_raster #(
 `endif
 `endif
     // ---------------- per-stage data ----------------
-    logic [25:0] p1_m1;
+    // x * w0 is multiplied from P1's registers (p1_ix, p1_wl): p2_num is the
+    // product's register, where a P1 product register fed a P2 copy
+    logic [15:0] p1_wl;
     // the denominator x*w0 + (xdiff-x)*w1 is one sum-of-two multiply in P2
     // (w0, w1 from the descriptor); its zero tests come from the operands
     logic [9:0]  p1_ix, p1_xr;
@@ -923,19 +973,33 @@ module gpu3d_raster #(
     // RECIP: the factor by reciprocal. q = floor(256 * m1 / den) with
     // m1 = num >> 8 < den, so q < 256 (256 and den = 0 are flagged):
     // P3 leading zeros of den; P4 m1 and den normalised by multiplies by
-    // 2^lz; P5 table read; P6 q0 = (mn * R) >> 26 (q or q - 1); P7 q0 * dn;
-    // P8 q = q0 + (256 * mn - q0 * dn >= dn); P9, P10 carry q.
+    // 2^lz; P5 table read; P6 q0 = (mn * R) >> 26 (q or q - 1);
+    // P7 (q0 + 1) * dn; P8 selects q0 or q0 + 1 by comparing that
+    // product with 256 * mn. P9 and P10 carry q.
     logic [4:0]  r3_lz;
     logic [23:0] r3_m1;
-    logic [24:0] r3_den, r4_mn, r4_dn, r5_mn, r5_dn, r6_mn, r7_dn;
-    // kept a fabric register: packed into the q0 * dn multiplier's input
+    logic [24:0] r3_den, r4_mn, r4_dn, r5_mn, r5_dn;
+    // P8 checks 256 * mn >= (q0 + 1) * dn on the low 26 bits only: q0 is q or q - 1 (R = floor(2^20 / (1025 + i))
+    // is below 2^34 / dn and above 2^34 / (dn + 2^14) - 1, with mn < dn and dn >= 2^24: q0 >= 256 * mn / dn - 0.75),
+    // so the difference lies in [-dn, dn) and its 26-bit form's sign is the compare's. A pixel with den 0 or the 256
+    // flag has its q0 replaced at P12, so mn's low 18 bits and the product's low 26 are all P8 reads
+    logic [17:0] r6_mn;
+    // kept a fabric register: packed into the correction multiplier's input
     // register it took r5_dn across the DSP's clock skew (nds-fit #502: hold
     // -0.003 ns, skew 0.534 ns over a 0.531 ns copy); the DSP reads it as an
     // input instead, and its own product register holds r7_p
     (* preserve *) logic [24:0] r6_dn;
-    logic [24:0] r7_mn;
+    logic [17:0] r7_mn;
     logic [9:0]  r6_q0, r7_q0;
-    logic [34:0] r7_p;
+    logic [25:0] r7_p;
+`ifdef G3D_RCP_NW_MUT
+    wire  [24:0] r7_d = {r7_mn[16:0], 8'b0} - r7_p[24:0];     // (mutant: 25 bits, the difference's sign lost)
+    wire         r7_ge = !r7_d[24];
+`else
+    wire  [25:0] r7_d = {r7_mn, 8'b0} - r7_p;                 // 256 * mn - (q0 + 1) * dn, mod 2^26
+    wire         r7_ge = !r7_d[25];
+`endif
+    wire [10:0] next_q = {1'b0, r6_q0} + 11'd1;
     logic [10:0] fr_q;
     // (the read is registered: P4's denominator on an advance, P5's while
     // the pipeline holds, so fr_q always belongs to the P5 pixel)
@@ -945,17 +1009,20 @@ module gpu3d_raster #(
     gpu3d_frecip u_frecip (.clk, .addr(adv ? r4_dn[23:14] : r5_dna), .q(fr_q));
     always_ff @(posedge clk) if (adv) begin
         logic [4:0]  lz;
-        logic signed [35:0] rem;
         lz = 5'd24;
         for (int i = 0; i < 25; i++) if (p2_den[i]) lz = 5'(24 - i);
         r3_lz <= lz; r3_m1 <= p2_num[31:8]; r3_den <= p2_den;
         r4_mn <= 25'(50'(r3_m1) * 50'(25'd1 << r3_lz));
         r4_dn <= 25'(50'(r3_den) * 50'(25'd1 << r3_lz));
         r5_mn <= r4_mn; r5_dn <= r4_dn; r5_dna <= r4_dn[23:14];
-        r6_q0 <= 10'((36'(r5_mn) * 36'(fr_q)) >> 26); r6_mn <= r5_mn; r6_dn <= r5_dn;
-        r7_p  <= 35'(r6_q0 * r6_dn); r7_q0 <= r6_q0; r7_mn <= r6_mn; r7_dn <= r6_dn;
-        rem = $signed({3'b0, r7_mn, 8'b0}) - $signed({1'b0, r7_p});
-        pd_q[8] <= 8'(r7_q0 + 10'(rem >= $signed({11'b0, r7_dn})));
+        r6_q0 <= 10'((36'(r5_mn) * 36'(fr_q)) >> 26); r6_mn <= r5_mn[17:0]; r6_dn <= r5_dn;
+        // 1024 * (2^25 - 1) fits in the original 35-bit product.
+        r7_p  <= 26'(next_q * r6_dn); r7_q0 <= r6_q0; r7_mn <= r6_mn;
+`ifdef G3D_RCP_EQ_MUT
+        pd_q[8] <= 8'(r7_q0 + 10'(r7_ge && r7_d != '0));
+`else
+        pd_q[8] <= 8'(r7_q0 + 10'(r7_ge));
+`endif
         pd_q[9] <= pd_q[8]; pd_q[10] <= pd_q[9];
         pd_z[3] <= p2_den0; pd_256[3] <= p2_256;
         for (int i = 4; i <= 10; i++) begin pd_z[i] <= pd_z[i - 1]; pd_256[i] <= pd_256[i - 1]; end
@@ -988,8 +1055,17 @@ module gpu3d_raster #(
     logic [8:0]  p12_yf;
     logic [4:0][33:0] p12_ap;         // ad * factor (DS_LIN17: 17-bit factors on linear spans)
     logic [26:0] p12_tp;              // DS_TOON: tad * factor
-    logic [16:0] p11_lf, p11_lfn;     // DS_LIN17: f = floor((ix << 17) / xdiff) of the P11 pixel, 2^17 - f (mod 2^17)
-    logic        p11_lf0;             // ... f = 0 (2^17 - f is then 2^17: the whole difference)
+    logic [16:0] p11_lf;              // DS_LIN17: f = floor((ix << 17) / xdiff) of the P11 pixel
+    // 2^17 - f (mod 2^17) and f = 0 (2^17 - f is then 2^17: the whole difference), from the registered f: one
+    // 18-bit subtract whose bit 17 is the zero flag, after P11's register instead of after the factor's multiply
+    // (dword q / dt_ix10 -> p11_lf0 was the timing path; two registers of the same pixel's f)
+    wire  [16:0] p11_lfn;
+    wire         p11_lf0;
+`ifdef G3D_LFN_MUT
+    assign {p11_lf0, p11_lfn} = 18'(18'h1FFFF - {1'b0, p11_lf});        // (mutant: 2^17 - 1 - f)
+`else
+    assign {p11_lf0, p11_lfn} = 18'(18'h20000 - {1'b0, p11_lf});
+`endif
     logic [4:0]  p12_full;            // DS_LIN17: lane k takes its whole difference (descending, f = 0)
     // DS_LIN17: lane k as one multiply-add (a DSP's 18x18 plus 36 mode, its
     // input registers and output register): p13_av = (ad * fk + c) >> 17 with
@@ -1000,6 +1076,20 @@ module gpu3d_raster #(
     logic [4:0][16:0] p12_ma;
     logic [4:0][17:0] p12_mf;
     logic [4:0][32:0] p12_mc;
+    logic [4:0][16:0] p12_left, p12_right;
+    logic [17:0] p12_left_weight, p12_right_weight;
+    logic p12_round_texcoord;
+    logic [4:0][15:0] p13_weighted;
+    generate if (SPAN_ENDPOINTS) begin : g_weighted
+        genvar k;
+        for (k = 0; k < 5; k = k + 1) begin : g_channel
+            (* multstyle = "dsp" *) wire signed [35:0] sum;
+            assign sum = $signed(p12_left[k]) * $signed({1'b0, p12_left_weight})
+                       + $signed(p12_right[k]) * $signed({1'b0, p12_right_weight});
+            // The original +2^12 bias carries into bit 17 exactly here.
+            assign p13_weighted[k] = sum[32:17] + 16'(k >= 3 && p12_round_texcoord && (&sum[16:12]));
+        end
+    end endgenerate
     logic [9:0]  p12_ta;              // DS_TOON: the same for the fill-less red, (tad * ft + (tbase << 17)) >> 17
     logic [17:0] p12_tf;
     logic [8:0]  p12_tc;
@@ -1034,7 +1124,8 @@ module gpu3d_raster #(
     assign p19_sv  = dsv_q[17:0];
     assign p19_tr6 = TR ? dsv_q[5:0] : dsv_q[SVW-1 -: 6];
     generate if (RM) begin : g_rmrg
-        gpu3d_dring2 #(.W0(15), .D0(5 + TXD + PXD), .W1(SVW), .D1(6 + TXD + PXD), .C(3 + TXD + PXD), .AW(DA)) u_dst (
+        // (M10K: v43's MLAB swap had put it in two MLABs; back in the block freed by gxfu's beat-store merge, BSM)
+        gpu3d_dring2 #(.W0(15), .D0(5 + TXD + PXD), .W1(SVW), .D1(6 + TXD + PXD), .C(3 + TXD + PXD), .AW(DA), .STYLE("M10K")) u_dst (
             .clk, .we(adv), .en(dly_en), .wp(dly_wp[DA-1:0]), .wdata0(p14_toon), .wdata1(dsv_wd),
             .rdata0(p19_toon), .rdata1(dsv_q));
     end else begin : g_rsep
@@ -1398,25 +1489,29 @@ module gpu3d_raster #(
     logic [9:0]  tx_sw, tx_tw;
     logic [9:0]  p14_sw, p14_tw;
     logic        p14_tex;                 // the pixel reads texture
-    always_comb begin
-        logic signed [11:0] s, t;
-        logic [10:0] wd_, ht;
-        logic [2:0]  szs, szt;
-        logic [31:0] tp;
-        tp = d13.texparam;
-        szs = tp[22:20]; szt = tp[25:23];
-        wd_ = 11'd8 << szs; ht = 11'd8 << szt;
-        s = 12'($signed(p13_av[3]) >>> 4);
-        t = 12'($signed(p13_av[4]) >>> 4);
-        // repeat: s mod size; flip (mirrored odd repeat): size - 1 - (s mod
-        // size), which is ~s mod size (size a power of two)
-        if (tp[16]) tx_sw = 10'(((tp[18] && (s & 12'(wd_)) != 0) ? ~s : s) & 12'(wd_ - 1));
-        else tx_sw = (s < 0) ? 10'd0 : (s >= $signed({1'b0, wd_})) ? 10'(wd_ - 1) : 10'(s);
-        if (tp[17]) tx_tw = 10'(((tp[19] && (t & 12'(ht)) != 0) ? ~t : t) & 12'(ht - 1));
-        else tx_tw = (t < 0) ? 10'd0 : (t >= $signed({1'b0, ht})) ? 10'(ht - 1) : 10'(t);
-    end
+    function automatic logic [9:0] tex_wrap(input logic [11:0] pos, input logic [2:0] size,
+                                             input logic repeat_, flip);
+        logic [9:0] mask;
+        logic [7:0] upper;
+        logic clamp_high, mirror, pass;
+        for (int i = 0; i < 10; i++) mask[i] = i < 3 || size >= 3'(i - 2);
+        upper = pos[10:3];
+        clamp_high = !repeat_ && !pos[11] && (pos[10] || |(pos[9:0] & ~mask));
+        // Odd repeats reflect the low bits, including negative positions.
+`ifdef G3D_TX_WRAP_MUT
+        mirror = upper[size] && flip && repeat_ && !pos[11];
+`else
+        mirror = upper[size] && flip && repeat_;
+`endif
+        pass = repeat_ || !pos[11];
+        return mask & ({10{clamp_high}} | ((pos[9:0] ^ {10{mirror}}) & {10{pass}}));
+    endfunction
+
+    assign tx_sw = tex_wrap(p13_av[3][15:4], d13.texparam[22:20], d13.texparam[16], d13.texparam[18]);
+    assign tx_tw = tex_wrap(p13_av[4][15:4], d13.texparam[25:23], d13.texparam[17], d13.texparam[19]);
     always_comb begin
         logic [2:0]  szs;
+        logic [9:0]  t, col;
         logic [19:0] off;
         logic [18:0] base, sc;
         logic        f5;
@@ -1424,13 +1519,16 @@ module gpu3d_raster #(
         tp = d14.texparam;                // the late descriptor is the P14 pixel's
         szs = tp[22:20];
         base = {tp[15:0], 3'b0};
-        // one row and one base adder for every format: 4x4 adds
-        // (t & ~3) << (szs + 1) and (s & ~3) | (t & 3) (its low bits are clear).
-        // The row term's low szs + 3 bits are clear and the column term is
-        // below 8 << szs (s < width), so the row "adder" is an OR.
-        f5   = tp[28:26] == 3'd5;
-        off  = (20'(f5 ? p14_tw & 10'h3FC : p14_tw) << (f5 ? 4'(szs) + 4'd1 : 4'(szs) + 4'd3))
-             | 20'(f5 ? {p14_sw[9:2], p14_tw[1:0]} : p14_sw);
+        f5 = tp[28:26] == 3'd5;
+        // A 4x4 block uses t/4 with the normal row stride and the low
+        // two bits of t in place of s's. Select t before the size shift.
+        t = f5 ? {2'b0, p14_tw[9:2]} : p14_tw;
+`ifdef G3D_TX_SEG_MUT
+        col = p14_sw;
+`else
+        col = f5 ? {p14_sw[9:2], p14_tw[1:0]} : p14_sw;
+`endif
+        off = ({7'b0, t, 3'b0} << szs) | {10'b0, col};
         case (tp[28:26])
             3'd2:    sc = 19'(off >> 2);
             3'd3:    sc = 19'(off >> 1);
@@ -1528,91 +1626,137 @@ module gpu3d_raster #(
 
     // ---------------- P19: texel colour from the palette ----------------
     logic [15:0] tx_col;
+    wire [9:0] mixed_rg;
+    gpu3d_palette_mix_pair u_mix_rg (
+        .first_colour(p19_w0[9:0]), .second_colour(pq_h0[9:0]),
+        .mode(p19_mix), .colour(mixed_rg));
     always_comb begin
-        logic [4:0] c0, c1, a;
-        logic [5:0] s;
-        logic [6:0] u;
-        logic [7:0] t;
+        logic [4:0] b0, b1, heavy;
+        logic [5:0] sum;
+        logic [6:0] part;
+        logic [7:0] weighted;
         tx_col = (p19_npal == 2'd0) ? p19_tc : pq_h0;
-        // (c0 + c1) / 2, (5 c0 + 3 c1) / 8 (mix 2), (3 c0 + 5 c1) / 8:
-        // with s = c0 + c1 and a the colour weighted 5, 5a + 3b = s + 2 (s + a)
-        for (int c = 0; c < 3; c++) begin
-            c0 = p19_w0[c*5 +: 5]; c1 = pq_h0[c*5 +: 5];
-            a = (p19_mix == 2'd2) ? c0 : c1;
-            s = {1'b0, c0} + {1'b0, c1};
-            u = {1'b0, s} + {2'b0, a};
-            t = {2'b0, s} + {u, 1'b0};
-            if (p19_npal == 2'd2) tx_col[c*5 +: 5] = (p19_mix == 2'd1) ? s[5:1] : t[7:3];
-        end
-        if (p19_npal == 2'd2) tx_col[15] = 1'b0;
+        b0 = p19_w0[14:10];
+        b1 = pq_h0[14:10];
+        heavy = p19_mix == 2'd2 ? b0 : b1;
+        sum = {1'b0, b0} + {1'b0, b1};
+        part = {1'b0, sum} + {2'b0, heavy};
+        weighted = {2'b0, sum} + {part, 1'b0};
+        if (p19_npal == 2'd2)
+            tx_col = {1'b0, (p19_mix == 2'd1 ? sum[5:1] : weighted[7:3]), mixed_rg};
     end
 
     // ---------------- P20: RenderPixel ----------------
-    // Every DS blend is (x*f + y*(2^k - f)) >> k = y + (((x - y) * f) >>> k)
-    // (exact: y * 2^k is a multiple of 2^k), or a single product (modulate,
-    // decal), on lanes of signed 8 x unsigned 8.
-    function automatic [5:0] lerp6(input [5:0] base, input [16:0] p, input [3:0] k);
-        lerp6 = 6'($signed({1'b0, base}) + ($signed(p) >>> k));
-    endfunction
-    logic [3:0][7:0]  sl_x, sl_f;     // shading lanes
-    logic [3:0][16:0] sl_p;
-    // the addend as a second product (c * sl_k, sl_k a kept register at 1), so the lane is one DSP in
-    // "sum of two 18x18" mode with no adder in logic (#886: each lane an "independent 9x9" block, + c in ALMs)
-    (* preserve *) logic [1:0] sl_k = 2'd1;
-    always_ff @(posedge clk) sl_k <= 2'd1;
-    genvar gv_g_slane;
-    generate
-    for (gv_g_slane = 0; gv_g_slane < 4; gv_g_slane = gv_g_slane + 1) begin : g_slane
-        assign sl_p[gv_g_slane] = 17'($signed(sl_x[gv_g_slane]) * $signed({1'b0, sl_f[gv_g_slane]})
-                                      + $signed(p20_slc[gv_g_slane]) * $signed({1'b0, sl_k}));
-    end
-    endgenerate
-    // operands: vertex colour after toon/highlight, texel
-    logic [5:0] sv_r, sv_g, sv_b, tt_r, tt_g, tt_b, sh_hr, sh_hg, sh_hb;
+    // (declared before the shade pairs that read them: a use before the declaration is an implicit 1-bit net in
+    // some front ends, slang and iverilog among them; Quartus and Verilator bind the 5-bit nets)
     logic [4:0] palpha, talpha;
     logic [1:0] blend;
+    logic [2:0][5:0] shade_rgb;
+    logic [4:0]      shade_alpha;
+    // SHADE_ALL (the packed pairs): their outputs are the P20 colour and alpha of every pixel. An untextured
+    // pixel goes in as a decal with ta 0 (the pairs give a decal of ta 0 the vertex colour, alpha palpha), and
+    // the decal special cases (ta 0, 31) are the pairs' own, so rp_col selects nothing after their DSPs
+    localparam bit SHADE_ALL = !SPO && !SPOG;
+    // SHREG (TXD, no span overlap): the shade pairs' selects that depend on the span alone (textured from
+    // sd_late2_tx and DISP3DCNT bit 0, decal, the texel alpha the pairs take) and the wireframe test (polygon alpha
+    // 0) are registered at P19 -> P20 beside p20_sv / p20_tt, so the pairs' decal / ta inputs and the alpha
+    // override after them start at flip-flops (NDSDevFog #3806 13asR: sd_late2_tx -> sh_tex -> the pairs ->
+    // p21_sh, -1.043 ns; release line #3741: sd_late2.attr[4] -> p21_sh). P19 reads the same descriptor (d19 is
+    // d20, sd_late2, which changes only with an advance that moves the P19 pixel on too); DISP3DCNT changes only at
+    // nds_gpu3d's VBlank latch, past the frame's last line (P19's toon select reads it there already)
+    localparam bit SHREG = TXD > 0 && !SPO && !SPOG;
+    logic       p20_shtex, p20_shdec, p20_wire;
+    logic [4:0] p20_shta;
+    wire        sh_tex   = SHREG ? p20_shtex : s_textured(d20);
+    wire        sh_decal = SHREG ? p20_shdec : blend[0] || !sh_tex;
+    wire [4:0]  sh_ta    = SHREG ? p20_shta : sh_tex ? talpha : 5'd0;
+    wire        sh_wire  = SHREG ? p20_wire : palpha == 5'd0;
+    generate if (!SPO && !SPOG) begin : g_shade_packed
+        gpu3d_shade_pair u_rg (
+            .decal(sh_decal), .ta(sh_ta),
+            .lo_t(p20_tt[5:0]), .lo_v(p20_sv[5:0]),
+            .hi_t(p20_tt[11:6]), .hi_v(p20_sv[11:6]),
+            .lo_colour(shade_rgb[0]), .hi_colour(shade_rgb[1]));
+        wire [5:0] alpha;
+        gpu3d_shade_pair #(.ALPHA_TOP(1'b1)) u_ba (
+            .decal(sh_decal), .ta(sh_ta),
+            .lo_t(p20_tt[17:12]), .lo_v(p20_sv[17:12]),
+            .hi_t({1'b0, talpha}), .hi_v({1'b0, palpha}),
+            .lo_colour(shade_rgb[2]), .hi_colour(alpha));
+        assign shade_alpha = alpha[4:0];
+    end else begin : g_shade_individual
+        // With overlapping spans, keep the addend and operands with each pixel.
+        (* preserve *) logic [1:0] one = 2'd1;
+        always_ff @(posedge clk) one <= 2'd1;
+        wire [3:0][16:0] product;
+        genvar channel;
+        for (channel = 0; channel < 4; channel = channel + 1) begin : g_channel
+            wire signed [11:0] addend = p20_slc[channel];
+            assign product[channel] = 17'($signed(p20_slx[8*channel +: 8])
+                                          * $signed({1'b0, p20_slf[8*channel +: 8]})
+                                          + addend * $signed({1'b0, one}));
+            if (channel < 3) begin : g_rgb
+                assign shade_rgb[channel] = blend[0] ? product[channel][10:5] : product[channel][11:6];
+            end
+        end
+        assign shade_alpha = product[3][9:5];
+    end endgenerate
+    // operands: vertex colour after toon/highlight, texel
+    logic [5:0] sv_r, sv_g, sv_b, tt_r, tt_g, tt_b;
     always_comb begin
         blend = d20.attr[5:4];
         palpha = d20.attr[20:16];
         talpha = p20_tal;
         // vertex colour after toon/highlight and the texel, selected in P19
         sv_r = p20_sv[5:0]; sv_g = p20_sv[11:6]; sv_b = p20_sv[17:12];
-        sh_hr = p20_hl[5:0]; sh_hg = p20_hl[11:6]; sh_hb = p20_hl[17:12];
         tt_r = p20_tt[5:0]; tt_g = p20_tt[11:6]; tt_b = p20_tt[17:12];
-        sl_x = p20_slx; sl_f = p20_slf;   // computed in P19
+    end
+    // The highlight addition (the toon colour p20_hl added per channel, saturated at 63) is P22's, one stage
+    // after the shade pairs: rp_col and p21_sh are the colour without it. p21_sh's other readers (p22_src_f,
+    // p22_kill) take only its alpha, which the addition never changes. (#3744: sd_late2_tx -> the shade pairs ->
+    // the addition -> p21_sh, -2.042 ns.) p21_hon / p21_hl are the P21 pixel's flag and operand, registered with
+    // p21_sh from the same P20 values the addition read there
+    logic        p21_hon;                 // the P21 pixel takes the highlight addition
+    logic [17:0] p21_hl;                  // ... its toon colour operand {b, g, r}, 6 bits per channel
+    function automatic [22:0] hilite_add(input [22:0] sh, input [17:0] hl);
+        logic [6:0] sr, sg, sb;
+        sr = {1'b0, sh[5:0]}   + {1'b0, hl[5:0]};
+        sg = {1'b0, sh[11:6]}  + {1'b0, hl[11:6]};
+        sb = {1'b0, sh[17:12]} + {1'b0, hl[17:12]};
+        return {sh[22:18], sb[6] ? 6'd63 : sb[5:0], sg[6] ? 6'd63 : sg[5:0], sr[6] ? 6'd63 : sr[5:0]};
+    endfunction
+    wire         p20_hon = FEAT_TOON && blend == 2 && dcnt[1];
+    logic [22:0] p21_shh;                 // the P21 pixel's colour with the highlight addition: P22's p22_sh
+    always_comb begin
+`ifdef G3D_HON_MUT
+        p21_shh = p20_hon ? hilite_add(p21_sh, p21_hl) : p21_sh;      // (mutant: the P20 pixel's flag)
+`elsif G3D_HL_MUT
+        p21_shh = p21_hon ? hilite_add(p21_sh, p20_hl) : p21_sh;      // (mutant: the P20 pixel's toon colour)
+`else
+        p21_shh = p21_hon ? hilite_add(p21_sh, p21_hl) : p21_sh;
+`endif
     end
     logic [22:0] rp_col;
     always_comb begin
         logic [5:0]  rp_r, rp_g, rp_b;
         logic [4:0]  rp_a;
-        logic [6:0]  sr, sg, sb;
-        logic [10:0] dr, dg, db;
-        logic [16:0] mr, mg, mb, ma;
-        sr = '0; sg = '0; sb = '0;
-        // the lanes add their P19 addends: modulate (t+1)*(v+1) - 1, decal
-        // (t*ta + v*(31-ta)) = v*31 + (t-v)*ta (mod 2^11, bits 10:5 used)
-        mr = sl_p[0]; mg = sl_p[1]; mb = sl_p[2]; ma = sl_p[3];
-        dr = sl_p[0][10:0]; dg = sl_p[1][10:0]; db = sl_p[2][10:0];
-        if (s_textured(d20)) begin
+        if (SHADE_ALL) begin
+            {rp_b, rp_g, rp_r} = shade_rgb; rp_a = shade_alpha;
+        end else if (s_textured(d20)) begin
             if (blend[0]) begin
                 if (talpha == 0)       begin rp_r = sv_r; rp_g = sv_g; rp_b = sv_b; end
                 else if (talpha == 31) begin rp_r = tt_r; rp_g = tt_g; rp_b = tt_b; end
-                else begin rp_r = dr[10:5]; rp_g = dg[10:5]; rp_b = db[10:5]; end
+                else {rp_b, rp_g, rp_r} = shade_rgb;
                 rp_a = palpha;
             end else begin
                 // modulate: ((t+1)*(v+1)-1) >> 6, alpha ((ta+1)*(pa+1)-1) >> 5
-                rp_r = mr[11:6]; rp_g = mg[11:6]; rp_b = mb[11:6]; rp_a = ma[9:5];
+                {rp_b, rp_g, rp_r} = shade_rgb; rp_a = shade_alpha;
             end
         end else begin
             rp_r = sv_r; rp_g = sv_g; rp_b = sv_b; rp_a = palpha;
         end
-        if (FEAT_TOON && blend == 2 && dcnt[1]) begin
-            sr = rp_r + sh_hr; sg = rp_g + sh_hg; sb = rp_b + sh_hb;
-            rp_r = sr[6] ? 6'd63 : sr[5:0];
-            rp_g = sg[6] ? 6'd63 : sg[5:0];
-            rp_b = sb[6] ? 6'd63 : sb[5:0];
-        end
-        if (palpha == 0) rp_a = 5'd31;   // wireframe
+        // (the highlight addition: P22's, p21_shh)
+        if (sh_wire) rp_a = 5'd31;      // wireframe (polygon alpha 0)
         rp_col = {rp_a, rp_b, rp_g, rp_r};
     end
 
@@ -1677,18 +1821,25 @@ module gpu3d_raster #(
     end
 
     // ---------------- P22: AlphaBlend + PlotTranslucentPixel, writes ----------------
-    logic [2:0][7:0]  plt_x, plb_x;   // plot lanes, top and lower layer
-    logic [7:0]       pl_f;
-    logic [2:0][16:0] plt_p, plb_p;
-    genvar gv_g_plane;
-    generate
-    for (gv_g_plane = 0; gv_g_plane < 3; gv_g_plane = gv_g_plane + 1) begin : g_plane
-        assign plt_p[gv_g_plane] = 17'($signed(plt_x[gv_g_plane]) * $signed({1'b0, pl_f}));
-        assign plb_p[gv_g_plane] = 17'($signed(plb_x[gv_g_plane]) * $signed({1'b0, pl_f}));
-    end
-    endgenerate
-    function automatic [LW:0] plot(input [LW-1:0] dst, input [2:0][16:0] p, input span_t d,
-                                   input [22:0] sh, input [23:0] z);
+    // The two weights sum to 32. Form both products in the DSP so no
+    // fabric subtraction before the DSP or base add after it is needed.
+    // Capture alpha + 1 alongside the P22 pixel to keep its carry out of
+    // the DSP-to-line-buffer write path.
+    logic [5:0] p22_src_f;
+    function automatic [5:0] plot_chan(input logic [5:0] src, dst, src_f, input logic [4:0] alpha);
+        logic [4:0] dst_f;
+        logic [10:0] sum;
+`ifdef G3D_PLOT_WEIGHT_MUT
+        dst_f = ~alpha - 5'd1;
+`else
+        dst_f = ~alpha;
+`endif
+        sum = src * src_f + dst * dst_f;
+        return sum[10:5];
+    endfunction
+
+    function automatic [LW:0] plot(input [LW-1:0] dst, input span_t d,
+                                   input [22:0] sh, input [23:0] z, input logic [5:0] src_f);
         // {we, entry}
         logic [31:0] da, na, pa;
         logic [4:0]  sa, dal;
@@ -1702,8 +1853,8 @@ module gpu3d_raster #(
         sa = sh[22:18]; dal = dst[22:18];
         if (dal == 0) col = sh;
         else if (dcnt[3])
-            col = {(sa > dal) ? sa : dal, lerp6(dst[17:12], p[2], 5),
-                   lerp6(dst[11:6], p[1], 5), lerp6(dst[5:0], p[0], 5)};
+            col = {(sa > dal) ? sa : dal, plot_chan(sh[17:12], dst[17:12], src_f, sa),
+                   plot_chan(sh[11:6], dst[11:6], src_f, sa), plot_chan(sh[5:0], dst[5:0], src_f, sa)};
         else col = {(sa > dal) ? sa : dal, sh[17:0]};
         plot[LW] = !(shadow && !da[22] ? (da & 32'h3F000000) == (pa & 32'h3F000000)
                                        : (da & 32'h7F0000) == (na & 32'h7F0000));
@@ -1722,13 +1873,8 @@ module gpu3d_raster #(
         logic [LW:0] pt, pb;
         logic        lft, covx;
         lft = 1'b0; covx = 1'b0;
-        for (int i = 0; i < 3; i++) begin
-            plt_x[i] = 8'(p22_sh[6*i +: 6]) - 8'(p22_top[6*i +: 6]);
-            plb_x[i] = 8'(p22_sh[6*i +: 6]) - 8'(p22_lo[6*i +: 6]);
-        end
-        pl_f = 8'(p22_sh[22:18]) + 8'd1;
-        pt = plot(p22_top, plt_p, d22, p22_sh, p22_z);
-        pb = plot(p22_lo,  plb_p, d22, p22_sh, p22_z);
+        pt = plot(p22_top, d22, p22_sh, p22_z, p22_src_f);
+        pb = plot(p22_lo,  d22, p22_sh, p22_z, p22_src_f);
         attr = '0; aa_here = 1'b0; cov = 5'd0;
         w_top = 1'b0; w_bot = 1'b0; w_topd = '0; w_botd = '0;
         // xcov restarts at the left (part 1) and right (part 3) edge
@@ -1860,7 +2006,7 @@ module gpu3d_raster #(
         // a top pixel with edge flags (AA / edge marking) lets a pixel pass on the lower layer (P21's t_bot_ba), so
         // without NOBOT it is stored as never hiding anything (all ones)
         wire  [23:0] ed_wz = (!NOBOT && lbt_wdata[50:47] != 4'd0)   /* the packed attribute's bits 3-0 */ ? 24'hFFFFFF : e_depth(lbt_wdata);
-        logic [8:0]  ed_x12, ed_x13;                 // {lp, x} at P12 (the ring tap) and P13
+        logic [8:0]  ed_x12;                         // {lp, x} at P12 (the ring tap)
         gpu3d_lram #(.W(9), .AW(5)) u_edx (.clk, .we(adv), .waddr(dly_wp), .wdata({LOV && wk_tag.lp, wk_tag.x}),
             .raddr(dly_wp - 5'd13), .rdata(ed_x12));
         always_ff @(posedge clk) if (adv) ed_x13 <= ed_x12;
@@ -1883,7 +2029,19 @@ module gpu3d_raster #(
 `ifdef G3D_EDEPTH_MUT
         wire          ed_hid = ed_z > {1'b0, ed_q} - EW'(4096);  // (mutant: skips pixels up to 2^16 in front, which pass)
 `else
-        wire          ed_hid = ed_z > {1'b0, ed_q} + EW'(5);
+        // Add the margin in the low three bits. The high subtraction
+        // compares against that carry; only equal high parts need the
+        // low-bit comparison.
+        wire [3:0]    margin_lo = {1'b0, ed_q[2:0]} + 4'd5;
+        wire [EDB-3:0] depth_hi = {1'b0, ed_z[EDB-1:3]} - {1'b0, ed_q[EDB-1:3]};
+        wire          higher = |depth_hi[EDB-4:1] || (depth_hi[0] && !margin_lo[3]);
+        wire          equal_hi = depth_hi[EDB-4:1] == 0 && depth_hi[0] == margin_lo[3];
+`ifdef G3D_ED_MARGIN_MUT
+        wire          passes_lo = ed_z[2:0] >= margin_lo[2:0];
+`else
+        wire          passes_lo = ed_z[2:0] > margin_lo[2:0];
+`endif
+        wire          ed_hid = !depth_hi[EDB-3] && (higher || (equal_hi && passes_lo));
 `endif
         assign ed_skip13 = T13.v && !T13.ghost && s_textured(d13) && !s_mask(d13) && !d13.attr[14] &&
                            !(FEAT_SHADOW && d13.attr[5:4] == 2'd3) &&   // (a shadow polygon may test the lower layer)
@@ -1927,6 +2085,7 @@ module gpu3d_raster #(
 `endif
     end else begin : g_ned
         assign ed_skip13 = 1'b0;
+        assign ed_x13 = '0;
     end endgenerate
 
     // ---------------- stalls ----------------
@@ -1972,10 +2131,25 @@ module gpu3d_raster #(
 `endif
     wire  [15:0] tq_hs = (tq_we && tq_wr == tq_rd) ? tex_data : tq_hq;
     always_ff @(posedge clk) tq_hq <= tq_pnow ? tq_hp : tq_hs;
-    assign tq_rd_a = tq_rd + QA'(tq_pa);  assign tq_rd_s = tq_rd + QA'(take17);
-    assign pq_rd_a = pq_rd + QA'(pq_pa);  assign pq_rd_s = pq_rd + QA'(take19);
-    assign tq_n_a = tq_n + QN'(tex_valid) - QN'(tq_pa);  assign tq_n_s = tq_n + QN'(tex_valid) - QN'(take17);
-    assign pq_n_a = pq_n + QN'(pal_valid) - QN'(pq_pa);  assign pq_n_s = pq_n + QN'(pal_valid) - QN'(take19);
+    // (a read pointer steps by 0 or 1: its incremented copy selected, tq_rd1 for the texel queue (its MLAB's read
+    // address), pq_rd1 for the palette queue, where it was an adder for each pop)
+    wire  [QA-1:0] pq_rd1 = pq_rd + 1'b1;
+    assign tq_rd_a = tq_pa ? tq_rd1 : tq_rd;  assign tq_rd_s = take17 ? tq_rd1 : tq_rd;
+`ifdef G3D_PRD_MUT
+    assign pq_rd_a = take19 ? pq_rd1 : pq_rd;  assign pq_rd_s = take19 ? pq_rd1 : pq_rd;   // (mutant: the advancing pop lost)
+`else
+    assign pq_rd_a = pq_pa ? pq_rd1 : pq_rd;  assign pq_rd_s = take19 ? pq_rd1 : pq_rd;
+`endif
+    // (a count moves by -1, 0 or +1: n + valid, or n + valid - 1 = n - !valid with a pop, one adder each shared by
+    // the advancing and the holding value, where each was an add and a subtract)
+    wire  [QA:0] tq_np = tq_n + QN'(tex_valid), tq_nm = tq_n - QN'(!tex_valid);
+    wire  [QA:0] pq_np = pq_n + QN'(pal_valid), pq_nm = pq_n - QN'(!pal_valid);
+    assign tq_n_a = tq_pa ? tq_nm : tq_np;  assign tq_n_s = take17 ? tq_nm : tq_np;
+`ifdef G3D_QCNT_MUT
+    assign pq_n_a = pq_pa ? pq_nm : pq_np;  assign pq_n_s = pq_np;      // (mutant: the holding pop not counted)
+`else
+    assign pq_n_a = pq_pa ? pq_nm : pq_np;  assign pq_n_s = take19 ? pq_nm : pq_np;
+`endif
 
     // ---------------- stage registers ----------------
     // texture/palette requests are the ones the main FSM used to make
@@ -1985,6 +2159,9 @@ module gpu3d_raster #(
     always_ff @(posedge clk) begin
         pp_tex_req <= 1'b0;
         pp_pal_req <= 1'b0;
+`ifdef G3D_P1WL_MUT
+        p1_wl <= d0.wl;         // (mutant: w0 taken every clock, not with the pixel's advance)
+`endif
         if (rst) begin
             for (int i = 0; i <= 22; i++) tg[i] <= '0;
             p15_sent <= 1'b0; p17_sent <= 1'b0; p17_w0v <= 1'b0; p19_w0v <= 1'b0;
@@ -1994,7 +2171,9 @@ module gpu3d_raster #(
             tsl[22] <= tsl[21]; tsl[21] <= tsl[20];
             tg[21] <= adv ? tg20f : '0;
             p21_sh <= rp_col; p21_z <= p20_z;
-            p22_sh <= p21_sh; p22_z <= p21_z;
+            p21_hon <= p20_hon; p21_hl <= p20_hl;
+            p22_sh <= p21_shh; p22_z <= p21_z;
+            p22_src_f <= {1'b0, p21_sh[22:18]} + 6'd1;
             p22_kill <= !dt_pass || p21_sh[22:18] <= aref || s_mask(d21);
             p22_bot <= dt_bot; p22_dattr <= dt_attr;
             p22_top <= lt_top; p22_lo <= lt_bot;
@@ -2011,7 +2190,13 @@ module gpu3d_raster #(
                 pp_pal_req <= 1'b1; pp_pal_addr <= tx_pa0; p17_sent <= 1'b1;
             end
 
-            if (MLOAD && sd_load)    // (MLOAD, above)
+            if (SPAN_ENDPOINTS && sd_load) begin
+                for (int k = 0; k < 5; k++) begin
+                    p12_left[k] <= {nx_d.alt[k], nx_d.abase[k]};
+                    p12_right[k] <= nx_d.ad[k];
+                end
+                p12_round_texcoord <= DS_TEXRND && nx_d.lin;
+            end else if (MLOAD && sd_load)    // (MLOAD, above)
                 for (int k = 0; k < 5; k++) begin
                     p12_ma[k] <= nx_d.ad[k];
                     p12_mc[k] <= {nx_d.abase[k], 17'((DS_TEXRND && nx_d.lin && k >= 3) ? 17'h1000 : 17'h0)};
@@ -2019,7 +2204,14 @@ module gpu3d_raster #(
             if (adv) begin
                 // the span's late fields follow its first pixel into P14
                 if (T13.v && T13.first) sd_late <= sd_cur;
-                if (TXD > 0 && tg16o[25] && tg16o[22]) sd_late2 <= sd_late;   // {v, first} (ptag_t bits; Quartus: no member access here)
+                if (TXD > 0 && tg16o[25] && tg16o[22]) begin   // {v, first} (ptag_t bits; Quartus: no member access here)
+                    sd_late2 <= sd_late;
+`ifdef G3D_TXF_MUT
+                    sd_late2_tx <= sd_late.texparam[28:27] != 2'd0;     // (mutant: format 1, A3I5, untextured)
+`else
+                    sd_late2_tx <= sd_late.texparam[28:26] != 3'd0;
+`endif
+                end
                 for (int i = 20; i > 0; i--) if (!AREA || i < 7 || i > 11) tg[i] <= tg[i - 1];
                 if (TXD > 0) begin
                     tg[17] <= tg16o;
@@ -2040,20 +2232,22 @@ module gpu3d_raster #(
                     if (wk_x < wd.xs) $error("gpu3d_raster: pixel left of the span start");
 `endif
                 end
-                // P1: x * w0, (xdiff - x) * w1
-                p1_m1 <= 26'(T0.ix * d0.wl);
+                // P1: x, w0, (xdiff - x) * w1
+`ifndef G3D_P1WL_MUT
+                p1_wl <= d0.wl;
+`endif
                 p1_ix <= T0.ix; p1_xr <= 10'(d0.xdiff - T0.ix);
                 p1_z1 <= T0.ix == 10'd0 || d0.wl == 16'd0;
                 p1_z2 <= 10'(d0.xdiff - T0.ix) == 10'd0 || d0.wr == 16'd0;
                 // P2: num = (x * w0) << 8 (u32, wraps as in melonDS), den
-                p2_num <= {p1_m1[23:0], 8'b0};
+                p2_num <= {24'(26'(p1_ix * p1_wl)), 8'b0};
                 p2_den <= 25'(26'(p1_ix * d1.wl) + 26'(p1_xr * d1.wr));
                 p2_den0 <= p1_z1 && p1_z2;     // (the sum stays below 2^25: no wrap to 0)
                 // 256*a/(a+b) is exactly 256 when b = 0 (a = x*w0 < 2^24 for x
                 // <= 255, so a << 8 never wraps); otherwise it is below 256
                 p2_256 <= p1_z2 && !p1_z1;
 `ifndef SYNTHESIS
-                if (tg[1][TV] && (p1_m1 >= 26'h1000000 || 27'(p1_m1) + 27'(p1_xr * d1.wr) >= 27'h2000000))
+                if (tg[1][TV] && (26'(p1_ix * p1_wl) >= 26'h1000000 || 27'(26'(p1_ix * p1_wl)) + 27'(p1_xr * d1.wr) >= 27'h2000000))
                     $error("gpu3d_raster: perspective numerator wraps or denominator >= 2^25");
 `endif
 `ifndef SYNTHESIS
@@ -2067,10 +2261,10 @@ module gpu3d_raster #(
                 // P11: Z-buffer path, (disp >> 9) * factor
                 p11_zp <= 25'((d10.dz >> 9) * (d10.zlt ? T10.ix : d10.xdiff - T10.ix));
                 p11_ix <= T10.ix; p12_ix <= p11_ix;
-                begin   // DS_LIN17: the factor and its mirror, registered for the P12 lanes
+                begin   // DS_LIN17: the factor, registered for the P12 lanes (its mirror p11_lfn from this register)
                     logic [16:0] f;
                     f = 17'((48'(T10.ix) * 48'(SPO ? p10_aq : 38'(sd_aqs))) >> 20);   // < 2^17 (ix < xdiff)
-                    p11_lf <= f; p11_lfn <= 17'(18'h20000 - 18'(f)); p11_lf0 <= f == 17'd0;
+                    p11_lf <= f;
                 end
                 // P12: products / linear steppers
                 begin
@@ -2080,7 +2274,18 @@ module gpu3d_raster #(
                     // factors fit 17 bits (one 18x18 DSP half per lane): a
                     // linear 2^17 (descending, f = 0) is flagged and taken as
                     // the whole difference in P13
-                    for (int k = 0; k < 5; k++) begin
+                    if (SPAN_ENDPOINTS) begin
+                        // the weights sum to 2^17 (linear f and 2^17 - f, perspective (yf and 256 - yf) << 9):
+                        // the left one is 2^17 minus the right one, one subtract after the select
+                        logic [17:0] rw;
+                        rw = d11.lin ? {1'b0, p11_lf} : {yf, 9'd0};
+`ifdef G3D_LW_MUT
+                        p12_left_weight <= 18'(18'h1FFFF - rw);                  // (mutant: 2^17 - 1 - right)
+`else
+                        p12_left_weight <= 18'(18'h20000 - rw);
+`endif
+                        p12_right_weight <= rw;
+                    end else for (int k = 0; k < 5; k++) begin
                         logic [16:0] fk;
                         fk = (DS_LIN17 && d11.lin) ? (d11.alt[k] ? p11_lf : p11_lfn) : 17'(d11.alt[k] ? yf : 9'd256 - yf);
                         p12_ap[k]   <= 34'(d11.ad[k]) * 34'(fk);
@@ -2101,8 +2306,19 @@ module gpu3d_raster #(
                     end
                     // DS_LINZ: one multiply for both buffers, the W-buffer's factor
                     // << 9 as on the attribute lanes ((dz * f << 9) >> 17 = (dz * f) >> 8)
-                    if (DS_LINZ)    p12_zm <= 48'(42'(d11.dz) * 42'(d11.wbuf ? {(d11.zlt ? yf : 9'd256 - yf), 9'd0}
-                                                                         : {1'b0, d11.zlt ? p11_lf : p11_lfn}));
+                    if (SPAN_ENDPOINTS && DS_LINZ) begin
+                        logic signed [24:0] delta;
+                        logic signed [18:0] weight;
+`ifdef G3D_SPAN_Z_SIGN_MUT
+                        delta = $signed({1'b0, d11.dz});
+`else
+                        delta = $signed({d11.zlt, d11.dz});
+`endif
+                        weight = $signed({1'b0, d11.wbuf ? {yf, 9'd0} : {1'b0, p11_lf}});
+                        p12_zm <= 48'(delta * weight);
+                    end else if (DS_LINZ)
+                        p12_zm <= 48'(42'(d11.dz) * 42'(d11.wbuf ? {(d11.zlt ? yf : 9'd256 - yf), 9'd0}
+                                                               : {1'b0, d11.zlt ? p11_lf : p11_lfn}));
                     else if (d11.wbuf) p12_zm <= 48'(d11.dz * (d11.zlt ? yf : 9'd256 - yf));
                     else            p12_zm <= 48'(p11_zp * d11.xrecip);
                     p12_zfull <= DS_LINZ && !d11.wbuf && !d11.zlt && p11_lf0;
@@ -2116,11 +2332,15 @@ module gpu3d_raster #(
                     if (DS_LIN17)  off = !d12.lin ? 16'(p12_ap[k] >> 8) : p12_full[k] ? 16'(d12.ad[k]) : 16'(p12_ap[k] >> 17);
                     else if (!d12.lin) off = 16'(p12_ap[k] >> 8);
                     cy = DS_TEXRND && DS_LIN17 && d12.lin && !p12_full[k] && k >= 3 && (&p12_ap[k][16:12]);
-                    if (DS_LIN17) p13_av[k] <= 16'((36'(p12_ma[k]) * 36'(p12_mf[k]) + 36'(p12_mc[k])) >> 17);
+                    if (SPAN_ENDPOINTS) p13_av[k] <= p13_weighted[k];
+                    else if (DS_LIN17) p13_av[k] <= 16'((36'(p12_ma[k]) * 36'(p12_mf[k]) + 36'(p12_mc[k])) >> 17);
                     else          p13_av[k] <= sd_abase[k] + off + 16'(cy);
                 end
-                p13_z <= d12.zbase + 24'(DS_LINZ ? (p12_zfull ? 48'(d12.dz) : (p12_zm >> 17))
-                                         : d12.wbuf ? (p12_zm >> 8) : (p12_zm >> 13));
+                // For signed Z/W deltas the slice is the low 24 bits of
+                // the signed floor. Add the left endpoint at the same edge.
+                if (SPAN_ENDPOINTS && DS_LINZ) p13_z <= d12.zbase + p12_zm[40:17];
+                else p13_z <= d12.zbase + 24'(DS_LINZ ? (p12_zfull ? 48'(d12.dz) : (p12_zm >> 17))
+                                            : d12.wbuf ? (p12_zm >> 8) : (p12_zm >> 13));
                 if (DS_LIN17) p13_tv <= 9'((36'(p12_ta) * 36'(p12_tf) + {p12_tc, 17'd0}) >> 17);
                 else p13_tv <= d12.tbase + (DS_LIN17 ? (!d12.lin ? 9'(p12_tp >> 8) : p12_tfull ? 9'(d12.tad) : 9'(p12_tp >> 17))
                                                 : (d12.lin ? ls_toff : 9'(p12_tp >> 8)));
@@ -2160,8 +2380,19 @@ module gpu3d_raster #(
                     logic [31:0] lx, lf;
                     logic [31:0] at;
                     logic [4:0]  pa;
+                    logic        tx;
                     at = d19.attr;              // struct fields into plain locals first
                     pa = at[20:16];
+                    // SHREG: P20's span-only shade selects (above)
+                    tx = dcnt[0] && sd_late2_tx;
+                    p20_shtex <= tx;
+`ifdef G3D_SHDEC_MUT
+                    p20_shdec <= at[4];                 // (mutant: an untextured pixel modulates with the texel)
+`else
+                    p20_shdec <= at[4] || !tx;
+`endif
+                    p20_shta <= tx ? p19_ta : 5'd0;
+                    p20_wire <= pa == 5'd0;
                     vr = p19_sv[5:0]; vg = p19_sv[11:6]; vb = p19_sv[17:12];
                     hr = exp5(p19_toon[4:0]); hg = exp5(p19_toon[9:5]); hb = exp5(p19_toon[14:10]);
                     if (FEAT_TOON && at[5:4] == 2'd2) begin             // toon / highlight (same late descriptor)
@@ -2198,4 +2429,79 @@ module gpu3d_raster #(
         end
     end
 
+endmodule
+
+// Two independent 12-bit digits in one sum-of-products DSP. A decal
+// digit is at most 63*32, and a modulated digit at most 63*64.
+module gpu3d_shade_pair #(
+    parameter bit ALPHA_TOP = 1'b0
+) (
+    input  logic        decal,
+    input  logic [4:0]  ta,
+    input  logic [5:0]  lo_t, lo_v, hi_t, hi_v,
+    output logic [5:0]  lo_colour, hi_colour
+);
+    // The packed digits' colours: t (low digit, a) and v (high digit, b) themselves when decal, + 1 when
+    // modulating, as the chains' carry in (no select after the chains). ALPHA_TOP's decal high digit is unused.
+`ifdef G3D_SHADE_CIN_MUT
+    wire [5:0] at1 = lo_t + 6'(decal);                                 // (mutant: the carry in inverted)
+`else
+    wire [5:0] at1 = lo_t + 6'(!decal);                                // modulate: t + 1, wrapping to 0 at 63
+`endif
+    wire [5:0] bv1 = hi_v + 6'(!decal);                                // modulate: v + 1, wrapping to 0 at 63
+    // the unpacked operands to 64 (the chain's carry): at 63 a modulated digit is (c + 1) * 64, whose minus one
+    // >> 6 is c, so only the packed side's 63 (its + 1 wraps to 0) keeps a special case
+`ifdef G3D_SHADE_V64_MUT
+    wire [6:0] lv1 = {1'b0, lo_v + 6'd1};                              // (mutant: v + 1 wraps at 63)
+`else
+    wire [6:0] lv1 = {1'b0, lo_v} + 7'd1;
+`endif
+    // (ALPHA_TOP: the alpha digit has no special case; its operands are below 32, kept to 6 bits as they were)
+    wire [6:0] ht1 = ALPHA_TOP ? {1'b0, 6'(hi_t + 6'd1)} : {1'b0, hi_t} + 7'd1;
+    wire [17:0] a = {decal && !ALPHA_TOP ? hi_t : 6'd0, 6'd0, at1};
+    wire [17:0] b = {bv1, 6'd0, decal ? lo_v : 6'd0};
+    // decal: (t * ta + v * (31 - ta)) >> 5, with ta 31 the texel and ta 0 the vertex colour whole: there x = 32
+    // (y = 0) and y = 32 (x = 0), so the digit >> 5 is that colour (63 * 32 < 2^12: no carry into the next digit)
+    wire       ta0 = ta == 5'd0;
+`ifdef G3D_SHADE_FOLD_MUT
+    wire       ta31 = 1'b0;                                            // (mutant: ta 31 blends 31/32 of the texel)
+`else
+    wire       ta31 = &ta;
+`endif
+    wire [6:0] x = decal ? {1'b0, ta31, ta31 ? 5'd0 : ta} : lv1;
+    wire [6:0] y = decal ? {1'b0, ta0, ta0 ? 5'd0 : ~ta} : ht1;
+    (* multstyle = "dsp" *) wire [29:0] sum = a * x + b * y;
+    // A digit minus one is used from bit 6 (bit 5: the alpha) up, so its
+    // low bits only lend a borrow: (d - 1) >> k is (d >> k) - (d's low k bits == 0).
+`ifdef G3D_SHADE_DEC_MUT
+    wire [5:0] low_minus_one = sum[11:6] - 6'(sum[4:0] == 5'd0);      // (mutant: bit 5 left out of the borrow)
+`else
+    wire [5:0] low_minus_one = sum[11:6] - 6'(sum[5:0] == 6'd0);      // (sum[11:0] - 1) >> 6
+`endif
+    wire [5:0] high_minus_one = sum[23:18] - 6'(sum[17:12] == 6'd0);  // (sum[23:12] - 1) >> 6
+    wire [4:0] alpha_minus_one = sum[21:17] - 5'(sum[16:12] == 5'd0); // ((sum[23:12] - 1) >> 5) & 31
+
+    // When one modulation operand is 64 the rounded result is the
+    // other original colour. This also covers two full-intensity inputs.
+    // (64 on the unpacked side is in the product; on the packed side it wraps to 0)
+    assign lo_colour = decal ? sum[10:5] :
+                       (&lo_t) ? lo_v : low_minus_one;
+    assign hi_colour = ALPHA_TOP ? (decal ? hi_v : {1'b0, alpha_minus_one}) :
+                       decal ? sum[22:17] :
+                       (&hi_v) ? hi_t : high_minus_one;
+endmodule
+
+module gpu3d_palette_mix_pair (
+    input  logic [9:0] first_colour, second_colour,
+    input  logic [1:0] mode,
+    output logic [9:0] colour
+);
+    wire [2:0] first_weight = mode == 2'd1 ? 3'd4 : mode == 2'd2 ? 3'd5 : 3'd3;
+    wire [2:0] second_weight = 3'd0 - first_weight;
+    wire [12:0] first_digits = {first_colour[9:5], 3'b000, first_colour[4:0]};
+    wire [12:0] second_digits = {second_colour[9:5], 3'b000, second_colour[4:0]};
+    // Both weighted sums are at most 31*8, with no carry from red to green.
+    (* multstyle = "dsp" *) wire [15:0] mixed = first_digits * first_weight
+                                             + second_digits * second_weight;
+    assign colour = {mixed[15:11], mixed[7:3]};
 endmodule

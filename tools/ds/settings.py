@@ -10,9 +10,11 @@ core cannot drift (openfpga-PlayStation's pattern: docs/pocket-stick-settings.md
 
 Each row: (name, APF variable id, bridge address, packet bit, width,
 default value, [(value, option label), ...]). APF's defaultval is the
-option's position, so package.py looks it up from the default value. A
-list whose options are reordered gets a new id, so a saved position resets
-to the default instead of picking another option. Labels are Title Case
+default option's VALUE, not its position: with Off listed first (position
+0, value 1) and defaultval 1, the Pocket defaulted to Off (the maintainer,
+2026-11-27), so interact_variables emits the default value for every list.
+A row whose id is in CHECKS is an APF checkbox ('check': value 1 on, 0 off)
+instead of a list. Labels are Title Case
 and at most MAX_LABEL characters: the Pocket's menu cut "L: Layout | R:
 Touch Mode" after 19 (#217), in a proportional font.
 """
@@ -38,18 +40,24 @@ SETTINGS = [
     # rotated modes 2 (Left) and 3 (Right) for book-style games
     ('Screen Rotation', 8, 0x5000_0010, 4, 2, 0, [
         (0, 'Off'), (1, 'Left'), (2, 'Right')]),
-    # Aspect Ratio (2026-11-14; openfpga-PlayStation's "Aspect Ratio: Original / Fill Screen"): single-screen layouts
-    # only (top only, bottom only): Fill Screen sends them through video.json mode 6 at the Pocket's 10:9, 16:9
-    # docked. Stacked stays Original (two screens can't fill the Pocket); rotated single screens too (APF has 8
-    # scaler modes: their two Fill twins don't fit)
-    ('Aspect Ratio', 15, 0x5000_002C, 18, 1, 0, [
-        (0, 'Original'), (1, 'Fill Screen')]),
-    # the maintainer 2026-11-27: "Screen Toggle" and "Cursor Toggle", named for what they toggle (ids, values and
-    # defaults unchanged, so saved choices carry over; 0 = the combo on, listed first so it is the default)
-    ('Screen Toggle', 9, 0x5000_0014, 0, 1, 0, [
-        (0, 'SELECT + L/R'), (1, 'Off')]),
-    ('Cursor Toggle', 10, 0x5000_0018, 1, 1, 0, [
-        (0, 'SELECT + A/B/X/Y'), (1, 'Off')]),
+    # Fill Single Screen (2026-11-14 as "Aspect Ratio: Original / Fill Screen"; a checkbox since 2026-12-01, as
+    # openfpga-PlayStation's "Fill Screen" of 2026-11-29; same id, address and bit, so saved choices carry over): single-screen
+    # layouts only (top only, bottom only) go through video.json mode 6 at the Pocket's 10:9, 16:9 docked. Stacked
+    # keeps its shape (two screens can't fill the Pocket); rotated single screens too (APF has 8 scaler modes: their
+    # two Fill twins don't fit)
+    ('Fill Single Screen', 15, 0x5000_002C, 0, 1, 0, [
+        (0, 'Off'), (1, 'On')]),
+    # the maintainer 2026-11-27: "Screen Toggle" and "Cursor Toggle", named for what they toggle, options Off or the combo (ids, values and
+    # defaults unchanged, so saved choices carry over; 0 = the combo on). Screen Toggle 2 bits since 2026-11-27
+    # (nds_controls toggle): L3, a docked controller's left stick button, cycles the layouts forward (R3 stays the
+    # pen); Off and SELECT + L/R keep their values
+    # Off is listed first (2026-12-01) and the combo stays the default: defaultval is the default's value (0),
+    # which the Pocket reads as a value (Off first with defaultval 1, its position then, defaulted to Off: the maintainer
+    # 2026-11-27; main 94c836cb6 had moved the combo first as a workaround)
+    ('Screen Toggle', 16, 0x5000_0014, 18, 2, 0, [
+        (1, 'Off'), (0, 'SELECT + L/R')]),
+    ('Cursor Toggle', 17, 0x5000_0018, 1, 1, 0, [
+        (1, 'Off'), (0, 'SELECT + A/B/X/Y')]),
     # Cursor Speed: Slow 1, Normal 3, Fast 6 px/frame (the maintainer wants it faster;
     # ids 3 and 5 were earlier speed sets, so a new id resets saved positions)
     ('Touch: Cursor Speed', 6, 0x5000_0008, 2, 2, 1, [
@@ -60,19 +68,26 @@ SETTINGS = [
 ] + [(f'Touch: {b} Button', vid, addr, bit, 3, dv, GESTURES)
      for b, vid, addr, bit, dv in [('A', 11, 0x5000_001C, 6, 1), ('B', 12, 0x5000_0020, 9, 0),
                                    ('X', 13, 0x5000_0024, 12, 0), ('Y', 14, 0x5000_0028, 15, 0)]]
-PACKET_BITS = 19
+PACKET_BITS = 20
 MAX_LABEL = 19   # 18 until "Touch: Cursor Speed" (2026-11-06); the menu showed 19 in #217
 # RTL names of settings renamed in the menu, so the header's localparams stay put
 TAGS = {f'Touch: {b} Button': f'{b}_IN_TOUCH_MODE' for b in 'ABXY'} | {'Touch: Cursor Speed': 'CURSOR_SPEED',
-        'Screen Toggle': 'SELECT_LR', 'Cursor Toggle': 'SELECT_ABXY'}
+        'Screen Toggle': 'SELECT_LR', 'Cursor Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO'}
+CHECKS = {15}    # APF 'check' variables (ids): Fill Single Screen
 
 
 def interact_variables():
     out = []
     for name, vid, addr, _, _, default, options in SETTINGS:
+        if vid in CHECKS:
+            assert sorted(v for v, _ in options) == [0, 1], name
+            out.append({'name': name, 'id': vid, 'type': 'check', 'enabled': True, 'persist': True,
+                        'writeonly': True, 'address': f'0x{addr:08X}', 'defaultval': default,
+                        'value': 1, 'value_off': 0})
+            continue
         out.append({'name': name, 'id': vid, 'type': 'list', 'enabled': True, 'persist': True,
                     'writeonly': True, 'address': f'0x{addr:08X}',
-                    'defaultval': [v for v, _ in options].index(default),
+                    'defaultval': [v for v, _ in options].index(default),   # position: Off first with value-defaultval 0 defaulted to Off (the maintainer 2026-12-01), so the Pocket reads a position
                     'options': [{'value': v, 'name': t} for v, t in options]})
     return out
 

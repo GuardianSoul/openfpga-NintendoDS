@@ -28,9 +28,10 @@ struct B
     std::function<void(u32, B&)> perline;
     std::vector<Chunk> pending;         // memory writes before the next line
     // rewrite `len` bytes of the memory image at `off` between lines
-    void poke(const void* at, u32 len)
+    void poke(const void* at, u32 len, int view = -1)
     {
         Chunk c;
+        c.view = view;
         c.off = (const u8*)at - (const u8*)m;
         c.data.resize(len);
         for (auto& v : c.data) v = rng.next();
@@ -519,6 +520,35 @@ std::vector<Segment> builtin_scenes()
             if (y % 8 == 0) b.l3d_rand(40);
         };
         add(b);
+    }
+    // G2D_WSPLIT 3 (the GS stats-panel fix): two frames of one 4bpp text layer per engine whose map uses only tiles
+    // 0-3, so their blocks stay cached; then (vbl) both engines' tiles rewritten before frame 2 (VBlank: a full BG
+    // restart, G2D_VBL_MUT drops it), (active) engine B's rewritten at lines 96 and 150 of frame 1 and 40 of frame 2
+    // (visible lines: B turns volatile), (lcdc) engine A's rewritten before frame 2 through the LCDC view
+    for (int v = 0; v < 3; v++)
+    {
+        static const char* nm[] = {"wsplit-vbl", "wsplit-active", "wsplit-lcdc"};
+        B b(nm[v], 900 + v);
+        b.memory();
+        for (int e = 0; e < 2; e++)
+        {
+            u8* bg = e ? b.m->bbg : b.m->abg;
+            for (int i = 0; i < 0x800; i += 2) { u16 t = b.rng.r(4) | b.rng.r(16) << 12; bg[i] = t; bg[i + 1] = t >> 8; }
+            b.w32(e, 0, disp(0, 1));
+            b.w16(e, 0x008, 1 << 2);          // BG0: 4bpp, char base 16 KB, map base 0, 256x256
+            b.w16(e, 0x010, 0); b.w16(e, 0x012, 0);
+            b.w16(e, 0x050, 0);
+        }
+        if (v == 1)
+            b.perline = [](u32 y, B& b) { if (y == 96 || y == 150) b.poke(b.m->bbg + 0x4000, 128); };
+        Segment s1 = b.build();
+        if (v == 0) { b.poke(b.m->abg + 0x4000, 128); b.poke(b.m->bbg + 0x4000, 128); }
+        if (v == 2) b.poke(b.m->abg + 0x4000, 128, 4);
+        if (v == 1) b.perline = [](u32 y, B& b) { if (y == 40) b.poke(b.m->bbg + 0x4000, 128); };
+        b.seg.steps.clear();
+        Segment s2 = b.build();
+        s1.steps.insert(s1.steps.end(), s2.steps.begin(), s2.steps.end());
+        out.push_back(s1);
     }
     return out;
 }

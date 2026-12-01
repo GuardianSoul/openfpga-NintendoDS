@@ -36,7 +36,7 @@ module tb_g3dcache_eq;
         .b_req(b_req[0]), .b_blk(b_blk[0]), .b_ack(b_ack[0]), .b_rvalid(b_rvalid[0]), .b_rdata(b_rdata[0]));
     logic new_idle_look, new_busy;
     generate if (V2) begin : g_v2
-        nds_g3d_cache2 #(.AW(AW), .LW(LW), .QL(QL), .SCAN(SCAN)) u_new (.clk, .clk2(1'b0), .rst, .flush, .req, .addr, .valid(valid[1]), .data(data[1]),
+        nds_g3d_cache2 #(.AW(AW), .LW(LW), .QL(QL), .SCAN(SCAN), .WAYS(WAYS)) u_new (.clk, .clk2(1'b0), .rst, .flush, .req, .addr, .valid(valid[1]), .data(data[1]),
             .b_req(b_req[1]), .b_blk(b_blk[1]), .b_ack(b_ack[1]), .b_rvalid(b_rvalid[1]), .b_rdata(b_rdata[1]));
         assign new_idle_look = u_new.st == u_new.C_IDLE && u_new.n != 0 && !u_new.tc_busy;
         assign new_busy = u_new.tc_busy;

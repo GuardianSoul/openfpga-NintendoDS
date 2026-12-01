@@ -238,6 +238,8 @@ static void apply(Mem& m, const std::vector<Chunk>& ch)
     for (auto& c : ch) memcpy((u8*)&m + c.off, c.data.data(), c.data.size());
 }
 
+static u32 s_line_of(const Step& sp) { return sp.st.line; }
+
 static int g_skip = 0;   // --skip N: the scheduler drops every Nth line's BG jobs (late line)
 
 static bool run_segment(const Segment& seg, int lat, int dcyc, int maxq, int jitter, int maxlines, Stats& tot)
@@ -259,8 +261,24 @@ static bool run_segment(const Segment& seg, int lat, int dcyc, int maxq, int jit
         apply(*rm, sp.mem);
         // a VRAM change (anything past palette and OAM) is a VRAM write for
         // the caches (PERSIST)
+        // (WSPLIT builds: gpu2d_wdec's inputs per write: the view from the region written, VBlank when the
+        // write comes before line 0 of a later frame)
         for (auto& c : sp.mem)
-            if (c.off >= 4096) { rtl.m->vram_wr = 1; rtl.tick(); rtl.m->vram_wr = 0; break; }
+            if (c.off >= 4096)
+            {
+                int view = c.view;
+                if (view < 0)
+                {
+                    u32 o = c.off;
+                    auto in = [&](const void* r, size_t n) { u32 b = (const u8*)r - (const u8*)rm.get(); return o >= b && o < b + n; };
+                    view = in(rm->abg, sizeof(rm->abg)) ? 0 : in(rm->bbg, sizeof(rm->bbg)) ? 1 : in(rm->aobj, sizeof(rm->aobj)) ? 2
+                         : in(rm->bobj, sizeof(rm->bobj)) ? 3 : 4;
+                }
+                rtl.m->vram_wr = 1; rtl.m->w_v = 1; rtl.m->w_arm7 = 0; rtl.m->w_view = view;
+                rtl.m->w_vbl = i > 0 && s_line_of(sp) == 0; rtl.m->w_chg = 0;
+                rtl.tick();
+                rtl.m->vram_wr = 0; rtl.m->w_v = 0;
+            }
         const LineState& s = sp.st;
         bool fresh = i == 0 || seg.steps[i - 1].st.line + 1 != s.line;
         rtl.load(s);

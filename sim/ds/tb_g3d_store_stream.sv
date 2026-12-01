@@ -20,7 +20,8 @@
 //   +scene=7  1,536 quads, 6,144 records: the last frame size the 13-bit store handled (equivalence edge)
 //   +seed=N   the random scene's seed
 //   +beatlog=FILE  every beat and PSRAM access with its clock (old/new store equivalence: the logs must be identical)
-module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1'b0, parameter int SL = 5, parameter int CL = 7);
+module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1'b0, parameter int SL = 5, parameter int CL = 7,
+    parameter int WQ_AW = 4, parameter bit URG = 1'b0);
     logic clk = 0;
     always #5 clk = !clk;
     logic rst = 1;
@@ -55,13 +56,20 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
     logic [22:2]  p_addr;
     logic [31:0]  p_wdata, p_rdata = '0;
 
-    nds_g3d_store #(.SL(SL), .CL(CL), .STREAM(STREAM), .DROP(DROP)) dut (.clk, .rst, .po_valid, .po_ready, .po_type, .po_data,
+    nds_g3d_store #(.SL(SL), .CL(CL), .STREAM(STREAM), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG)) dut (.clk, .rst, .po_valid, .po_ready, .po_type, .po_data,
         .po_index, .po_wv, .po_wk, .po_wd, .so_we, .so_pos, .so_idx, .so_done, .so_count, .drawing, .lists_bld,
         .frame_go, .abort, .diag_ld, .ps_line_req, .ps_line_y, .y_lim, .ps_valid, .ps_ready, .ps_type, .ps_data,
 `ifndef PS_ONE_PORT
         .ps_vdata,
 `endif
-        .p_req, .p_we, .p_addr, .p_wdata, .p_ack, .p_rvalid, .p_rdata, .p_wdrained(1'b1));
+        .p_req, .p_we, .p_addr, .p_wdata, .p_ack, .p_rvalid, .p_rdata, .p_wdrained(1'b1), .p_urg);
+    logic         p_urg;
+    // +pslow=N: each PSRAM request waits 2..2+N clocks (default 3), so a slow memory fills the write queue
+    int           pslow = 3;
+    initial void'($value$plusargs("pslow=%d", pslow));
+    int           n_urg = 0, n_full = 0;
+    always @(posedge clk) begin n_urg += p_urg; n_full += po_valid && !po_ready && !dut.building; end
+    final $display("STATS urg %0d queue-full %0d", n_urg, n_full);
 
     // PSRAM model: a request is taken after 2-5 clocks; a read then returns its 4 words a clock apart
     logic [31:0] mem [logic [22:2]];
@@ -72,7 +80,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         if (rd_left > 0) begin
             p_rvalid <= 1; p_rdata <= mem.exists(rd_a) ? mem[rd_a] : 32'hDEAD0000; rd_a <= rd_a + 1; rd_left <= rd_left - 1;
         end else if (p_req && !p_ack) begin
-            if (p_wait == 0) p_wait <= 2 + $urandom_range(0, 3);
+            if (p_wait == 0) p_wait <= 2 + $urandom_range(0, pslow);
             else if (p_wait == 1) begin
                 p_wait <= 0; p_ack <= 1;
                 if (p_we) mem[p_addr] = p_wdata;

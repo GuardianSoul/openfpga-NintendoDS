@@ -80,7 +80,8 @@ struct LineOut
 
 // A run of consecutive lines rendered from the same starting memory. Memory
 // changes between lines are recorded as chunk updates applied before a line.
-struct Chunk { u32 off; std::vector<u8> data; };
+// view: the write's view for gpu2d_wdec (address bits 23:21; -1: from the region written, see tb_gpu2d.cpp)
+struct Chunk { u32 off; std::vector<u8> data; int view = -1; };
 struct Step
 {
     LineState st;

@@ -66,9 +66,9 @@ module nds_cart #(
     input  logic        sv_ack,
     input  logic [31:0] sv_rdata
 );
-    logic [15:0] spicnt;
+    logic [15:0] spc;               // AUXSPICNT but bit 7 (busy: spicnt below)
     logic [7:0]  spidata;
-    logic        ro_start, ro_drq;  // ROMCTRL bits 31, 23
+    logic        ro_start;          // ROMCTRL bit 31 (bit 23, ro_drq: below)
     logic [39:0] cmd;               // byte 0 (the command) in [7:0]
     // the last byte's 4 KiB page (bits 28:12 of rom_size - 1; the low bits are not used): the static size's page less
     // the borrow, in a DSP block (nds_dsp_add; D1: blocks freed in gpu2d_bg)
@@ -94,18 +94,40 @@ module nds_cart #(
     wire rd   = io_req && !io_we && mine;
     wire wr   = io_req && io_we && mine;
 
-    logic [10:0] sp_cnt;            // busy, in 33.51 MHz cycles
-    logic        sp_sel;            // chip select held
+    // busy, in 33.51 MHz cycles: loaded with 64 << baud (at most 512) and counted down to 0, so 10 bits (sp_cq);
+    // sp_cnt is its 11-bit view
+    logic [9:0]  sp_cq;
+`ifdef CART_SPC_MUT
+    wire  [10:0] sp_cnt = {2'b0, sp_cq[8:0]};             // (mutant: 9 bits, the slowest baud's 512 lost)
+`else
+    wire  [10:0] sp_cnt = {1'b0, sp_cq};
+`endif
+    // AUXSPICNT: bit 7 (busy) is set with the count's load (never 0) and cleared as it reaches 0, so it is
+    // sp_cnt != 0, a view (the register writes keep it)
+`ifdef CART_BSY_MUT
+    wire  [15:0] spicnt = {spc[15:8], sp_cnt > 11'd1, spc[6:0]};   // (mutant: busy ends a count early)
+`else
+    wire  [15:0] spicnt = {spc[15:8], sp_cnt != 11'd0, spc[6:0]};
+`endif
     logic [3:0]  sp_pos;            // bytes since select (saturates)
+    // chip select held: exactly while sp_pos is not 0 (a select's first byte sets sp_pos to 1, every release clears both;
+    // sp_pos saturates at 15, never wraps), so no flop of its own
+`ifdef CART_SEL_MUT
+    wire         sp_sel = sp_pos > 4'd1;                // (mutant: the select's first byte not counted)
+`else
+    wire         sp_sel = sp_pos != 4'd0;
+`endif
     logic [7:0]  sp_cmd, ir_cmd;
     logic [3:0]  sp_st;             // status register: [3:2] WP bits, [1] write enable
     logic [19:0] sp_a;              // address of the command
     logic [7:0]  pf;                // the byte a read returns next
     // an AUX SPI data write is taken in two clocks (timing: fabric address -> er_a/so_op): the
-    // write's clock sets busy, sp_cnt, sp_sel and sp_pos; the next one (sb_go) answers the byte
+    // write's clock sets busy, sp_cnt and sp_pos (sp_sel); the next one (sb_go) answers the byte
     // sb_v at position sb_p (the SPI busy bit holds the next byte back for >= 64 ticks)
     logic        sb_go;
-    logic [7:0]  sb_v;
+    // sb_v, the byte written, is held in spidata: the write's clock sets busy (sp_cnt >= 64) with sb_go, so the old
+    // answer is not readable from then on (reads show it only while not busy) and sb_go writes the new one
+    wire  [7:0]  sb_v = spidata;
     logic [3:0]  sb_p;
     // sb_so: the byte starts a save access (the block below sets so_v), from registers only: the erase
     // engine waits for it this clock, so the access still goes before the next erase word
@@ -162,14 +184,37 @@ module nds_cart #(
     end
     // ---- ROM transfer
     typedef enum logic [2:0] { R_IDLE, R_FETCH, R_FILL, R_READY, R_END } r_t;
-    r_t          rs;
+    (* syn_encoding = "compact" *) r_t rs;
+    // ROMCTRL bit 23 (a word is readable): every change of rs into R_READY sets it and every one out of it clears it
+    // (a transfer's start clears it too, where a case below may override rs: both or neither), so it is rs == R_READY
+`ifdef CART_DRQ_MUT
+    wire         ro_drq = rs == R_READY || rs == R_FILL;   // (mutant: a word shown while its line fills)
+`else
+    wire         ro_drq = rs == R_READY;
+`endif
     logic [28:0] raddr;             // next word's card address (DS ROMs are at most 512 MiB)
     logic [13:0] left;              // words left
     logic [1:0]  kind;              // 0 data, 1 chip ID, 2 zeros
-    logic [12:0] ra4;               // (adders in DSP blocks, nds_dsp_add)
-    logic [14:0] left_1;
-    nds_dsp_add #(.W(12)) u_ra4 (.clk, .a(raddr[11:0]), .b(12'd4), .s(ra4));
-    nds_dsp_add #(.W(14)) u_lf1 (.clk, .a(left), .b(14'h3FFF), .s(left_1));
+    // Both counters advance on the same data-port read. The unused
+    // middle bit absorbs the page offset's carry before the word count.
+    wire [24:0] rom_step_in = {left, 1'b0, raddr[11:2]};
+    localparam logic [24:0] ROM_STEP_ADD = {14'h3FFF, 1'b0, 10'd1};
+    wire [24:0] rom_step;
+`ifdef ALTERA_RESERVED_QIS
+    wire [53:0] rom_step_product;
+    cyclonev_mac #(
+        .operation_mode("m27x27"),
+        .ax_width(2), .ay_scan_in_width(25), .az_width(25),
+        .result_a_width(54),
+        .operand_source_may("preadder"), .preadder_subtract_a("false"),
+        .signed_max("false"), .signed_may("false")
+    ) u_rom_step (
+        .ax(2'd1), .ay(rom_step_in), .az(ROM_STEP_ADD), .resulta(rom_step_product)
+    );
+    assign rom_step = rom_step_product[24:0];
+`else
+    assign rom_step = rom_step_in + ROM_STEP_ADD;
+`endif
     // past the file's last 4 KiB page: raddr's page + ~the last page carries out exactly when raddr's page is the
     // greater (a + (2^17 - 1 - b) >= 2^17 iff a > b), in a DSP block (nds_dsp_add, D1)
     logic [17:0] rp_s;
@@ -190,7 +235,7 @@ module nds_cart #(
     always_ff @(posedge clk) begin
         irq <= 1'b0;
         if (rst) begin
-            rs <= R_IDLE; ro_start <= 1'b0; ro_drq <= 1'b0; spicnt <= 16'h8000; cmd <= 40'd0;
+            rs <= R_IDLE; ro_start <= 1'b0; spc <= 16'h8000; cmd <= 40'd0;
         end else begin
             // register writes
             if (wr) case (io_reg)
@@ -198,7 +243,7 @@ module nds_cart #(
                     logic [15:0] m, v;
                     m = {io_be[1] ? 8'hFF : 8'h00, io_be[0] ? 8'hFF : 8'h00};
                     v = io_wdata[15:0] & m;
-                    spicnt <= (spicnt & (~m | 16'h0080)) | (v & 16'hE043);
+                    spc <= (spc & ~m) | (v & 16'hE043);                     // (bit 7: spicnt's view)
                 end
                 3'd1: if (io_be[3]) begin
                     // a transfer starts on bit 31's rising edge with AUXSPICNT in ROM mode
@@ -214,7 +259,6 @@ module nds_cart #(
                         raddr <= {a[28:2], 2'b00};
                         left <= n;
                         kind <= cmd[7:0] == 8'hB7 ? 2'd0 : cmd[7:0] == 8'hB8 ? 2'd1 : 2'd2;
-                        ro_drq <= 1'b0;
                         rs <= n == 14'd0 ? R_END : R_FETCH;
                     end
                 end
@@ -226,21 +270,21 @@ module nds_cart #(
             case (rs)
                 R_FETCH: begin
                     if (kind != 2'd0 || r_past) begin
-                        ro_drq <= 1'b1; rs <= R_READY;
+                        rs <= R_READY;
                     end else if (cr_ack) begin
                         fw <= 2'd0; rs <= R_FILL;
                     end
                 end
                 R_FILL: if (cr_rvalid) begin
                     fw <= fw + 2'd1;
-                    if (fw == 2'd3) begin ro_drq <= 1'b1; rs <= R_READY; end
+                    if (fw == 2'd3) rs <= R_READY;
                 end
                 R_READY: if (rd && io_reg == 3'd4) begin
                     // the CPU (or DMA) took the word
-                    raddr <= {raddr[28:12], ra4[11:0]};
-                    left <= left_1[13:0];
-                    if (left == 14'd1) begin ro_drq <= 1'b0; rs <= R_END; end
-                    else if (kind != 2'd0 || ptr == 2'd3) begin ro_drq <= 1'b0; rs <= R_FETCH; end   // (the end of the ROM is checked per 16-byte line)
+                    raddr <= {raddr[28:12], rom_step[9:0], raddr[1:0]};
+                    left <= rom_step[24:11];
+                    if (left == 14'd1) rs <= R_END;
+                    else if (kind != 2'd0 || ptr == 2'd3) rs <= R_FETCH;   // (the end of the ROM is checked per 16-byte line)
                 end
                 R_END: begin
                     ro_start <= 1'b0;
@@ -252,16 +296,15 @@ module nds_cart #(
         end
         // ---- save chip
         if (rst) begin
-            sp_cnt <= 11'd0; sp_sel <= 1'b0; sp_pos <= 4'd0; spidata <= 8'd0; sp_st <= 4'd0;
+            sp_cq <= 10'd0; sp_pos <= 4'd0; spidata <= 8'd0; sp_st <= 4'd0;
             sp_cmd <= 8'd0; ir_cmd <= 8'd0; sp_a <= 20'd0;
             so_v <= 1'b0; sv_req <= 1'b0; er_k <= 2'd0; st_q <= 3'd0; sb_go <= 1'b0;
         end else begin
             if (tick && sp_cnt != 11'd0 && !(sp_cnt == 11'd1 && (so_v || (sv_req && !sv_er)))) begin
-                sp_cnt <= sp_cnt - 11'd1;
-                if (sp_cnt == 11'd1) spicnt[7] <= 1'b0;
+                sp_cq <= sp_cq - 10'd1;
             end
             // releasing chip select by clearing bit 13
-            if (wr && io_reg == 3'd0 && io_be[1] && !io_wdata[13]) begin sp_sel <= 1'b0; sp_pos <= 4'd0; end
+            if (wr && io_reg == 3'd0 && io_be[1] && !io_wdata[13]) sp_pos <= 4'd0;
             // memory: one access at a time; SPI accesses first, then the erase
             if (sv_req) begin
                 if (sv_ack) begin
@@ -296,10 +339,8 @@ module nds_cart #(
             if (wr && io_reg == 3'd0 && io_be[2] && spicnt[15] && spicnt[13] && !spicnt[7]) begin
                 logic [3:0]  p;
                 p = sp_sel ? sp_pos : 4'd0;
-                sb_go <= 1'b1; sb_v <= io_wdata[23:16]; sb_p <= p;
-                spicnt[7] <= 1'b1;
-                sp_cnt <= 11'd64 << spicnt[1:0];
-                sp_sel <= spicnt[6];
+                sb_go <= 1'b1; spidata <= io_wdata[23:16]; sb_p <= p;
+                sp_cq <= 10'd64 << spicnt[1:0];
                 sp_pos <= spicnt[6] ? (p == 4'hF ? p : p + 4'd1) : 4'd0;
             end
             if (sb_go) begin
@@ -363,7 +404,13 @@ module nds_cart #(
                             end
                             // erases: 64 KiB sector / 256-byte page from the address (filled with 0xFF)
                             if (sq == 4'd3 && sp_st[1] && (sp_cmd == 8'hD8 || sp_cmd == 8'hDB)) begin
-                                er_a <= a[19:2] & sz_w;
+                                // (only FLASH takes D8/DB, so sv_ab is 3 and this byte is the last address
+                                // byte: a is {sp_a[11:0], v}, without the choices above)
+`ifdef CART_ERA_MUT
+                                er_a <= {sp_a[11:0], v[7:2]};                       // (mutant: unmasked)
+`else
+                                er_a <= {sp_a[11:0], v[7:2]} & sz_w;
+`endif
                                 er_k <= sp_cmd == 8'hD8 ? 2'd2 : 2'd1;
                             end
                         end else r = 8'hFF;
@@ -388,7 +435,11 @@ module nds_cart #(
         logic [31:0] r;
         r = 32'd0;
         if (rd) case (io_reg)
+`ifdef CART_SBV_MUT
+            3'd0: r = {8'd0, (spicnt[15] && spicnt[13] && !(spicnt[7] && !sb_go)) ? spidata : 8'd0, spicnt};   // (mutant: the byte shown in sb_go's clock)
+`else
             3'd0: r = {8'd0, (spicnt[15] && spicnt[13] && !spicnt[7]) ? spidata : 8'd0, spicnt};
+`endif
             3'd1: r = {ro_start, 7'd0, ro_drq, 23'd0};
             3'd4: r = kind == 2'd0 ? (r_past ? 32'hFFFF_FFFF : q_rd) : kind == 2'd1 ? {1'b0, dsi, 13'd0, chip_id} : 32'd0;
             default: r = 32'd0;

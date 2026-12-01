@@ -63,9 +63,14 @@ module gpu2d
 ) (
     input  logic        clk,
     input  logic        rst,
-    input  logic        vram_wr,
-    input  logic        vram_wr_o,   // WSPLIT: the OBJ side's
-    input  logic [1:0]  vram_wr_e,   // WSPLIT 2: the BG side's, per engine
+    input  logic        vram_wr,     // WSPLIT 0: any VRAM write or VRAMCNT change
+    // WSPLIT 1-3: the write itself (gpu2d_wdec): a CPU/DMA VRAM write, from the ARM7, its view (address bits 23:21:
+    // 0 A BG, 1 B BG, 2 A OBJ, 3 B OBJ, 4-7 LCDC), in VBlank (vcount >= 192); and a VRAMCNT change
+    input  logic        w_v,
+    input  logic        w_arm7,
+    input  logic [2:0]  w_view,
+    input  logic        w_vbl,
+    input  logic        w_chg,
     input  logic        vw_v,        // AMF: a CPU/DMA write through a BG/OBJ view, its block
     input  blk_t        vw_blk,
     // state
@@ -268,10 +273,19 @@ module gpu2d
     logic [8:0]  olb_ra [2], olb_wa [2];
     logic        olb_we [2];
     logic [28:0] olb_wd [2];
+    // The BG side's clear of an entry (and the OBJ side's O_CLR) zeroes only its window and opaque bits without
+    // MOSAIC: an entry's other bits (priority, mosaic, flags, colour) are read only under its opaque bit (the BG
+    // side's OBJ pixel, the OBJ side's priority test), and the OBJ side's writes of a clear entry keep or replace
+    // them, so both RAMs take the OBJ side's data there and no select (the OBJ X mosaic reads them unguarded)
+    wire  [28:0] b_olb_wd = MOSAIC ? 29'd0 : {2'b00, o_olb_wd[26:0]};
     always_comb begin
         for (int p = 0; p < 2; p++) begin
             if (bg_busy && bg_slot_q == 1'(p)) begin
-                olb_ra[p] = b_olb_ra; olb_we[p] = b_olb_we; olb_wa[p] = b_olb_wa; olb_wd[p] = 29'd0;
+`ifdef G2D_OLBZ_MUT
+                olb_ra[p] = b_olb_ra; olb_we[p] = b_olb_we; olb_wa[p] = b_olb_wa; olb_wd[p] = {1'b0, o_olb_wd[27:0]};   // (mutant: the opaque bit kept)
+`else
+                olb_ra[p] = b_olb_ra; olb_we[p] = b_olb_we; olb_wa[p] = b_olb_wa; olb_wd[p] = b_olb_wd;
+`endif
             end else begin
                 olb_ra[p] = o_olb_ra; olb_we[p] = o_olb_we && obj_slot_q == 1'(p); olb_wa[p] = o_olb_wa; olb_wd[p] = o_olb_wd;
             end
@@ -460,10 +474,14 @@ module gpu2d
     logic bg_ubusy;
     assign bg_busy = bg_ubusy || ld || ld_q || ld_go;
 
+    logic       vram_wr_b, vram_wr_o;
+    logic [1:0] vram_wr_e;
+    gpu2d_wdec #(.WSPLIT(WSPLIT)) u_wdec (.vram_wr, .w_v, .w_arm7, .w_view, .w_vbl, .w_chg,
+        .bg(vram_wr_b), .obj(vram_wr_o), .eng(vram_wr_e));
     gpu2d_bg #(.ESPLIT(WSPLIT == 2), .VOL(WSPLIT == 3), .ER(ER), .THASH(THASH), .CBD(CBD), .PERSIST(PERSIST), .CFL(CFL), .AMF(AMF), .MAP_IDXW(MAP_IDXW), .TEX_IDXW(TEX_IDXW), .EXT_IDXW(EXT_IDXW), .PREFETCH(PREFETCH),
                .WST_RF(WST_RF), .MOSAIC(MOSAIC), .CAPTURE(CAPTURE), .EXT_TAG_MLAB(TAG_MLAB)) u_bg (
         .clk, .rst, .start(ld_go), .eng(ld_eng), .line(ld_line), .objslot(ld_slot),
-        .busy(bg_ubusy), .done(bg_done), .st(wst), .rf_raddr(b_rf_ra), .rf_rdata(rf_q), .rf_free(b_rf_free), .pre(b_pre), .capcnt, .cap_en, .lcdc_map, .vram_wr, .vram_wr_e, .vw_v, .vw_blk,
+        .busy(bg_ubusy), .done(bg_done), .st(wst), .rf_raddr(b_rf_ra), .rf_rdata(rf_q), .rf_free(b_rf_free), .pre(b_pre), .capcnt, .cap_en, .lcdc_map, .vram_wr(vram_wr_b), .vram_wr_e, .vw_v, .vw_blk,
         .fill_req(b_req), .fill_blk(b_blk), .fill_word(b_wd), .pf_ack(b_pf_ack), .fill_we(b_fwe), .fill_fblk(fblk), .fill_beat(fbeat), .fill_first(ffirst), .fill_last(flast),
         .fill_data(vr_rdata),
         .pal_raddr(bpal_ra), .pal_rdata(bpal_q),
@@ -486,10 +504,43 @@ module gpu2d
 
     gpu2d_obj #(.ER(ER), .PERSIST(PERSIST), .AMF(AMF), .OHASH(OHASH), .OPFT(OPFT), .TEX_IDXW(OTEX_IDXW), .EXT_IDXW(OEXT_IDXW), .MOSAIC(MOSAIC), .EXT_TAG_MLAB(TAG_MLAB)) u_obj (
         .clk, .rst, .start(obj_start), .clr(olb_dirty[obj_slot][obj_eng]), .eng(obj_eng), .line(obj_line),
-        .busy(obj_busy), .done(obj_done), .st(st_obj), .vram_wr(WSPLIT ? vram_wr_o : vram_wr), .vw_v, .vw_blk,
+        .busy(obj_busy), .done(obj_done), .st(st_obj), .vram_wr(vram_wr_o), .vw_v, .vw_blk,
         .fill_req(o_req), .fill_blk(o_blk), .fill_word(o_wd), .pf_ack(o_pf_ack), .fill_we(o_fwe), .fill_fblk(fblk), .fill_beat(fbeat), .fill_first(ffirst), .fill_last(flast),
         .fill_data(vr_rdata),
         .oam_raddr(o_oam_ra), .oam_rdata(oam_q), .pal_raddr(opal_ra), .pal_rdata(opal_q),
         .olb_raddr(o_olb_ra), .olb_rdata(olb_q[obj_slot_q]), .olb_we(o_olb_we), .olb_waddr(o_olb_wa),
         .olb_wdata(o_olb_wd), .stat_stall(stat_obj_stall));
+endmodule
+
+// gpu2d_wdec: which 2D caches a VRAM write or VRAMCNT change restarts (WSPLIT; moved from nds_top). The BG views are
+// 0x06000000-0x063FFFFF (view 0-1), the OBJ views 0x06400000-0x067FFFFF (2-3), LCDC 0x06800000- (4-7); a write through
+// one reaches only banks mapped there, which the other side never reads.
+//   bg:  restart every BG cache (WSPLIT 0: vram_wr; 1-2: a BG-view, LCDC or ARM7 write or VRAMCNT change; 3: an LCDC
+//        or ARM7 write, a VRAMCNT change, or a BG-view write in VBlank)
+//   obj: restart the OBJ caches (WSPLIT 0: vram_wr; else an OBJ-view, LCDC or ARM7 write or VRAMCNT change)
+//   eng: per engine (WSPLIT 2: engine e's generation, also on bg's LCDC/ARM7/VRAMCNT cases; 3: a write through engine
+//        e's BG view in the visible lines, which turns it volatile, gpu2d_bg VOL)
+module gpu2d_wdec #(parameter int WSPLIT = 0) (
+    input  logic       vram_wr,
+    input  logic       w_v, w_arm7,
+    input  logic [2:0] w_view,
+    input  logic       w_vbl, w_chg,
+    output logic       bg, obj,
+    output logic [1:0] eng
+);
+`ifndef G2D_VBL_MUT
+    wire bgv = w_vbl;
+`else   // mutant (simulation): a BG-view write in VBlank neither restarts nor turns an engine volatile
+    wire bgv = 1'b0;
+`endif
+    wire all = (w_v && (w_arm7 || w_view[2])) || w_chg;
+    assign bg  = WSPLIT == 0 ? vram_wr
+               : all || (w_v && !w_view[1] && (WSPLIT != 3 || bgv));
+    assign obj = WSPLIT == 0 ? vram_wr : all || (w_v && w_view[1]);
+    wire [1:0] own = {w_v && !w_arm7 && w_view == 3'd1, w_v && !w_arm7 && w_view == 3'd0};
+`ifndef G2D_WSPLIT_MUT
+    assign eng = WSPLIT == 3 ? own & {2{!w_vbl}} : {2{all}} | own;
+`else   // mutant (simulation): each engine's BG-view writes restart the other engine's generation
+    assign eng = WSPLIT == 3 ? own & {2{!w_vbl}} : {2{all}} | {own[0], own[1]};
+`endif
 endmodule

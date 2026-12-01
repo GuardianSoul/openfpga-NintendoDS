@@ -29,7 +29,10 @@ $(SND_BUILD)/golden/SPU.cpp: $(MELONDS)/src/SPU.cpp tools/melonds-census/ds-rule
 	@mkdir -p $(dir $@)
 	cp $< $@
 	patch -s -p2 -d $(dir $@) < tools/melonds-census/ds-rules-spu.patch
-SND_RULES  := $(if $(SND_STOCK),-DMELONDS_STOCK,-DDS_RULE_SPU_CAPTURE -DDS_RULE_SPU_CAP8)
+# The capture's rounding follows melonDS since R258/R260 were relaxed
+# (plan-next 18), so neither capture rule is defined: SND_DS_CAPTURE=1
+# compiles the DS's back in (the RTL before the relax matches that golden).
+SND_RULES  := $(if $(SND_STOCK),-DMELONDS_STOCK,$(if $(SND_DS_CAPTURE),-DDS_RULE_SPU_CAPTURE -DDS_RULE_SPU_CAP8,))
 
 $(SND_TB): $(SND_RTL) $(SND_SIM) $(SND_GOLD) sim/sound/spu_trace.h sim/sound/golden_snd.h \
            $(wildcard sim/sound/melonds_shim/*.h) sim/sound/sound.mk

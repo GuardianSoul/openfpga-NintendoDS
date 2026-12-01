@@ -58,7 +58,10 @@ ENUMS = {
           # PU (gpu3d_gxeng FF with LUNIT, GX_FAST): the polygon unit
           "PSTEP",                                             # PSTEP: the vertex step; true when it completes a polygon (side effect: the unit steps)
           "PTRIV",                                             # PTRIV: the polygon is wholly outside one plane (clipstart 0; trivial reject)
-          "TEX3"],                                             # TEX3: texture coordinate mode 3 (TEXM's latch)
+          "TEX3",                                              # TEX3: texture coordinate mode 3 (TEXM's latch)
+          "FRUN",                                              # FRUN (GX_PAR FU): the finish unit's phase xarg is not done (gpu3d_gxfu)
+          "PFIT",                                              # PFIT (gpu3d_gxeng MS): the clip-matrix rebuild fits the vector MAC
+          "PTF"],                                              # PTF (gpu3d_gxeng MS): the projection's translation row within 16 bits
     # index / loop operations (issue stage)
     "X": ["NOP", "SETX", "ADDX", "LCI", "LCR", "DIRTY", "MOVX", "SETXI"],
     # ALU operand X, Y
@@ -82,7 +85,8 @@ ENUMS = {
     # (the texture matrix's columns, then RawTexCoords << 12), VADD takes the next row; times MB
     "ACC": ["NONE", "LD", "ADD", "SUB", "ADDM", "VLD", "VADD", "VLDT"],
     # accumulator extraction (ACCX = acc >> shift, low 32 bits)
-    "XSH": ["S0", "S9", "S12", "S21", "S32"],      # S9, S12, S32 one-hot (gpu3d_gxeng selects by bit)
+    "XSH": ["S0", "S9", "S12", "S21", "S32", "X5", "X6", "S31"],   # S9, S12, S32 one-hot (gpu3d_gxeng selects by bit);
+                                                                   # S31 (7, exclusive): acc[62:31], toward zero with ADD
     # outputs, with this instruction's R (stage M)
     "O": ["NONE", "O0", "O1", "O2", "O3", "PUSHH", "PUSHV", "KEY",
           "NPNV", "OC", "SWAP", "BOX", "TDONE", "MRES", "OVF", "VPOS"],

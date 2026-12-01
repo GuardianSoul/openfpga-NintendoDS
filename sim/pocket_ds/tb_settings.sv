@@ -33,6 +33,7 @@ module tb_settings;
                 SET_SELECT_ABXY_IDX:   set_a[SET_SELECT_ABXY_BIT +: SET_SELECT_ABXY_W] <= set_v(SET_SELECT_ABXY_W);
                 SET_CURSOR_SPEED_IDX:  set_a[SET_CURSOR_SPEED_BIT +: SET_CURSOR_SPEED_W] <= set_v(SET_CURSOR_SPEED_W);
                 SET_SCREEN_ROTATION_IDX: set_a[SET_SCREEN_ROTATION_BIT +: SET_SCREEN_ROTATION_W] <= set_v(SET_SCREEN_ROTATION_W);
+                SET_ASPECT_RATIO_IDX:  set_a[SET_ASPECT_RATIO_BIT +: SET_ASPECT_RATIO_W] <= set_v(SET_ASPECT_RATIO_W);
                 SET_A_IN_TOUCH_MODE_IDX: set_a[SET_A_IN_TOUCH_MODE_BIT +: SET_A_IN_TOUCH_MODE_W] <= set_v(SET_A_IN_TOUCH_MODE_W);
                 SET_B_IN_TOUCH_MODE_IDX: set_a[SET_B_IN_TOUCH_MODE_BIT +: SET_B_IN_TOUCH_MODE_W] <= set_v(SET_B_IN_TOUCH_MODE_W);
                 SET_X_IN_TOUCH_MODE_IDX: set_a[SET_X_IN_TOUCH_MODE_BIT +: SET_X_IN_TOUCH_MODE_W] <= set_v(SET_X_IN_TOUCH_MODE_W);
@@ -47,10 +48,20 @@ module tb_settings;
     wire [7:0] cx, cy, px, py;
     wire [15:0] ds_keys;
     nds_controls dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT]}), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 3], set_b[SET_X_IN_TOUCH_MODE_BIT +: 3],
+        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .toggle(set_b[SET_SELECT_LR_BIT +: 2]), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 3], set_b[SET_X_IN_TOUCH_MODE_BIT +: 3],
                set_b[SET_B_IN_TOUCH_MODE_BIT +: 3], set_b[SET_A_IN_TOUCH_MODE_BIT +: 3]}),
-        .speed(set_b[SET_CURSOR_SPEED_BIT +: 2]), .layout_set(2'd0), .set_new(1'b0),
+        .speed(set_b[SET_CURSOR_SPEED_BIT +: 2]), .rotation(set_b[SET_SCREEN_ROTATION_BIT +: 2]),
+        .layout_set(2'd0), .set_new(1'b0),
         .layout, .touch, .cursor, .pen, .cur_x(cx), .cur_y(cy), .pen_x(px), .pen_y(py), .ds_keys);
+    // the same settings into FW = 1 (the shipped core): only its settings word (io_set, the firmware's gestures) is read
+    wire [13:0] fw_set;
+    nds_controls #(.FW(1)) dut_fw (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
+        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .toggle(set_b[SET_SELECT_LR_BIT +: 2]), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 3], set_b[SET_X_IN_TOUCH_MODE_BIT +: 3],
+               set_b[SET_B_IN_TOUCH_MODE_BIT +: 3], set_b[SET_A_IN_TOUCH_MODE_BIT +: 3]}),
+        .speed(set_b[SET_CURSOR_SPEED_BIT +: 2]), .rotation(set_b[SET_SCREEN_ROTATION_BIT +: 2]),
+        .layout_set(2'd0), .set_new(1'b0),
+        .layout(), .touch(), .cursor(), .pen(), .cur_x(), .cur_y(), .pen_x(), .pen_y(), .ds_keys(),
+        .io_we0(1'b0), .io_we1(1'b0), .io_take(1'b0), .io_wd(32'd0), .io_pend(), .io_r0(), .io_st(), .io_set(fw_set));
 
     localparam K_DOWN = 1, K_UP = 0, K_LEFT_ = 2, K_RIGHT = 3, K_A = 4, K_B = 5, K_X = 6, K_Y = 7, K_L = 8, K_R = 9, K_SEL = 14;
     task automatic wait_clk(input integer n); repeat (n) @(posedge clk); endtask
@@ -169,6 +180,46 @@ module tb_settings;
         release_(13);
         joy = 32'h8080_8080; ctype = 4'h1; frames(1); wait_clk(8);
         combo(K_L);                    check("stacked again", layout, 0);
+        // The displayed cursor follows the controls in both rotated layouts.
+        // The stored coordinates below are in DS space, before the scaler.
+        begin
+            int x0, y0;
+            setting(SET_CURSOR_SPEED_IDX, 1);
+            setting(SET_SCREEN_ROTATION_IDX, 1);
+            press(K_UP); check("rotated: Up still reaches the game", ds_keys[3:0], 4'b0001);
+            release_(K_UP);
+            combo(K_Y);
+            x0 = cx; y0 = cy;
+            press(K_UP); frames(1); release_(K_UP);
+            check("Left rotation: D-pad Up is DS Right (x)", cx, x0 + 3);
+            check("Left rotation: D-pad Up is DS Right (y)", cy, y0);
+            combo(K_L);
+            check("rotated bottom-only layout", layout, 2);
+            setting(SET_SCREEN_ROTATION_IDX, 2);
+            x0 = cx; y0 = cy;
+            press(K_RIGHT); frames(1); release_(K_RIGHT);
+            check("Right rotation: D-pad Right is DS Up (x)", cx, x0);
+            check("Right rotation: D-pad Right is DS Up (y)", cy, y0 - 3);
+            press(K_A);
+            check("rotated pen follows cursor (x)", px, cx);
+            check("rotated pen follows cursor (y)", py, cy);
+            release_(K_A);
+            combo(K_Y);
+            ctype = 4'h3;
+            joy = 32'h00F0_8080; frames(1); wait_clk(8);  // screen delta (+10, -11)
+            x0 = cx; y0 = cy;
+            frames(1); wait_clk(8);
+            check("Right rotation: right stick x", cx, x0 - 11);
+            check("Right rotation: right stick y", cy, y0 - 10);
+            setting(SET_SCREEN_ROTATION_IDX, 1);
+            frames(1); wait_clk(8);
+            x0 = cx; y0 = cy;
+            frames(1); wait_clk(8);
+            check("Left rotation: right stick x", cx, x0 + 11);
+            check("Left rotation: right stick y", cy, y0 + 10);
+            joy = 32'h8080_8080; ctype = 4'h1; frames(1); wait_clk(8);
+            combo(K_R);
+        end
         // Screen Rotation crosses with the other settings
         setting(SET_SCREEN_ROTATION_IDX, 2);
         check("Screen Rotation: right", set_b[SET_SCREEN_ROTATION_BIT +: 2], 2);
@@ -224,10 +275,10 @@ module tb_settings;
         check("gestures: cursor", cx * 256 + cy, 90 * 256 + 90);
         press(K_B);                    check("Swipe Right: B held back", ds_keys[K_B], 0);
         check("Swipe Right: no pen before the frame", pen, 0);
-        for (int k = 0; k <= 6; k++) begin
+        for (int k = 0; k <= 12; k++) begin
             frames(1); wait_clk(2);
             check("Swipe Right: pen down", pen, 1);
-            check("Swipe Right: x", px, 90 + 16 * k);
+            check("Swipe Right: x", px, 90 + 8 * k);
             check("Swipe Right: y", py, 90);
             if (k == 2) release_(K_B);
         end
@@ -272,30 +323,30 @@ module tb_settings;
         // a held button doesn't repeat a swipe; Swipe Up clamps at the top
         press(K_UP); frames(8); release_(K_UP);     // y 90 - 8 * 6 = 42
         press(K_Y);
-        for (int k = 0; k <= 6; k++) begin
+        for (int k = 0; k <= 12; k++) begin
             frames(1); wait_clk(2);
-            check("Swipe Up: y", py, 42 - 16 * k < 0 ? 0 : 42 - 16 * k);
+            check("Swipe Up: y", py, 42 - 8 * k < 0 ? 0 : 42 - 8 * k);
         end
         frames(3); wait_clk(2);        check("Swipe Up: no repeat while held", pen, 0);
         release_(K_Y);
-        // The other two swipe directions use the same six-frame travel.
+        // The other two swipe directions use the same 12-frame travel.
         setting(SET_A_IN_TOUCH_MODE_IDX, 5);    // Swipe Left, cursor (90,42)
         press(K_A);
-        for (int k = 0; k <= 6; k++) begin
+        for (int k = 0; k <= 12; k++) begin
             frames(1); wait_clk(2);
             check("Swipe Left: pen down", pen, 1);
-            check("Swipe Left: x", px, 90 - 16 * k < 0 ? 0 : 90 - 16 * k);
+            check("Swipe Left: x", px, 90 - 8 * k < 0 ? 0 : 90 - 8 * k);
             check("Swipe Left: y", py, 42);
         end
         frames(1); wait_clk(2); check("Swipe Left: pen up", pen, 0);
         release_(K_A);
         setting(SET_B_IN_TOUCH_MODE_IDX, 6);    // Swipe Down
         press(K_B);
-        for (int k = 0; k <= 6; k++) begin
+        for (int k = 0; k <= 12; k++) begin
             frames(1); wait_clk(2);
             check("Swipe Down: pen down", pen, 1);
             check("Swipe Down: x", px, 90);
-            check("Swipe Down: y", py, 42 + 16 * k);
+            check("Swipe Down: y", py, 42 + 8 * k);
         end
         frames(1); wait_clk(2); check("Swipe Down: pen up after 96 px", pen, 0);
         release_(K_B);
@@ -305,6 +356,64 @@ module tb_settings;
         check("Button: A reaches the game", ds_keys[K_A], 1);
         check("Button: no pen", pen, 0);
         release_(K_A);
+        frames(1); wait_clk(2);
+        check("rotated gestures: touch on", touch, 1); check("rotated gestures: stacked", layout, 0);
+        // Screen Rotation and the gestures (2026-11-29): a swipe goes the way it reads on the turned screen. Screen
+        // directions clockwise Up 0, Right 1, Down 2, Left 3; Left rotation: DS = screen + 1, Right: screen - 1 (as
+        // the D-pad above). A's swipe at its third point (16 px), each rotation x direction; and the firmware's kind
+        begin
+            int cwk[4] = '{0, 3, 2, 1};              // kind 4 Up, 5 Left, 6 Down, 7 Right -> clockwise index
+            int ddx[4] = '{0, 1, 0, -1}, ddy[4] = '{-1, 0, 1, 0};
+            int kcw[4] = '{4, 7, 6, 5};              // clockwise index -> kind
+            int x0, y0, d;
+            for (int r = 0; r < 3; r++) begin
+                setting(SET_SCREEN_ROTATION_IDX, r);
+                for (int sk = 4; sk < 8; sk++) begin
+                    setting(SET_A_IN_TOUCH_MODE_IDX, sk);
+                    d = (cwk[sk - 4] + (r == 1 ? 1 : r == 2 ? 3 : 0)) % 4;
+                    check($sformatf("rotation %0d swipe %0d: firmware kind", r, sk), fw_set[2:0], kcw[d]);
+                    x0 = cx; y0 = cy;
+                    press(K_A); frames(3); wait_clk(2);
+                    check($sformatf("rotation %0d swipe %0d: pen down", r, sk), pen, 1);
+                    check($sformatf("rotation %0d swipe %0d: x", r, sk), px, x0 + 16 * ddx[d]);
+                    check($sformatf("rotation %0d swipe %0d: y", r, sk), py, y0 + 16 * ddy[d]);
+                    release_(K_A); frames(12); wait_clk(2);
+                    check($sformatf("rotation %0d swipe %0d: ends", r, sk), pen, 0);
+                end
+                // a circle keeps its kind and its points (a turn keeps it clockwise)
+                setting(SET_A_IN_TOUCH_MODE_IDX, 2);
+                check($sformatf("rotation %0d circle: firmware kind", r), fw_set[2:0], 2);
+                x0 = cx; y0 = cy;
+                press(K_A); frames(2); wait_clk(2);
+                check($sformatf("rotation %0d circle: x", r), px, x0 + 10);
+                check($sformatf("rotation %0d circle: y", r), py, y0 - 22);
+                release_(K_A); frames(16); wait_clk(2);
+            end
+            setting(SET_A_IN_TOUCH_MODE_IDX, 0);
+            check("rotation off again: A Button", fw_set[2:0], 0);
+        end
+        // Screen Toggle 2, L3 (2026-11-27): a docked controller's left stick button cycles the layouts
+        // forward; R3 stays the pen. (Cursor Toggle off from here: SELECT and A/B/X/Y plain buttons)
+        setting(SET_SELECT_ABXY_IDX, 1);
+        setting(SET_SELECT_LR_IDX, 2);
+        check("Screen Toggle L3: 2 bits", set_b[SET_SELECT_LR_BIT +: 2], 2);
+        for (int i = 0; i < 3 && layout != 0; i++) begin press(12); release_(12); end
+        check("L3: stacked", layout, 0);
+        press(12);                     check("L3 next layout", layout, 1);
+        frames(2); wait_clk(8);        check("L3 held: one step", layout, 1);
+        release_(12);
+        press(12); release_(12);       check("L3 next layout again", layout, 2);
+        press(12); release_(12);       check("L3 wraps to stacked", layout, 0);
+        press(13); release_(13);       check("L3: R3 no layout change", layout, 0);
+        press(K_SEL); press(K_R);      check("L3: SELECT+R reaches the game", ds_keys[K_R], 1);
+        release_(K_R); release_(K_SEL); check("L3: SELECT+R no layout change", layout, 0);
+        ctype = 4'h3; frames(1); wait_clk(8);
+        press(13);                     check("L3: R3 is still the pen", pen, 1);
+        release_(13);
+        ctype = 4'h1; frames(1); wait_clk(8);
+        setting(SET_SELECT_LR_IDX, 0);
+        press(12); release_(12);       check("SELECT + L/R: L3 no layout change", layout, 0);
+        combo(K_R);                    check("SELECT + L/R again", layout, 1);
         if (errors == 0) $display("TEST PASSED"); else $display("TEST FAILED (%0d)", errors);
         $finish;
     end

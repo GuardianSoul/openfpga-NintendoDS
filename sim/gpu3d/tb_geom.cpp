@@ -68,11 +68,14 @@ u64 g_rfw = 0;
 int g_prof_from = 0, g_prof_to = 1 << 30, g_cur_frame = 0;
 bool g_fstat = false;
 FILE* g_podump = nullptr;         // --podump FILE: every polygon record (header, beats) and sort output in order, no cycles
+u64 g_async_reads = 0;          // trace R records served (run_trace)
+bool g_pofin = false;           // --pofin: the store refuses a background header through its step 2, takes it at step 3 (Rtl::cycle)
 
 u64 g_div_hist[100][128];
 extern std::vector<u64> g_prof_hist;
 extern u64 g_cmd_n[64], g_cmd_cyc[64];
-extern std::string g_pct;
+extern std::string g_pct, g_clog;
+extern bool g_luprof; extern u64 g_lu_n[2], g_lu_c[2][8], g_lu_nl[5], g_lu_nlc[5], g_lu_hist[400];
 unsigned long long g_tr_from = ~0ull, g_tr_to = 0;
 
 const u8 kNumParams[256] = {
@@ -129,6 +132,19 @@ struct Rtl
     {
         m->tick = cyc & 1;
         if (po_busy) { pseed = pseed * 1103515245u + 12345u; m->po_ready = (int)((pseed >> 16) % 100) >= po_busy; }
+        // --pofin: in the finish unit's background header phase 1 (FU_BG), the store refuses through step 2 and takes at
+        // step 3: a record still held at step 2 is taken between the two (gxfu's fin at step 3, GXFU_BG_FIN_MUT)
+        if (g_pofin)
+        {
+            auto* r = m->rootp;
+            if (r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__p1 && r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__hdr &&
+                r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__bgm)
+            {
+                u32 st = r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__s;
+                if (st <= 2) m->po_ready = 0;
+                else if (st == 3) m->po_ready = 1;
+            }
+        }
         m->clk = 0; m->clk_2x = 0;
         m->eval();
         // outputs valid in this cycle (transfers happen at the edge)
@@ -175,6 +191,62 @@ struct Rtl
             u32 pc = m->rootp->gpu3d_geom__DOT__u_eng__DOT__upc;
             if (g_prof_hist.empty()) g_prof_hist.resize(4096);
             g_prof_hist[m->dbg_idle ? 4095 : pc]++;
+            // --luprof (engine31 step 2): the lighting unit's clocks a NORMAL by kind: S_DLY, S_NT, S_LT (compute),
+            // S_FIN's drain, its writes, its write waits (the engine writes in M), its held writes (an unconfirmed
+            // speculative start); per busy interval, with the enabled lights
+            if (g_luprof)
+            {
+                auto* lr = r;
+                u32 st = lr->gpu3d_geom__DOT__u_eng__DOT__g_lu__DOT__u_light__DOT__st;
+                u32 cn = lr->gpu3d_geom__DOT__u_eng__DOT__g_lu__DOT__u_light__DOT__cnt;
+                u32 wn = lr->gpu3d_geom__DOT__u_eng__DOT__g_lu__DOT__u_light__DOT__wn;
+                bool hold = lr->gpu3d_geom__DOT__u_eng__DOT__lu_spec;
+                bool we = lr->gpu3d_geom__DOT__u_eng__DOT__we_m;
+                static u64 cur[8]; static bool on = false; static u32 lm = 0;
+                int k = -1;
+                if (st == 1) k = 0;                                   // S_DLY
+                else if (st == 2) k = 1;                              // S_NT
+                else if (st == 3) k = 2;                              // S_LT
+                else if (st == 4) k = cn < 2 ? 3 : wn >= 3 ? 3 : hold ? 6 : we ? 5 : 4;   // drain, write, wait, held
+                if (k >= 0)
+                {
+                    if (!on) { on = true; for (int i = 0; i < 8; i++) cur[i] = 0; lm = lr->gpu3d_geom__DOT__u_eng__DOT__g_lu__DOT__u_light__DOT__lmask; }
+                    cur[k]++;
+                }
+                else if (on)
+                {
+                    on = false; u64 t = 0; for (int i = 0; i < 7; i++) t += cur[i];
+                    int b = t > 152 ? 1 : 0; int nl = __builtin_popcount(lm & 15);
+                    g_lu_n[b]++; g_lu_nl[nl]++; g_lu_nlc[nl] += t;
+                    for (int i = 0; i < 7; i++) g_lu_c[b][i] += cur[i];
+                    if (t < 400) g_lu_hist[t]++;
+                }
+            }
+            // --clog FILE (engine31 study): one u32 a clock: upc[10:0], idle 11, pop 12, the popped entry's handler
+            // index [18:13], a parameter collect 19, fu_busy 20, we_m 21, rf_we 22, div_busy 23, v_opo 24,
+            // po beat out 25, lu_busy 26, TC1 lane step 27, pu_done 28, scalar MAC op 29, fu_rd 30, po held 31
+            static FILE* clog = g_clog.empty() ? nullptr : fopen(g_clog.c_str(), "wb");
+            if (clog)
+            {
+                bool pp = r->gpu3d_geom__DOT__u_eng__DOT__pop;
+                u32 tk = r->gpu3d_geom__DOT__u_eng__DOT__tx_k;
+                u32 w = (pc & 0x7FF) | ((u32)(m->dbg_idle != 0) << 11) | ((u32)pp << 12) |
+                        ((pp ? (u32)((r->UENT(rdata) >> 32) & 63) : 0u) << 13) |
+                        ((u32)(pp && r->gpu3d_geom__DOT__u_eng__DOT__mp && !r->gpu3d_geom__DOT__u_eng__DOT__mp_last) << 19) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__fu_busy != 0) << 20) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__we_m != 0) << 21) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__rf_we != 0) << 22) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__div_busy != 0) << 23) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__v_opo != 0) << 24) |
+                        ((u32)(m->po_valid && m->po_ready) << 25) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__lu_busy != 0) << 26) |
+                        ((u32)(tk != 0 && tk <= 4) << 27) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__pu_done != 0) << 28) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__b_acc != 0) << 29) |
+                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__fu_rd != 0) << 30) |
+                        ((u32)(m->po_valid && !m->po_ready) << 31);
+                fwrite(&w, 4, 1, clog);
+            }
             // --pct FILE: the busy cycles' {upc, xr1, xr2, xr3} as u16 (the engine-model study)
             static FILE* pct = g_pct.empty() ? nullptr : fopen(g_pct.c_str(), "wb");
             if (pct && !m->dbg_idle)
@@ -383,13 +455,27 @@ u32 bits(const u32* w, int lo, int n)
 }
 
 bool g_prof = false;
-std::string g_prof_dump, g_pct;
+std::string g_prof_dump, g_pct, g_clog;
+bool g_luprof = false; u64 g_lu_n[2], g_lu_c[2][8], g_lu_nl[5], g_lu_nlc[5], g_lu_hist[400];
 const char* g_dstime = nullptr;      // --dstime TRACE: the DS's time a flush (melonDS's exact command timing)      // --prof-dump FILE: executions per microinstruction address (4095: idle)
 std::vector<u64> g_prof_hist;
 u64 g_cmd_n[64], g_cmd_cyc[64];
 void prof_report()
 {
     if (!g_prof) return;
+    if (g_luprof)
+    {
+        static const char* nm[7] = {"dly", "nt", "lt", "drain", "write", "wwait", "held"};
+        for (int b = 0; b < 2; b++)
+        {
+            u64 t = 0; for (int i = 0; i < 7; i++) t += g_lu_c[b][i];
+            printf("LUPROF %s: %llu NORMALs, %.1f clk each:", b ? ">152" : "<=152", (unsigned long long)g_lu_n[b], g_lu_n[b] ? (double)t / g_lu_n[b] : 0.0);
+            for (int i = 0; i < 7; i++) printf(" %s %.1f", nm[i], g_lu_n[b] ? (double)g_lu_c[b][i] / g_lu_n[b] : 0.0);
+            printf("\n");
+        }
+        for (int l = 0; l < 5; l++) if (g_lu_nl[l]) printf("LUPROF lights %d: %llu NORMALs, %.1f clk each\n", l, (unsigned long long)g_lu_nl[l], (double)g_lu_nlc[l] / g_lu_nl[l]);
+        printf("LUPROF hist:"); for (int i = 0; i < 400; i++) if (g_lu_hist[i]) printf(" %d:%llu", i, (unsigned long long)g_lu_hist[i]); printf("\n");
+    }
     if (!g_prof_dump.empty())
         if (FILE* f = fopen(g_prof_dump.c_str(), "w"))
         {
@@ -836,6 +922,16 @@ int run_trace(const char* path, int max_frames, bool verbose)
             g_cur_frame = frames;
             if (max_frames && frames >= max_frames) break;
         }
+        else if (k == 'R')
+        {
+            // a directed trace's register read, issued at once (not after the engine is idle, as --mread does): it can be
+            // served while entries the DS timing model has not released yet wait (engine31 step 2's MMIO test); the value
+            // is not compared (melonDS has executed every entry by now)
+            u32 a = t.get<u32>();
+            u32 v = rtl.read(a);
+            g_async_reads++;
+            if (verbose) printf("R %08X = %08X at cycle %llu\n", a, v, (unsigned long long)rtl.cyc);
+        }
         else if (k == 'V')
         {
             t.get<u32>();
@@ -846,6 +942,7 @@ int run_trace(const char* path, int max_frames, bool verbose)
         else { fprintf(stderr, "bad record\n"); return 1; }
     }
     if (rtl.eq_bad) { bad++; printf("EQ: %llu cycles where the reference front disagrees\n", (unsigned long long)rtl.eq_bad); }
+    if (g_async_reads) printf("%llu directed reads served\n", (unsigned long long)g_async_reads);
     printf("%s: %d frames, %llu entries, %llu test results, %d differ; RTL %llu cycles, model waited %llu, writes waited %llu\n",
            path, frames, (unsigned long long)entries, (unsigned long long)g_tests, bad, (unsigned long long)rtl.cyc,
            (unsigned long long)rtl.stall_cycles, (unsigned long long)rtl.wait_cycles);
@@ -1120,7 +1217,7 @@ int run_synth(int nframes, u32 seed, bool verbose)
                 if (!rtl.wait_idle(200000)) { printf("write %llu: not idle\n", (unsigned long long)writes); return 2; }
                 auto* rr = rtl.m->rootp;
                 bool identok = true;
-                auto RF = [&](u32 a) { return (u32)rr->gpu3d_geom__DOT__u_eng__DOT__u_rfa__DOT__mem[a & 2047]; };
+                auto RF = [&](u32 a) { return (u32)rr->gpu3d_geom__DOT__u_eng__DOT__g_rf_copy__DOT__u_rfa__DOT__mem[a & 2047]; };
                 for (int k = 0; k < 16; k++)
                     if (RF(RF_IDENT + k) != ((k % 5 == 0) ? 0x1000u : 0u)) identok = false;
                 if (!identok) printf("write %llu (%08X = %08X): IDENT rows changed\n", (unsigned long long)writes, a, v);
@@ -1222,6 +1319,9 @@ int run_synth(int nframes, u32 seed, bool verbose)
 // after every system cycle. Writes wait while the FIFO holds 240 entries or
 // more, so the FIFO-full stall is not exercised here.
 int g_timing = 0;
+// GXSTAT bits gpu3d_gxfront reads as 0 since the playability-first relax (docs/plan-next.md section 18): bit 14, the
+// matrix stack push/pop busy
+static const u32 GXSTAT_RELAX = 1u << 14;
 // --dstime TRACE [--frames N]: the DS's time for a census trace's frames, by melonDS's command timing (exact
 // against the DS within a cycle: ds-rules, gxtime runs 3-8; build with GEOM_CHEAP=0). Each entry is written to its
 // command port as soon as the 256-entry FIFO has room (a DMA feed: one write a system cycle at most), GPU3D::Run
@@ -1262,6 +1362,7 @@ int run_dstime(const char* path, int max_frames)
             frames++;
             if (max_frames && frames >= max_frames) break;
         }
+        else if (k == 'R') tr.get<u32>();     // (a directed trace's read: no effect on the DS's time here)
         else if (k == 'V')
         {
             tr.get<u32>(); tr.i += 9;
@@ -1281,10 +1382,11 @@ int run_timing(int nframes, u32 seed)
     auto* r = rtl.m->rootp;
     if (!(rtl.cyc & 1)) rtl.cycle();            // the next clock is a tick
     u64 t = 0, writes = 0, bad = 0;
+    // the new spec: melonDS's GXSTAT with the bits the relax reads as 0 (docs/plan-next.md section 18) cleared
     auto mel_stat = [&]() {
         u32 lv = gd.g->CmdFIFO.Level();
-        return gd.g->GXStat | ((gd.g->PosMatrixStackPointer & 0x1F) << 8) | ((gd.g->ProjMatrixStackPointer & 1) << 13) |
-               (lv << 16) | (lv < 128 ? (1u << 25) : 0) | (lv == 0 ? (1u << 26) : 0);
+        return (gd.g->GXStat | ((gd.g->PosMatrixStackPointer & 0x1F) << 8) | ((gd.g->ProjMatrixStackPointer & 1) << 13) |
+                (lv << 16) | (lv < 128 ? (1u << 25) : 0) | (lv == 0 ? (1u << 26) : 0)) & ~GXSTAT_RELAX;
     };
     auto syscycle = [&](bool req, u32 a, u32 v, bool& counted, bool& done, bool vb = false) {
         // RTL: the tick clock, then phase B
@@ -1393,9 +1495,11 @@ int run_timing(int nframes, u32 seed)
 // --gxcost: the CPU-visible cost of single commands against the DS (hwref gxtime run 3 / run 8, system cycles per
 // body), measured as the DS measured them: SWAP_BUFFERS, then setup-free prefix + n bodies queued behind it, a
 // VBlank, and D(n) = system cycles until GXSTAT busy clears; cycles per body = (D(n2) - D(n1)) / (n2 - n1), n2 as
-// many bodies as fit in 240 entries (at most 64), n1 = n2 / 4 (gxtime's n1/n2). The gated rows are the DS rules the
-// cheap model follows (ds-rules "GX command costs"): |RTL - DS| <= 1.5. The other rows are printed: the in-context
-// controls and BOX_TEST's outcome-dependent costs (parked). Exit 1 when a gated row misses.
+// many bodies as fit in 240 entries (at most 64), n1 = n2 / 4 (gxtime's n1/n2). The gated rows are the costs the
+// cheap model charges (ds-rules "GX command costs"): |RTL - spec| <= 1.5, spec the DS's cost except where a rule was
+// relaxed (R206, docs/plan-next.md section 18: MTX_MULT_4x4, POS_TEST and VEC_TEST cost 1 an entry, 16 / 2 / 1). The
+// other rows are printed: the in-context controls and BOX_TEST's outcome-dependent costs (parked). Exit 1 when a
+// gated row misses.
 int run_gxcost()
 {
     u8 np[256] = {};
@@ -1414,19 +1518,19 @@ int run_gxcost()
     const L S0 = {0x41, 0x10, 0, 0x15, 0x10, 3, 0x15, 0x10, 2, 0x15, 0x60, (255u << 16) | (191u << 24),
                   0x29, 0x001F00C0, 0x2A, 0, 0x2B, 0, 0x20, 0x7FFF, 0x30, 0x7FFF | (0x2108u << 16), 0x31, 0};
     auto cat = [](L a, const L& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
-    struct T { const char* name; L setup, prefix, body; double ds; bool gate; };
+    struct T { const char* name; L setup, prefix, body; double ds; bool gate; double spec = 0; };   // spec 0: the DS's
     const std::vector<T> tests = {
-        {"mult44_m0", {0x10, 0}, {}, ID44, 34.50, true},
-        {"mult44_m1", {0x10, 1}, {}, ID44, 35.00, true},
-        {"mult44_m2", {}, {}, ID44, 65.41, true},
-        {"mult44_m3", {0x10, 3}, {}, ID44, 33.00, true},
+        {"mult44_m0", {0x10, 0}, {}, ID44, 34.50, true, 16},
+        {"mult44_m1", {0x10, 1}, {}, ID44, 35.00, true, 16},
+        {"mult44_m2", {}, {}, ID44, 65.41, true, 16},
+        {"mult44_m3", {0x10, 3}, {}, ID44, 33.00, true, 16},
         {"normal_l0", {}, {0x40, 0}, {0x21, NRMP}, 9.00, true},
         {"normal_l1", {0x29, 0x001F00C1}, {0x40, 0}, {0x21, NRMP}, 9.00, true},
         {"normal_l2", {0x29, 0x001F00C3}, {0x40, 0}, {0x21, NRMP}, 10.06, true},
         {"normal_l3", {0x29, 0x001F00C7}, {0x40, 0}, {0x21, NRMP}, 11.06, true},
         {"normal_l4", {0x29, 0x001F00CF}, {0x40, 0}, {0x21, NRMP}, 12.12, true},
-        {"pos_test", {}, {}, {0x71, XY(0, 0), 0}, 7.12, true},
-        {"vec_test", {}, {}, {0x72, NRMP}, 5.25, true},
+        {"pos_test", {}, {}, {0x71, XY(0, 0), 0}, 7.12, true, 2},
+        {"vec_test", {}, {}, {0x72, NRMP}, 5.25, true, 1},
         {"box_test", {}, {}, {0x70, XY(0, 0), XY(0, Q), XY(Q, Q)}, 257.10, true},
         {"box_test_out", {}, {}, {0x70, XY(0x3000, 0), XY(0, Q), XY(Q, Q)}, 102.93, false},
         {"box_test_partial", {}, {}, {0x70, XY(0xE00, 0), XY(0, 0x400), XY(Q, Q)}, 518.97, false},
@@ -1481,16 +1585,17 @@ int run_gxcost()
         return d;
     };
     int bad = 0;
-    printf("%-18s %4s %4s %8s %8s %8s %s\n", "gxcost", "n1", "n2", "RTL", "DS", "RTL-DS", "");
+    printf("%-18s %4s %4s %8s %8s %8s %8s %s\n", "gxcost", "n1", "n2", "RTL", "DS", "spec", "RTL-spec", "");
     for (const T& t : tests)
     {
         int wb = writes(t.body), wp = writes(t.prefix);
         int n2 = std::min(64, (240 - wp) / wb), n1 = std::max(1, n2 / 4);
         u64 d1 = drain(t, n1), d2 = drain(t, n2);
         double per = (double)((s64)d2 - (s64)d1) / (n2 - n1);
-        bool miss = t.gate && std::fabs(per - t.ds) > 1.5;
+        double spec = t.spec ? t.spec : t.ds;
+        bool miss = t.gate && std::fabs(per - spec) > 1.5;
         bad += miss || stuck;
-        printf("%-18s %4d %4d %8.2f %8.2f %+8.2f %s\n", t.name, n1, n2, per, t.ds, per - t.ds,
+        printf("%-18s %4d %4d %8.2f %8.2f %8.2f %+8.2f %s\n", t.name, n1, n2, per, t.ds, spec, per - spec,
                stuck ? "STUCK" : miss ? "MISS" : t.gate ? "ok" : "(not gated)");
     }
     printf("gxcost: %d gated rows miss\n", bad);
@@ -1618,7 +1723,7 @@ int main(int argc, char** argv)
 #if defined(GEOM_CHEAP) && GEOM_CHEAP
     // the RTL has GX cheap timing (gpu3d_gxfront CHEAP): melonDS gets the same table (gx-timing.patch's
     // GX_CHEAP), from this repository unless the environment names one. gx-cheap-table-rtl.txt is what the RTL
-    // charges: gx-cheap-table-full.txt without the matrix-mode rows the RTL does not follow (all but MTX_MULT_4x4's)
+    // charges: gx-cheap-table-full.txt without the matrix-mode rows, which the RTL does not follow
     if (!getenv("GX_CHEAP")) {
         std::string root = __FILE__;
         root = root.substr(0, root.rfind("/sim/gpu3d/"));
@@ -1641,6 +1746,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[a], "--prof")) g_prof = true;
         else if (!strcmp(argv[a], "--prof-dump") && a + 1 < argc) { g_prof = true; g_prof_dump = argv[++a]; }
         else if (!strcmp(argv[a], "--pct") && a + 1 < argc) { g_prof = true; g_pct = argv[++a]; }
+        else if (!strcmp(argv[a], "--clog") && a + 1 < argc) { g_prof = true; g_clog = argv[++a]; }
+        else if (!strcmp(argv[a], "--luprof")) { g_prof = true; g_luprof = true; }
         else if (!strcmp(argv[a], "--prof-frames") && a + 2 < argc) { g_prof = true; g_prof_from = atoi(argv[++a]); g_prof_to = atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--fstat")) g_fstat = true;
         else if (!strcmp(argv[a], "--podump") && a + 1 < argc) g_podump = fopen(argv[++a], "w");
@@ -1655,6 +1762,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[a], "--rwall")) g_rwall = true;
         else if (!strcmp(argv[a], "--rwprobe") && a + 2 < argc) { g_rwp_from = atoll(argv[++a]); g_rwp_to = atoll(argv[++a]); }
         else if (!strcmp(argv[a], "--poready") && a + 1 < argc) g_pobusy = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--pofin")) g_pofin = true;
         else if (!strcmp(argv[a], "--mread") && a + 1 < argc) g_mread = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--mpoll")) g_mpoll = true;
         else if (!strcmp(argv[a], "--lockframe") && a + 1 < argc) { g_lock = true; g_lockframe = atoi(argv[++a]); }

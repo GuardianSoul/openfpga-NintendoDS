@@ -78,7 +78,11 @@ struct RtlResult { Frame f; uint64_t cycles = 0; bool timeout = false; uint64_t 
                    uint64_t phase[8] = {}; uint64_t spans = 0, span_px = 0;
                    uint64_t lph[192][8] = {}; int lpy = 0; size_t pf_i = 0;   // --line-profile: phases per line (the front's ps_line_y)
                    uint64_t tw_n = 0, tw_sum = 0, tw_max = 0;    // texel requests: request to answer (clocks)
-                   int late = 0, late_first = -1; int64_t late_max = 0; int spilled = 0; };
+                   int late = 0, late_first = -1; int64_t late_max = 0; int spilled = 0;
+                   // G3D_HASH: every pixel out and texture/palette request with its clock (equal hashes from two
+                   // builds: the same pixels, requests and timing; the area-cut proofs)
+                   uint64_t oh = 0;
+                   void omix(uint64_t v) { oh = (oh ^ v) * 0x100000001B3ull; oh ^= oh >> 29; } };
 
 // --cache LAT: the core's texture and palette caches (nds_g3d_cache: direct
 // mapped, 2^6 / 2^4 blocks of 32 bytes, an in-order queue, two cycles per
@@ -368,8 +372,12 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
             palq.push_back({res.cycles + lat, (uint16_t)(sc.pal[a] | (sc.pal[a + 1] << 8))});
         }
 #endif
+        if (m->tex_req) res.omix(res.cycles << 24 | 1u << 20 | (m->tex_addr & 0x7FFFF));
+        if (m->pal_req) res.omix(res.cycles << 24 | 2u << 20 | (m->pal_addr & 0x1FFFF));
         if (m->px_valid)
         {
+            res.omix(res.cycles << 24 | (uint64_t)m->px_y << 8 | m->px_x);
+            res.omix(m->px_color);
             res.f[m->px_y * 256 + m->px_x] = rtl_to_melon(m->px_color);
             if (m->px_y < 192) lastpx[m->px_y] = res.cycles;
             res.pixels++;
@@ -463,6 +471,13 @@ int main(int argc, char** argv)
         for (char& c : sc.name) if (c == '/') c = '_';
         scenes.push_back(std::move(sc));
     }
+    // G3D_PACKC: vertex colours as the DS geometry engine gives them, the low nibble a copy of bit 0 (the card's
+    // raster EDGE_W_PACK stores only those bits and checks the rest)
+    if (getenv("G3D_PACKC"))
+        for (auto& sc : scenes)
+            for (auto& p : sc.polys)
+                for (auto& v : p.v)
+                    for (int* c : {&v.r, &v.g, &v.b}) *c = (*c & 0x1F0) | ((*c & 1) ? 0xF : 0);
     if (!dumpdir.empty())
     {
         for (auto& sc : scenes) save_scene(sc, dumpdir + "/" + sc.name + ".g3d");
@@ -511,8 +526,10 @@ int main(int argc, char** argv)
             }
         size_t npolys = 0;
         for (auto& p : sc.polys) npolys += !derive(p).degenerate;
-        printf("%-4s %-20s polys %4zu  cycles %9llu  %s%d px differ\n", bad || r.timeout ? "FAIL" : "ok",
+        printf("%-4s %-20s polys %4zu  cycles %9llu  %s%d px differ", bad || r.timeout ? "FAIL" : "ok",
                sc.name.c_str(), npolys, (unsigned long long)r.cycles, r.timeout ? "TIMEOUT " : "", bad);
+        if (getenv("G3D_HASH")) printf("  out %016llx", (unsigned long long)r.oh);
+        printf("\n");
         if (g_lead >= 0 || g_c2)
             printf("     late lines %d (first %d, worst by %lld clk) spilled %d\n", r.late, r.late_first, (long long)r.late_max, r.spilled);
         if (profile)

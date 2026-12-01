@@ -214,6 +214,8 @@ output  wire            aux_scl
 assign bist = 1'bZ;
 
 // reset generation
+// (NDS_Pocket, room: count[18:0] is also the pad controller's heartbeat counter; it had its own copy, the same count
+// from power-up, of which Quartus merged only bit 0)
 
     reg [24:0]  count;
     reg         reset_n;
@@ -297,6 +299,11 @@ mf_ddio_bidir_12 isclk(
 io_pad_controller ipm (
     .clk            ( clk_74a ),
     .reset_n        ( reset_n ),
+`ifdef APF_HB_MUT
+    .heartbeat_cnt  ( count[19:1] ),
+`else
+    .heartbeat_cnt  ( count[18:0] ),
+`endif
 
     .pad_1wire      ( bridge_1wire ),
 

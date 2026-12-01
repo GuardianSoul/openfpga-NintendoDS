@@ -52,8 +52,20 @@ PU = FF and LUNIT
 # (cumulative, coordinator 2026-11-07); one image per step count, gpu3d_gxrom_up<PAR>.sv, built after FF's with the
 # same entry points (SUBV, SV1), so the package is FF's. PAR_MAX: the steps built so far
 PAR = int(os.environ.get("GX_PAR") or 0)
-PAR_MAX = 2
+PAR_MAX = 3
 assert FF or not PAR
+# FU (GX_PAR step 3; docs/geometry-engine-par.md 7g): the finish unit gpu3d_gxfu does VPORT's viewport, Z, colour
+# words and bounds (jc FRUN, xarg 0) and the header and vertex beats (xarg 1) while the engine waits; the zero-dot
+# rule, the sort-table operations (with the unit's key, written to T) and COMMIT stay microcode
+FU = PAR >= 3
+# MS (gpu3d_gxeng MS; docs/gx-speed-study.md §9): the clip-matrix rebuild on the vector MAC when the projection fits
+# (PFIT): lane r holds the position matrix's row r in rows 8-11 (snooped from its writes) and row 12 takes the writes to
+# S12 + r; CLIPL runs 20 lane steps, MB = the projection's word (the translation row's in two halves, rows 11 and 12: the
+# orthographic extension, whose row 12 = Pos[r][3] << 16 CLIPL writes first when the translation row is beyond 16
+# bits); else MROWS as before. Its own image, gpu3d_gxrom_up<PAR>m, beside the PAR image (which it leaves
+# byte-identical: CLIPL is appended, CLIPUPD's first word only gains the jc)
+MS = os.environ.get("GX_MS") == "1"
+assert PAR == PAR_MAX or not MS
 FF_VM = True
 P_.precise_ret = USORT                 # asm.py: the USORT image takes the exact return sites (fewer hazard NOPs)
 
@@ -205,6 +217,8 @@ LDD, LSH = V(4), V(4)                  # per light: diffdot, shine level
 POSTEST = V(6)                         # POS_TEST results, then VEC_TEST (reads of 0x620..)
 VECTEST = POSTEST + 4
 T = TMP                                # temporaries outside the matrix products
+S12 = TMP + 12                         # MS: CLIPL's Pos[r][3] << 16 (S12 + r, lane r's row 12); the matrix products'
+                                       # row 3 otherwise (TMP's last row: dead between the matrix commands)
 SN, SK, SO, SUM = T + 8, T + 9, T + 10, T + 11   # USORT: the sort's (at a swap, between commands)
 T2 = PR3                               # more temporaries (REALIGN rewrites all of PR3)
 BOXV = grp(6)                          # box test: 8 corners of (x, y, z), then x0 y0 z0 x1 y1 z1
@@ -429,7 +443,7 @@ scope(None)
 
 # clip matrix = Pos * Proj (melonDS: ClipMatrix = Proj, then Mult4x4 by Pos)
 L("CLIPUPD")
-I(setxi(1, POS))
+I(setxi(1, POS), *((jc("PFIT", "CLIPL"),) if MS else ()))
 I(setxi(2, PROJ))
 I(setxi(3, CLIP))
 I(lci(4), call("MROWS"))
@@ -1277,6 +1291,7 @@ if PU:
     # its slots 0..2 (as SVSUB would before calling SUBP); the polygon's RET comes back here
     L("SUBP")
     I(call("SUBPC"))
+    L("SUBPR")                         # (SPLIT: a polygon token's DISP goes to SUBPC itself, with this as its return)
     I(disp(NOENT))
     L("SUBPC")
 else:
@@ -1647,7 +1662,12 @@ def list_loop(start_var, body, skip, count=True):
 
 # ---- screen coordinates, Z, final colour and bounds of the new vertices
 # (clipstart..LN-1); bounds only for the reused ones
-if FF:
+if FU:
+    # gpu3d_gxfu phase 0: every list entry's bounds; the new ones' W, FX, FY, FZ, W1..W3 into their groups; the key
+    # into T. Then the zero-dot rule (VPDONE) as before
+    L("VPORT")
+    I(jc("FRUN", "VPORT", bit=0))
+if FF and not FU:
     # the reused pair's bounds (list entries 0, 1: IDX 0 and 1), then the loop's IDX/IDXB for CS = 2
     L("VPRU")
     I(li(0), w(IDX))
@@ -1661,8 +1681,9 @@ if FF:
     I(li(2), w(IDX))
     I(li(13), w(IDXB))
     I(li(LA + 2), jmp("VPRUB"))         # R = LA + CS for VPRUB's setx
-L("VPORT")
-if FF:
+if not FU:
+    L("VPORT")
+if FF and not FU:
     # FF: the bounds' start values, the list's IDX/IDXB from CS, vp_ff's prologue and the W-buffer choice in one
     # pass (a jc on R's bit or the flags reads them two instructions after they are made); the reused pair's
     # bounds (CS = 2) in VPRU
@@ -1835,7 +1856,9 @@ def vp_ff(wbuf):
         I(jmp("VPDONE"))
 
 
-if FF:
+if FU:
+    pass
+elif FF:
     xclear()
     xrange(1, GRP, GRP + 512 - 16)
     xrange(2, LA, LA + 11)             # list_loop: the list entry (one past the last at the end)
@@ -2003,13 +2026,24 @@ I(call("OCACC"))
 
 # ---- W size (a multiple of 4 covering every W), YBottom > 192 degenerate
 L("BOUNDS")
-if VFIN:
+if FU:
+    # the unit's key (T): the sort-table operations as WSD's; then phase 1, the header and vertex beats
+    I(*ld(T), sm("RB"))
+    I()
+    I(op("ADD", "SCT", 1), sm("WCT"))
+    I(op("PASSX", "R"), sm("COMMIT"))
+    L("FRB")
+    I(jc("FRUN", "FRB", bit=1))
+elif VFIN:
     I(jc("VBUSY", "BOUNDS"))      # the bounds and beat words are in the register file
 # K4: the smallest multiple of 4 with WOR >> k == 0 (WOR < 2^24, so k <= 24); it also sets kreg,
 # which only CULLBIG's FSH reads, after its own K4
-I(ra(WOR), op("K4", "QA"), w(WS))
+if not FU:
+    I(ra(WOR), op("K4", "QA"), w(WS))
 HV = T2 + 14                           # 2 words
-if FF and USORT:
+if FU:
+    pass
+elif FF and USORT:
     # FF: as below, one R chain for word 3's fields, the header's MACs on free ports; T+1 = ybot << 3 |
     # facing << 11 | wbuffer << 12 | degenerate << 13 = ((deg << 2 | wb << 1 | facing) << 8 | ybot) << 3
     L("WSD")
@@ -2184,11 +2218,16 @@ def beats_ff(wbuf):
     I(jmp("COMMIT"))
 
 
-if not (FF and USORT):
+if FU:
+    pass
+elif not (FF and USORT):
     I(*ld(FATTR))
-I()
-I(jc("BIT", "OVWBL", bit=1))
-if FF:
+if not FU:
+    I()
+    I(jc("BIT", "OVWBL", bit=1))
+if FU:
+    pass
+elif FF:
     xclear()
     xrange(1, GRP, GRP + 512 - 16)
     xrange(2, LA, LA + 11)
@@ -2367,41 +2406,126 @@ def segc_prep(off):
 xrange(1, GRP, GRP + 512)
 xrange(2, GRP, GRP + 512)
 xrange(3, GRP, GRP + 512)
-L("SEGV")
-# Position, and with ATT Color (7 words in a row), software-pipelined: word j's subtract and multiply run
-# under word j-1's divide (the divider holds its numerator), and word j-1 is finished under word j's.
-# The quotient's sign is applied as (q ^ s) - s with s = TS >> 31 (SGM, the pending word's).
-I(*ld(ATT))
-I(lci(3))
-I(jnc("BIT", "SGV4", bit=0))
-I(lci(6))
-L("SGV4")
-segc_prep(0)
-I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 32))
-I(ra(TS), op("SAR", "QA", 31), w(SGM))
-L("SGVL")                              # X at the pending word j-1; word j at offset 1
-segc_prep(1)
-waitd()
-I(rb(SGM), op("XOR", "Q", "QB"))
-I(rb(DEN), op("PASSX", "R", "QB"), divs("D64", 32))          # word j's divide; R kept
-I(rb(SGM), op("SUB", "R", "QB"), addx(2, 1))
-I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3))                   # in + q
-I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, 1))
-I(addx(3, 1), djnz("SGVL"))
-waitd()
-I(rb(SGM), op("XOR", "Q", "QB"), addx(2, 1))
-I(rb(SGM), op("SUB", "R", "QB"))
-I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3), addx(1, 1))
-I(*ld(ATT), addx(3, 1))
-I()
-I(jnc("BIT", "SEGVR", bit=0))
-# TexCoords (s16), one word on: not pipelined
-I(addx(1, 1))
-I(addx(2, 1))
-I(addx(3, 1))
-segv_loop(2, True, None)
-L("SEGVR")
-I(ret())
+CLIPF = PAR >= 2 and not os.environ.get("GX_CLIPF_OLD")
+if CLIPF:
+    CF16 = ZM                                                    # F16 << 15 (TS and DV are segc_prep's; ZM is the
+                                                                 # viewport's, written per vertex after the clip)
+    # CLIPF (plan-next §21 option C, the maintainer 2026-11-27; R400 a known difference): Position by exact division per word
+    # (as below: DS-exact geometry and vertex counts); Color and TexCoords by one factor a new vertex,
+    # F16 = round(NUM' * 2^16 / DEN) << 15 with NUM' = NUM clamped to [0, DEN] (R400's best model: rounded, 16 bits,
+    # from the outside vertex; 0xFFFF at most), each word as out + trunc0((in - out) * F16 / 2^31) through ACCX's
+    # xsh-7 view (acc[62:31], toward zero by the adder's carry). X1 out, X2 in, X3 new.
+    def clipf_words(ks, fw):
+        """a word: a_k = in - out; b_k = F * R; e_k = out + acc[62:31], fused with b_(k+1) three after b_k (the
+        accumulator is read three after its MAC, before the next MAC's product lands)"""
+        ks = list(ks)
+        def e(k):
+            return [rb(k, 1), op("ADD", "ACCX", "QB", sh=31), w(k, 3), nh()]
+        sc = u("cfw")
+        scope(sc)
+        for j, k in enumerate(ks):
+            I(ra(k, 2), rb(k, 1), op("SUB", "QA", "QB"))
+            if j:
+                I()
+            I(ra(fw), mac("LD", "QA", "R"), *(e(ks[j - 1]) if j else ()))
+        I()
+        I()
+        I(*e(ks[-1]))
+        scope(None)
+    L("SEGV")
+    I(ra(NUM), rb(DEN), op("MIN", "QA", "QB"))
+    I(op("MAX", "R", 0))                                         # NUM' in [0, DEN] (where the 32-bit DEN wraps)
+    I(mac("LD", "R", 1 << 16))
+    I(ra(DEN), op("SHR", "QA", 1))
+    I(mac("ADD", "R", 1))                                        # NUM' << 16 + DEN / 2: rounded
+    I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 16))          # F16
+    waitd()
+    I(op("MIN", "Q", 0xFFFF))
+    I(op("SHL", "R", 15), w(CF16))                               # F16 << 15
+    # Position: exact, software-pipelined as SGVL below (4 words)
+    I(lci(3))
+    segc_prep(0)
+    I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 32))
+    I(ra(TS), op("SAR", "QA", 31), w(SGM))
+    L("CFVL")
+    segc_prep(1)
+    waitd()
+    I(rb(SGM), op("XOR", "Q", "QB"))
+    I(rb(DEN), op("PASSX", "R", "QB"), divs("D64", 32))
+    I(rb(SGM), op("SUB", "R", "QB"), addx(2, 1))
+    I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3))
+    I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, 1))
+    I(addx(3, 1), djnz("CFVL"))
+    waitd()
+    I(rb(SGM), op("XOR", "Q", "QB"), addx(2, 1))
+    I(rb(SGM), op("SUB", "R", "QB"))
+    I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3), addx(1, 1))
+    I(addx(3, 1))
+    I(*ld(ATT))
+    I()
+    I(jnc("BIT", "SEGVR", bit=0))
+    clipf_words((0, 1, 2, 4, 5), CF16)                           # Color, TexCoords (X1..X3 now at word 4)
+    L("SEGVR")
+    I(ret())
+else:
+    L("SEGV")
+    # Position, and with ATT Color (7 words in a row), software-pipelined: word j's subtract and multiply run
+    # under word j-1's divide (the divider holds its numerator), and word j-1 is finished under word j's.
+    # The quotient's sign is applied as (q ^ s) - s with s = TS >> 31 (SGM, the pending word's).
+    I(*ld(ATT))
+    I(lci(3))
+    I(jnc("BIT", "SGV4", bit=0))
+    I(lci(6))
+    L("SGV4")
+    segc_prep(0)
+    I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 32))
+    I(ra(TS), op("SAR", "QA", 31), w(SGM))
+    L("SGVL")                              # X at the pending word j-1; word j at offset 1
+    segc_prep(1)
+    waitd()
+    I(rb(SGM), op("XOR", "Q", "QB"))
+    I(rb(DEN), op("PASSX", "R", "QB"), divs("D64", 32))          # word j's divide; R kept
+    I(rb(SGM), op("SUB", "R", "QB"), addx(2, 1))
+    I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3))                   # in + q
+    I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, 1))
+    I(addx(3, 1), djnz("SGVL"))
+    waitd()
+    I(rb(SGM), op("XOR", "Q", "QB"), addx(2, 1))
+    I(rb(SGM), op("SUB", "R", "QB"))
+    I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3), addx(1, 1))
+    I(*ld(ATT), addx(3, 1))
+    I()
+    I(jnc("BIT", "SEGVR", bit=0))
+    # TexCoords (s16), one word on
+    I(addx(1, 1))
+    I(addx(2, 1))
+    I(addx(3, 1))
+    if os.environ.get("GX_CLIPTC_OLD"):
+        segv_loop(2, True, None)
+    else:
+        # CLIPTC: the two words pipelined as SGVL (word 1's subtract and multiply under word 0's divide), each with
+        # 16 quotient bits: |out - in| <= 0xFFFF for s16 words and num / den <= 1, so the quotient fits (the divider
+        # restarts with 64 bits if it ever does not)
+        tq = 16
+        segc_prep(0)
+        I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", tq))
+        I(ra(TS), op("SAR", "QA", 31), w(SGM))
+        segc_prep(1)
+        waitd()
+        I(rb(SGM), op("XOR", "Q", "QB"))
+        I(rb(DEN), op("PASSX", "R", "QB"), divs("D64", tq))       # word 1's divide; R kept
+        I(rb(SGM), op("SUB", "R", "QB"), addx(2, 1))
+        I(rb(0, 1), op("ADD", "R", "QB"))                         # in + q
+        I(op("SX16", "R"), w(0, 3), addx(3, 1))
+        I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, 1))
+        waitd()
+        I(rb(SGM), op("XOR", "Q", "QB"), addx(2, 1))
+        if not os.environ.get("GX_CLIPTC_MUT"):                 # mutant: word 1's sign correction left out
+            I(rb(SGM), op("SUB", "R", "QB"))
+        I(rb(0, 1), op("ADD", "R", "QB"), addx(1, 1))
+        I(op("SX16", "R"), w(0, 3), addx(3, 1))
+    L("SEGVR")
+    I(ret())
 
 
 xrange(1, GRP, GRP + 512 - 16)
@@ -3079,6 +3203,40 @@ I(addx(2, 4), djnz("SHL"))
 I(d1())
 
 
+if MS:
+    xclear()
+    # CLIPL: ClipMatrix[r][c] = sum_k Pos[r][k] Proj[k][c] >> 12: lane r (rows 8-11 = Pos row r, row 12 = Pos[r][3] << 16)
+    # times MB = Proj[k][c], one column an 8-clock body (5 steps: rows 8-12), bits 12..43 of the 44-bit sums (lane 0:
+    # the scalar accumulator). A loop of four bodies (few distinct words: the control store's dictionaries keep their
+    # size): lanes 1-3 of column c - 1 are read at 0-2 of body c (8-10 after that column's first step; the first
+    # body's go to CLIP's column 3 and are rewritten), lane 0 of column c at 7.
+    # Row 12 first when the translation row is beyond 16 bits (else its hi is 0 in every column and row 12 is not
+    # needed): S12 + r = Pos[r][3] << 16, which lane r takes into row 12 (PFIT has Pos's column 3 within 16 bits then)
+    L("CLIPL")
+    I(setxi(1, PROJ), jc("PTF", "CLPS"))
+    for r in range(4):
+        I(ra(POS + 4 * r + 3), op("SHL", "QA", 16), w(S12 + r))
+    L("CLPS")
+    I(setxi(3, CLIP - 1))
+    I(lci(4))
+    scope("clipl")
+    L("CLPB")
+    I(rb(0, 1), vmac("VLD", "QB"), op("PASSX", vxr(1)), w(4, 3), nh())
+    I(rb(4, 1), vmac("VADD", "QB"), op("PASSX", vxr(2)), w(8, 3), nh())
+    I(rb(8, 1), vmac("VADD", "QB"), op("PASSX", vxr(3)), w(12, 3), addx(3, 1), nh())
+    # row 11 times the translation word's lo, row 12 (Pos[r][3] << 16) times its hi (gpu3d_gxeng ms_sp): Proj[3][c]
+    # beyond 16 bits (orthographic projections' translation row); hi is 0 for a word within 16 bits
+    I(rb(12, 1), vmac("VADD", "QB"), nh())
+    I(rb(12, 1), vmac("VADD", "QB"), nh())
+    I(addx(1, 1), nh())
+    I(nh())
+    I(op("PASSX", vxr(0)), w(0, 3), djnz("CLPB"), nh())
+    I(op("PASSX", vxr(1)), w(4, 3), nh())
+    I(op("PASSX", vxr(2)), w(8, 3), nh())
+    I(op("PASSX", vxr(3)), w(12, 3), nh())
+    scope(None)
+    I(dirty(0), ret())
+
 if __name__ == "__main__":
     root = os.path.join(os.path.dirname(__file__), "..", "..")
     # the lighting unit's register-file addresses, and the commands the engine may dispatch while it
@@ -3090,16 +3248,25 @@ if __name__ == "__main__":
     lu += [f"    localparam int LU_{k} = {globals()[k]};" for k in ("LDIR", "LRECIP", "LDL", "LSL", "LAL")]
     lu += [f"    localparam logic [10:0] VF_A_{k} = 11'h{globals()[k]:03X};" for k in ("KT", "KB", "WOR", "DEG", "IDX", "IDXB")]
     lu += [f"    localparam int VF_{k} = {globals()[k]};" for k in ("G_C", "G_W", "G_T", "G_FX", "G_FY", "G_W1")]
-    lu += [f"    localparam logic [10:0] FF_A_{k} = 11'h{globals()[k]:03X};" for k in ("CURCOL", "TEXC", "RAWTC", "TEXM", "CLIP", "TEX", "CURV")]
+    lu += [f"    localparam logic [10:0] FF_A_{k} = 11'h{globals()[k]:03X};" for k in ("CURCOL", "TEXC", "RAWTC", "TEXM", "CLIP", "TEX", "CURV", "PROJ", "POS", "S12")]
     if FF:
         P_.assemble()                  # SUBV's address in this image (the FF run writes the package last)
     lu += [f"    localparam logic [10:0] FF_A_SUBV = 11'h{P_.labels['SUBV'] if FF else 0:03X};"]
     # PU: the polygon unit's snooped words, the dispatcher's fast vertex entry and the trivial-reject planes
     lu += [f"    localparam logic [10:0] PU_A_{k} = 11'h{globals()[k]:03X};" for k in ("PMODE", "VNIP", "NCONS", "LSREUSE", "SLOT")]
     lu += [f"    localparam logic [10:0] PX_A_POSTEST = 11'h{POSTEST:03X};"]     # GX_PAR TEST: the test results' words
-    lu += [f"    localparam logic [10:0] PU_A_SV1 = 11'h{P_.labels['SV1'] if PU else 0:03X};",
+    # GX_PAR FU: the finish unit's snooped and read words, the key's word (T) and FinalZ's group word
+    lu += [f"    localparam logic [10:0] FU_A_{k} = 11'h{globals()[k]:03X};"
+           for k in ("LA", "LN", "CS", "FATTR", "VP", "TEXPAL", "FACING", "TEXP", "TRT", "TRA", "T")]
+    lu += [f"    localparam int FU_G_{k} = {globals()['G_' + k]};" for k in ("P", "FZ")]
+    lu += [f"    localparam logic [10:0] PU_A_SUBP = 11'h{P_.labels['SUBP'] if PU else 0:03X};",   # (the split's polygon jobs)
+           f"    localparam logic [10:0] PU_A_SUBPC = 11'h{P_.labels['SUBPC'] if PU else 0:03X};",
+           f"    localparam logic [10:0] PU_A_SV1 = 11'h{P_.labels['SV1'] if PU else 0:03X};",
            f"    localparam logic [5:0] PU_TRIVM = 6'h{TRIVM:02X};"]
     lu += [f"    localparam logic [5:0] FF_HCOLOR = 6'd{HT[0x20]};", f"    localparam logic [5:0] FF_HTEXC = 6'd{HT[0x22]};"]
+    lu += [f"    localparam logic [5:0] PX_HBOX = 6'd{HT[0x70]};"]       # (the split: BOX_TEST writes groups 6-7, BOXV)
+    # (the split: POS_TEST and VEC_TEST write POSTEST, group 7's words 8-13)
+    lu += [f"    localparam logic [5:0] PX_HPOS = 6'd{HT[0x71]};", f"    localparam logic [5:0] PX_HVEC = 6'd{HT[0x72]};"]
     lu += [f"    localparam logic [5:0] FF_HV{k} = 6'd{HT[c]};" for k, c in (("16", 0x23), ("10", 0x24), ("XY", 0x25), ("XZ", 0x26), ("YZ", 0x27), ("DF", 0x28))]
     lu += [f"    localparam logic [63:0] LU_SAFE = 64'h{lu_safe:016X};",
            f"    localparam logic [5:0] LU_HNORMAL = 6'd{HT[0x21]};"]
@@ -3113,27 +3280,30 @@ if __name__ == "__main__":
         for ln_ in open(os.path.join(root, "build/geom/ucode_uf.labels")):
             a_, k_ = ln_.split()
             ffl.setdefault(k_, int(a_))
-        for k_ in ("SUBV", "SV1"):
+        for k_ in ("SUBV", "SV1", "SUBP", "SUBPC", "SUBPR"):
             assert P_.labels[k_] == ffl[k_], f"PAR image: {k_} at {P_.labels[k_]:#x}, FF's at {ffl[k_]:#x}"
     else:
         isa.gen_pkg(os.path.join(root, "rtl/gpu3d/gpu3d_gxu_pkg.sv"), lu)
-    us = f"_up{PAR}" if PAR else "_uf" if FF else "_uw" if VFIN == 2 else "_uv" if VFIN else "_ul" if LUNIT else "_us" if USORT else ""
+    us = f"_up{PAR}" + ("m" if MS else "") if PAR else "_uf" if FF else "_uw" if VFIN == 2 else "_uv" if VFIN else "_ul" if LUNIT else "_us" if USORT else ""
     n, pads = P_.emit(os.path.join(root, f"rtl/gpu3d/gpu3d_gxrom{us}.sv"), depth=int(os.environ.get("GX_DEPTH", 2048)),
                       module=f"gpu3d_gxrom{us}",
                       # FF: also as an index ROM plus dictionaries (gpu3d_gxrom_ufd, docs/space-gxdict.md) with
                       # the engine's fixed entry points (gpu3d_gxeng RESET, DPARAM, FF_A_SUBV, PU_A_SV1)
                       dict_pcs={"RESET": 40, "DPARAM": 38, "SUBV": P_.labels["SUBV"],
-                                "SV1": P_.labels["SV1"]} if FF else None,
+                                "SV1": P_.labels["SV1"], "SUBP": P_.labels["SUBP"],
+                                # SPLIT: a polygon token's DISP enters the job at SUBPC with SUBPR (SUBP + 1) as its return
+                                "SUBPC": P_.labels["SUBPC"], "SUBPR": P_.labels.get("SUBPR", P_.labels["SUBP"])} if FF else None,
                       # the fields in two dictionaries by how often they vary together, not by slice
                       # (docs/geom-area-2.md): 1022 x 80 and 248 x 35 (8 + 1 M10K, 18 index bits) where
                       # A and B were 961 x 80 and 312 x 35 (8 + 2, 19)
-                      dict_groups=DICT_GROUPS if FF else None)
+                      dict_groups=DICT_GROUPS if FF else None,
+                      index_shifts=PAR >= 2)
     os.makedirs(os.path.join(root, "build/geom"), exist_ok=True)
     with open(os.path.join(root, f"build/geom/ucode{us}.labels"), "w") as f:
         for k, v in sorted(P_.labels.items(), key=lambda x: x[1]):
             f.write(f"{v} {k}\n")
     # register-file addresses for the test bench
-    with open(os.path.join(root, "build/geom/ucode.h" if not PAR else f"build/geom/ucode_up{PAR}.h"), "w") as f:
+    with open(os.path.join(root, "build/geom/ucode.h" if not PAR else f"build/geom/ucode{us}.h"), "w") as f:
         for k in ("IDENT", "CURV", "SLOT", "GRP", "PMODE", "MMODE", "CATTR", "VNIP", "NCONS", "LSREUSE",
                   "NP", "NV", "LA", "LN", "CS", "CURCOL", "TEXC"):
             f.write(f"#define RF_{k} {globals()[k]:#x}\n")
@@ -3152,3 +3322,6 @@ if __name__ == "__main__":
         for n_ in range(1, PAR_MAX + 1):
             subprocess.run([sys.executable, __file__], env=dict(os.environ, GX_USORT="1", GX_LUNIT="1", GX_VFIN="2",
                                                                 GX_FF="1", GX_PAR=str(n_)), check=True)
+        # and MS's image (gpu3d_gxrom_up<PAR_MAX>m)
+        subprocess.run([sys.executable, __file__], env=dict(os.environ, GX_USORT="1", GX_LUNIT="1", GX_VFIN="2",
+                                                            GX_FF="1", GX_PAR=str(PAR_MAX), GX_MS="1"), check=True)

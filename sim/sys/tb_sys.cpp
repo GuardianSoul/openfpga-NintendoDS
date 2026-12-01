@@ -142,6 +142,7 @@ static u32 io(u32 cpu, u32 addr, bool we, u32 be = 0xF, u32 wd = 0, bool check =
     while (top->m_req && !top->m_we && !top->m_cpu && top->m_addr >= 0x040000E0 && top->m_addr < 0x040000F0)
         step();                                       // the DMA's fill read owns the port
     u64 n = cyc;
+    G.clk = n;
     G.at(n >> 1);
     u32 g = 0;
     if (we) G.write(cpu, addr, wd, be); else g = G.read(cpu, addr, be);
@@ -235,6 +236,38 @@ static void test_sqrt(int n) {
             CHECK(square <= v && (root == 0xFFFFFFFFu || v < next * next),
                   "sqrt floor bound: n=%016llx root=%08x", (unsigned long long)v, root);
             io(0, 0x2B0, false);
+        }
+    }
+}
+
+// both units at once: the root commits in the first clk the divider leaves
+// the results RAM free (sys_math), so start them at every offset of the
+// divider's last iteration; every read checked on its clk as above
+static int mix_hit = 0;
+static void test_mathmix(int n) {
+    phase = "mathmix";
+    for (int i = 0; i < n; i++) {
+        bool d64 = rnd(2);
+        io(0, 0x280, true, 0x3, d64 ? 1 + rnd(3) : 0);
+        io(0, 0x290, true, 0xF, pick32()); io(0, 0x294, true, 0xF, pick32());
+        io(0, 0x298, true, 0xF, pick32());
+        u64 d0 = cyc;
+        if (rnd(4)) io(0, 0x29C, true, 0xF, pick32()), d0 = cyc;
+        // the divider writes the RAM at d0 + 32 / 64 and the clk after; the root commits from s + 10 / 18
+        bool s64 = rnd(2);
+        u64 dl = d64 ? 64 : 32, sl = s64 ? 18 : 10;
+        int off = (int)rnd(7) - 3;
+        u64 want_s = d0 + dl + off - sl;
+        io(0, 0x2B0, true, 0x3, s64);
+        while (cyc < want_s) step();
+        if (cyc == want_s) mix_hit++;
+        io(0, 0x2B8 + 4 * rnd(2), true, 0xF, (u32)r64());
+        if (rnd(8) == 0) { idle(rnd(40)); io(0, 0x290, true, 0xF, pick32()); }    // a divider restart now and then
+        int polls = 80;
+        for (int p = 0; p < polls; p++) {
+            u32 k = rnd(5);
+            if (k == 0) step();
+            else io(0, k == 1 ? 0x280 : k == 2 ? 0x2B0 : k == 3 ? 0x2B4 : 0x2A0 + 4 * rnd(4), false);
         }
     }
 }
@@ -603,6 +636,7 @@ int main(int argc, char** argv) {
     auto want = [&](const char* t) { return only.empty() || only.find(t) != std::string::npos; };
     if (want("div"))    test_div(3000 * scale);
     if (want("sqrt"))   test_sqrt(3000 * scale);
+    if (want("div") || want("sqrt")) { test_mathmix(1500 * scale); printf("mathmix: %d roots started on aim\n", mix_hit); }
     if (want("timers")) test_timers(20000 * scale);
     if (want("ipc"))    test_ipc(20000 * scale);
     if (want("irq"))    test_irq(20000 * scale);

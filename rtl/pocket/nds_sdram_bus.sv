@@ -31,6 +31,10 @@ module nds_sdram_bus #(parameter integer N = 6,
     parameter integer HURRY = 0,
     parameter integer WRAP = 0,          // ports (a bit each) whose reads wrap within their 8-word group (nds_sdram_mc c_wrap: a block read from its needed word)
     parameter integer OB_M10K = 1,       // nds_sdram_mc OB_M10K: the open rows in an M10K (read at g_rb's next bank)
+    // WREG (SD_RLAT bit 2): 0 hands the controller's registered read word (r_valid, r_data) to the word FIFOs at once,
+    // tagged with its owner (own, written when the read was taken, long before its words), one clk_mem sooner; 1 a
+    // register here as before
+    parameter integer WREG = 1,
     // RV: port RV's waiting flag is a register, m_valid & ~m_take a clock late:
     // its request is seen one clk_mem later, its take at once (RC8p4 #2314:
     // m_take[6] / x_rg take_t -> g_rb -0.511 ns); -1: none
@@ -48,8 +52,8 @@ module nds_sdram_bus #(parameter integer N = 6,
     input  wire [N*32-1:0]   m_wdata,
     input  wire [N*4-1:0]    m_be,
     output reg  [N-1:0]      m_take = 0,
-    output reg  [N-1:0]      w_valid = 0,
-    output reg  [31:0]       w_data = 0,
+    output wire [N-1:0]      w_valid,
+    output wire [31:0]       w_data,
     // the controller's write chain and pins
     output wire              ref_late,      // (diagnostics) nds_sdram_mc ref_owed > 1
     input  wire              bw_valid,
@@ -62,8 +66,6 @@ module nds_sdram_bus #(parameter integer N = 6,
     output wire [1:0]        SDRAM_BA,
     output wire              SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nRAS, SDRAM_nCAS, SDRAM_CKE, SDRAM_CLK
 );
-    reg [$clog2(N)-1:0] pick;
-    reg any;
     // RV: v_q(t+1) = wait(t) and not taken at t: it never runs ahead of m_valid
     // (m_valid falls only on a take, which clears it the same edge as m_take)
     reg  v_q = 0;
@@ -78,20 +80,21 @@ module nds_sdram_bus #(parameter integer N = 6,
         end
     end endgenerate
     wire [N-1:0] hot = HURRY != 0 ? wait_p & (m_hurry | N'(1)) : {N{1'b0}};   // port 0 or a hurried port waits
-    always @* begin
-        pick = 0; any = 0;
-        for (integer i = N - 1; i >= 0; i = i - 1)
-            if (wait_p[i]) begin pick = i[$clog2(N)-1:0]; any = 1; end
-        if (hot != 0)
-            for (integer i = N - 1; i >= 0; i = i - 1)
-                if (hot[i]) pick = i[$clog2(N)-1:0];
-        if ((hot & m_first) != 0)
-            for (integer i = N - 1; i >= 0; i = i - 1)
-                if (hot[i] && m_first[i]) pick = i[$clog2(N)-1:0];
-    end
+    localparam integer IW = $clog2(N);
     // the grant: one port held until the controller has taken its request
     reg g_v = 0;
-    reg [$clog2(N)-1:0] g = 0;
+    reg [N-1:0] g_sel = N'(1);
+    // the granted port's number: g_sel encoded, not a register beside it (the read owners and RV's take test read it)
+    reg [IW-1:0] g;
+    always @* begin
+        g = '0;
+        for (integer i = 0; i < N; i = i + 1)
+`ifdef SDBUS_G_MUT
+            g = g | ({IW{g_sel[i]}} & IW'(i == 3 ? 1 : i));    // deliberate bug: port 3's reads owned by port 1
+`else
+            g = g | ({IW{g_sel[i]}} & IW'(i));
+`endif
+    end
     // the granted port's bank and row ({bank, row} = addr[22:8]), copied at
     // the grant: the port holds its request until taken, so this is
     // m_addr[g]'s while g_v (checked below); the controller's ACTIVE takes
@@ -108,10 +111,33 @@ module nds_sdram_bus #(parameter integer N = 6,
     wire [N-1:0] p_k  = p_c & ~(p_c - 1'b1);
 `endif
     reg  [14:0] g_rb_n;
+    reg [IW-1:0] pick;
+    // (p_c is one of wait_p's tiers, none of them empty unless wait_p is: p_c != 0 iff a port waits)
+`ifdef SDBUS_ANY_MUT
+    wire any = |wait_p[N-1:1];   // deliberate bug: port 0 alone is not seen
+`else
+    wire any = |wait_p;
+`endif
+    reg [8:0] col;
+    reg [3:0] c_n, c_be;
+    reg [31:0] c_data;
+    wire c_we = |(g_sel & m_we);
+    wire c_wrap = |(g_sel & N'(WRAP));
     always @* begin
         g_rb_n = 15'd0;
-        for (integer i = 0; i < N; i = i + 1)
+        pick = '0;
+        col = '0;
+        c_n = '0;
+        c_be = '0;
+        c_data = '0;
+        for (integer i = 0; i < N; i = i + 1) begin
             g_rb_n = g_rb_n | ({15{p_k[i]}} & m_addr[i*24+8 +: 15]);
+            pick = pick | ({IW{p_k[i]}} & IW'(i));
+            col = col | ({9{g_sel[i]}} & {m_addr[i*24+23], m_addr[i*24 +: 8]});
+            c_n = c_n | ({4{g_sel[i]}} & m_n[i*4 +: 4]);
+            c_be = c_be | ({4{g_sel[i]}} & m_be[i*4 +: 4]);
+            c_data = c_data | ({32{g_sel[i]}} & m_wdata[i*32 +: 32]);
+        end
     end
 `ifndef ALTERA_RESERVED_QIS
     always @(posedge clk)
@@ -128,8 +154,9 @@ module nds_sdram_bus #(parameter integer N = 6,
     // g_rb's D (the always block below), for the controller's open-row RAM read (OB_M10K)
     wire [14:0] g_rb_d = !c_ready && !g_v && any ? g_rb_n : g_rb;
     nds_sdram_mc #(.OPEN(OPEN), .OUT_REG(OUT_REG), .OB_M10K(OB_M10K)) mc (.clk, .init, .ready,
-        .c_valid(g_v && !c_ready), .c_hurry(wait_p[0] || (HURRY != 0 && (wait_p & m_hurry & m_cut) != 0)), .c_we(m_we[g]), .c_wrap(((WRAP >> g) & 1) != 0), .c_addr(m_addr[g*24 +: 24]), .c_rb(g_rb), .c_rb_nx(g_rb_d[14:13]), .c_n(m_n[g*4 +: 4]),
-        .c_wdata(m_wdata[g*32 +: 32]), .c_be(m_be[g*4 +: 4]), .c_ready,
+        .c_valid(g_v && !c_ready), .c_hurry(wait_p[0] || (HURRY != 0 && (wait_p & m_hurry & m_cut) != 0)),
+        .c_we, .c_wrap, .c_addr({col[8], g_rb, col[7:0]}), .c_rb(g_rb), .c_rb_nx(g_rb_d[14:13]), .c_n,
+        .c_wdata(c_data), .c_be, .c_ready,
         .r_valid, .r_data, .r_last, .bw_valid, .bw_addr, .bw_data, .bw_he, .bw_read, .ref_late,
         .SDRAM_DQ, .SDRAM_A, .SDRAM_BA, .SDRAM_DQML, .SDRAM_DQMH, .SDRAM_nWE, .SDRAM_nRAS, .SDRAM_nCAS,
         .SDRAM_CKE, .SDRAM_CLK);
@@ -137,15 +164,33 @@ module nds_sdram_bus #(parameter integer N = 6,
     // access at a time, so at most two are outstanding)
     reg [$clog2(N)-1:0] own [0:3];
     reg [1:0] own_r = 0, own_w = 0;
+    reg [N-1:0] w_valid_q = 0;
+    reg [31:0] w_data_q = 0;
+    wire [N-1:0] w_valid_c = r_valid ? N'(1) << own[own_r] : {N{1'b0}};
+`ifdef SDBUS_WREG_MUT
+    assign w_valid = WREG != 0 ? w_valid_q : w_valid_c;     // (mutant: the word a clock late, its valid not)
+    assign w_data  = w_data_q;
+`else
+    assign w_valid = WREG != 0 ? w_valid_q : w_valid_c;
+    assign w_data  = WREG != 0 ? w_data_q : r_data;
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    // WREG 0 (and the words FIFOs' one-flop pointer) rely on read words at most one per two clk_mem
+    reg r_prev = 0;
     always @(posedge clk) begin
-        m_take <= 0; w_valid <= 0;
+        r_prev <= r_valid;
+        if (r_valid && r_prev) $display("nds_sdram_bus: ERROR: read words on two clk_mem edges in a row at %0t", $time);
+    end
+`endif
+    always @(posedge clk) begin
+        m_take <= 0; w_valid_q <= 0;
         if (RV >= 0) v_q <= !init && wait_c[RV >= 0 ? RV : 0] && !(c_ready && g == RV);
         if (c_ready) begin
-            g_v <= 1'b0; m_take[g] <= 1'b1;
-            if (!m_we[g]) begin own[own_w] <= g; own_w <= own_w + 1'b1; end
-        end else if (!g_v && any) begin g_v <= 1'b1; g <= pick; g_rb <= g_rb_n; end
+            g_v <= 1'b0; m_take <= g_sel;
+            if (!c_we) begin own[own_w] <= g; own_w <= own_w + 1'b1; end
+        end else if (!g_v && any) begin g_v <= 1'b1; g_sel <= p_k; g_rb <= g_rb_n; end
         if (r_valid) begin
-            w_valid[own[own_r]] <= 1'b1; w_data <= r_data;
+            w_valid_q[own[own_r]] <= 1'b1; w_data_q <= r_data;
             if (r_last) own_r <= own_r + 1'b1;
         end
         if (init) begin own_r <= 0; own_w <= 0; g_v <= 1'b0; end
@@ -153,7 +198,9 @@ module nds_sdram_bus #(parameter integer N = 6,
 endmodule
 
 // ------------------------------------------------- a clk_sys client port
-module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0) (
+// RREG (SD_RLAT bit 1; SHARED only): 0 hands the shared FIFO's word to the client as it leaves the FIFO's output
+// register, without a second register here (one clk_sys sooner); 1 as before
+module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, parameter bit RREG = 1) (
     input  wire        clk_sys, clk_mem, reset,     // reset on clk_sys
     // clk_sys: nds_x2b's contract
     input  wire        s_req, s_we, s_quad,
@@ -162,8 +209,8 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0) (
     input  wire [31:0] s_wdata,
     input  wire [3:0]  s_be,
     output reg         s_ack = 0,
-    output reg         s_rvalid = 0,
-    output reg  [31:0] s_rdata = 0,
+    output wire        s_rvalid,
+    output wire [31:0] s_rdata,
     // clk_mem: to the arbiter
     output wire        m_valid,
     output wire        m_hot,
@@ -225,9 +272,18 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0) (
         nds_dcfifo #(.W(32), .A(4)) words (.wclk(clk_mem), .wreset(1'b0), .wr(w_valid), .wdata(w_data), .full(), .overflow(),
             .rclk(clk_sys), .rd(f_valid), .valid(f_valid), .rdata(f_q));
     end endgenerate
+    reg s_rv_q = 0;
+    reg [31:0] s_rd_q = 0;
     always @(posedge clk_sys) begin
-        s_rvalid <= f_valid; s_rdata <= f_q;
+        s_rv_q <= f_valid; s_rd_q <= f_q;
     end
+`ifdef SDX_RREG_MUT
+    assign s_rvalid = SHARED && !RREG ? f_valid : s_rv_q;   // (mutant: the word still registered, its valid not)
+    assign s_rdata  = s_rd_q;
+`else
+    assign s_rvalid = SHARED && !RREG ? f_valid : s_rv_q;
+    assign s_rdata  = SHARED && !RREG ? f_q : s_rd_q;
+`endif
 endmodule
 
 // ------------------------------------------------- a clk_bus client port
@@ -332,7 +388,8 @@ endmodule
 // The arbiter's read words for the clients in SEL (one bit per arbiter
 // port), tagged with the port, to clock rclk; o_valid[port] with o_data on
 // the cycle a per-client FIFO would have shown them.
-module nds_sdram_words #(parameter integer N = 6, parameter [N-1:0] SEL = 0, parameter integer A = 4) (
+// RS (SD_RLAT bit 0): the FIFO's write pointer through one rclk flop (clk_mem and rclk from one PLL, timed together)
+module nds_sdram_words #(parameter integer N = 6, parameter [N-1:0] SEL = 0, parameter integer A = 4, parameter integer RS = 2) (
     input  wire          clk_mem,
     input  wire [N-1:0]  w_valid,
     input  wire [31:0]   w_data,
@@ -348,7 +405,7 @@ module nds_sdram_words #(parameter integer N = 6, parameter [N-1:0] SEL = 0, par
     end
     wire f_valid;
     wire [IW+31:0] f_q;
-    nds_dcfifo #(.W(IW + 32), .A(A)) words (.wclk(clk_mem), .wreset(1'b0), .wr(|(w_valid & SEL)), .wdata({id, w_data}),
+    nds_dcfifo #(.W(IW + 32), .A(A), .RS(RS)) words (.wclk(clk_mem), .wreset(1'b0), .wr(|(w_valid & SEL)), .wdata({id, w_data}),
         .full(), .overflow(), .rclk(rclk), .rd(f_valid), .valid(f_valid), .rdata(f_q));
     genvar i;
     generate for (i = 0; i < N; i = i + 1) begin : g_o

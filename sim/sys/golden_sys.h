@@ -61,6 +61,14 @@ struct Sys {
     u16 DivCnt = 0, SqrtCnt = 0; u32 DivNumerator[2] = {}, DivDenominator[2] = {};
     u32 DivQuotient[2] = {}, DivRemainder[2] = {}, SqrtVal[2] = {}, SqrtRes = 0;
     u64 DivEvent = 0, SqrtEvent = 0; bool DivPending = false, SqrtPending = false;
+    // Busy times (sys_math, relaxed: plan-next 18), in clks (clk: the clock of
+    // the access, set by the bench): DIV done for reads 35 / 67 clks after
+    // the write (setup, 32 / 64 iterations, commit); SQRT 11 / 19 (32- / 64-
+    // bit: the root commits in the first clk from 10 / 18 on that the divider
+    // does not write the results RAM, its last iteration and the one after).
+    // melonDS's own (DivEvent/SqrtEvent: 18 / 34 / 13 system cycles) are not used.
+    u64 clk = 0, SqrtBase = 0;
+    std::vector<u64> DivWr;                    // the clks the divider writes the results RAM
     // DMA
     DMA DMAs[8]; u32 DMA9Fill[4] = {}; Mem mem; bool gx_low = false;
 
@@ -151,7 +159,14 @@ struct Sys {
         }
         if ((DivDenominator[0] | DivDenominator[1]) == 0) DivCnt |= 0x4000;
     }
-    void StartDiv() { DivCnt |= 0x8000; DivEvent = sys + (((DivCnt & 3) == 0) ? 18 : 34); DivPending = true; }
+    void StartDiv() {
+        DivCnt |= 0x8000;
+        u64 l = ((DivCnt & 3) == 0) ? 32 : 64;
+        while (!DivWr.empty() && DivWr.back() > clk) DivWr.pop_back();     // a restart: the old unit's later writes go
+        while (DivWr.size() > 8) DivWr.erase(DivWr.begin());                 // (only the last few can still meet a root)
+        DivWr.push_back(clk + 1 + l); DivWr.push_back(clk + 2 + l);
+        DivEvent = clk + 3 + l; DivPending = true;
+    }
     void SqrtDone() {
         u64 val; u32 res = 0; u64 rem = 0; u64 prod = 0; u32 nbits, topshift;
         SqrtCnt &= ~0x8000;
@@ -164,13 +179,18 @@ struct Sys {
         }
         SqrtRes = res;
     }
-    void StartSqrt() { SqrtCnt |= 0x8000; SqrtEvent = sys + 13; SqrtPending = true; }
+    void StartSqrt() { SqrtCnt |= 0x8000; SqrtBase = clk + 2 + ((SqrtCnt & 1) ? 16 : 8); SqrtPending = true; }
+    u64 SqrtDoneClk() const {
+        u64 c = SqrtBase;
+        for (bool hit = true; hit;) { hit = false; for (u64 w : DivWr) if (w == c) { c++; hit = true; } }
+        return c + 1;
+    }
 
     // advance to system time t: due events, then timers
     void at(u64 t) {
         sys = t;
-        if (DivPending && DivEvent <= sys) { DivPending = false; DivDone(); }
-        if (SqrtPending && SqrtEvent <= sys) { SqrtPending = false; SqrtDone(); }
+        if (DivPending && DivEvent <= clk) { DivPending = false; DivDone(); }
+        if (SqrtPending && SqrtDoneClk() <= clk) { SqrtPending = false; SqrtDone(); }
         RunTimers(0); RunTimers(1);
     }
 

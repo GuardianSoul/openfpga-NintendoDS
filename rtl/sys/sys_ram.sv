@@ -39,7 +39,9 @@ endmodule
 // Plain words (the IPC FIFOs).
 module sys_ram #(
     parameter int W  = 32,
-    parameter int AW = 5
+    parameter int AW = 5,
+    parameter     STYLE = "M10K"   // "MLAB": the same registered read in LABs (an MLAB need not return old data on a
+                                   // same-address read and write: the simulation returns garbage then)
 ) (
     input  logic          clk,
     input  logic          we,
@@ -48,11 +50,16 @@ module sys_ram #(
     input  logic [AW-1:0] raddr,
     output logic [W-1:0]  rdata
 );
-    (* ramstyle = "M10K" *) logic [W-1:0] mem [0:(1<<AW)-1];
+    (* ramstyle = STYLE *) logic [W-1:0] mem [0:(1<<AW)-1];
     initial for (int i = 0; i < (1<<AW); i++) mem[i] = '0;
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
         rdata <= mem[raddr];
+`ifndef SYNTHESIS
+        // synthesis translate_off
+        if (STYLE == "MLAB" && we && waddr == raddr) rdata <= ~mem[raddr];
+        // synthesis translate_on
+`endif
     end
 endmodule
 
@@ -194,4 +201,66 @@ module sys_ram64w #(
         tq <= tg;
         if (mid ? w_v : we) mem[mid ? {wa_q, 1'b1} : {waddr, 1'b0}] <= mid ? wd_q : wdata[31:0];
     end
+endmodule
+
+// Written 32 bits wide, read 4 bits wide (nibble raddr[2:0] of word raddr[AW+2:3], little-endian): sys_math's
+// SQRT_PARAM, whose root reads one nibble a clock; one M10K, as the 32-bit RAM, with no nibble select after it.
+// A read of the word written at the same edge gives the old data, as sys_ram. Quartus gets altsyncram directly (a
+// mixed-width RAM, as gpu2d_ram_w32r8); SYS_RAM_BEH (or the mutant SYS_MATH_NIB_MUT) takes the model instead, for
+// the equivalence check against sys_ram.
+`ifdef ALTERA_RESERVED_QIS
+`ifndef SYS_RAM_BEH
+`ifndef SYS_MATH_NIB_MUT
+`define SYS_RAM_W32R4_ALT
+`endif
+`endif
+`endif
+module sys_ram_w32r4 #(
+    parameter int AW = 1
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [AW-1:0] waddr,
+    input  logic [31:0]   wdata,
+    input  logic [AW+2:0] raddr,
+    output logic [3:0]    rdata
+);
+`ifdef SYS_RAM_W32R4_ALT
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (32),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (4),
+        .widthad_b                          (AW + 3),
+        .numwords_b                         (1 << (AW + 3)),
+        .width_byteena_a                    (1),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .clock_enable_input_a               ("BYPASS"),
+        .clock_enable_input_b               ("BYPASS"),
+        .clock_enable_output_b              ("BYPASS"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk),
+        .address_a (waddr),
+        .data_a    (wdata),
+        .wren_a    (we),
+        .address_b (raddr),
+        .q_b       (rdata)
+    );
+`else
+    logic [7:0][3:0] mem [0:(1<<AW)-1];
+    initial for (int i = 0; i < (1<<AW); i++) mem[i] = '0;
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+        rdata <= mem[raddr[AW+2:3]][raddr[2:0]];
+    end
+`endif
 endmodule

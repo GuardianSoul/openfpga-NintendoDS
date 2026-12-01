@@ -32,8 +32,8 @@ module tb_controls_fw;
     wire [31:0] c_r0, m_wdata;
     wire [2:0] c_st;
     wire [13:0] c_set;
-    nds_controls #(.FW(1)) dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel(csel), .gest, .speed, .layout_set(2'd0), .set_new(1'b0),
+    nds_controls #(.FW(1)) dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame, .toggle(2'd0),
+        .combo_sel(csel), .gest, .speed, .rotation(2'd0), .layout_set(2'd0), .set_new(1'b0),
         .layout(ln), .touch(tn), .cursor(cn), .pen(pn), .cur_x(xn), .cur_y(yn), .pen_x(pxn), .pen_y(pyn), .ds_keys(kn),
         .io_we0(c_we0), .io_we1(c_we1), .io_take(c_take), .io_wd(m_wdata), .io_pend(c_pend), .io_r0(c_r0),
         .io_st(c_st), .io_set(c_set));

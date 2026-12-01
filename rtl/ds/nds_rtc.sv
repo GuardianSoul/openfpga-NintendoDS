@@ -85,8 +85,11 @@ module nds_rtc #(
     endfunction
 
     // A bad BCD digit or a value outside lo..hi gives lo (after the field's mask)
+    function automatic logic insane(input logic [7:0] v, input logic [7:0] lo, input logic [7:0] hi);
+        return v[3:0] > 4'd9 || v[7:4] > 4'd9 || v < lo || v > hi;
+    endfunction
     function automatic logic [7:0] sanitize(input logic [7:0] v, input logic [7:0] lo, input logic [7:0] hi);
-        return (v[3:0] > 4'd9 || v[7:4] > 4'd9 || v < lo || v > hi) ? lo : v;
+        return insane(v, lo, hi) ? lo : v;
     endfunction
     // a written hour to the canonical 24-hour BCD hour: 12-hour mode adds 12 with the PM bit (BCD: +0x12, or +0x18
     // when the low digit is 8 or 9); an invalid hour is 00 without the PM bit (DS rtcprobe: 59 in 12-hour mode -> 00)
@@ -126,8 +129,8 @@ module nds_rtc #(
                            R_ADJ = 4'd5, R_FRE = 4'd6, R_YR = 4'd7, R_AL1 = 4'd8, R_MO = 4'd11, R_AL2 = 4'd12,
                            R_HR = 4'd15;
     logic        rm_we;
-    logic [3:0]  rm_wa, rm_ra;
-    logic [7:0]  rm_wd, rq;
+    logic [3:0]  rm_ab, rm_ra;
+    logic [7:0]  rm_b, rq;
     (* ramstyle = "MLAB" *) logic [7:0] rm [0:15];   // (MLAB, its read registered in logic: the M10K goes to the 3D early depth, rel15 RAM chain; was M10K for LABs)
     // sequences: the second count (K_*), the reset clear; every field a RAM byte, one BCD incrementer (k_inc)
     // on the byte read in the step before: second, minute, hour, then on a new day the month and year read
@@ -188,10 +191,17 @@ module nds_rtc #(
     wire        ibit   = clk_lo && val[4];
     wire        rbit   = clk_lo && !val[4];
     wire [7:0]  ib     = {1'b0, in_b} | ({7'd0, val[0]} << in_bit);
+    // every use of the byte but its own shift (in_b) waits for its eighth bit (byte_in: in_bit 7), when the
+    // byte is {val[0], in_b}: the command, the field writes and the RAM's write data take that, not ib
+`ifdef RTC_BV_MUT
+    wire [7:0]  bv     = {1'b0, in_b};                  // (mutant: the eighth bit dropped)
+`else
+    wire [7:0]  bv     = {val[0], in_b};
+`endif
     wire        byte_in = ibit && in_bit == 3'd7;
     wire        cmd_in = byte_in && in_pos == 4'd0;
     wire        dat_in = byte_in && in_pos != 4'd0 && c_ok;
-    wire [7:0]  cmd    = ib[7:4] == 4'h6 ? {ib[0], ib[1], ib[2], ib[3], 4'h6} : ib;
+    wire [7:0]  cmd_b  = bv[7:4] == 4'h6 ? {bv[0], bv[1], bv[2], bv[3], 4'h6} : bv;
     wire        p1     = in_pos == 4'd1;
     wire        xfer   = c_ok && c_rd;   // read command received
 
@@ -264,39 +274,65 @@ module nds_rtc #(
 
 
     // ---- RAM ports: the second count and the clear sequence, else the
-    // field writes of a command; reads follow the output byte while idle
-    logic [3:0] dat_a;                  // RAM byte a command data byte writes
-    logic [7:0] dat_d;
+    // field writes of a command; reads follow the output byte while idle.
+    // A command byte's address and data (dat_ab, dat_b) only matter when it writes (dat_wr), so they leave
+    // out its conditions
+    logic [3:0] dat_ab;                 // RAM byte a command data byte writes
+    logic [7:0] dat_b;
     logic       dat_wr;                 // the byte would write (dat_w without dat_in)
     // the written date's sanitized fields; the day against its month's end (mo_l, lp latched from this write)
-    wire [7:0]  yr_in = sanitize(ib, 8'h00, 8'h99);
-    wire [7:0]  mo_in = sanitize(ib & 8'h1f, 8'h01, 8'h12);
-    wire [7:0]  dy_in = sanitize(ib & 8'h3f, 8'h01, 8'h31);
-    wire        dy_carry = dy_in > dim(mo_l, lp);
+    wire [7:0]  yr_b  = sanitize(bv, 8'h00, 8'h99);
+    wire [7:0]  mo_b  = sanitize(bv & 8'h1f, 8'h01, 8'h12);
+    wire [7:0]  dy_b  = sanitize(bv & 8'h3f, 8'h01, 8'h31);
+    wire        dy_cy = dy_b > dim(mo_l, lp);
+    // the fields' write data as one choice after the field's test: the byte under the field's mask, or the
+    // field's minimum (01 for the month and day, else 00) when the test fails; the hour has its own conversion
+    logic       f_bad;
+    logic [7:0] f_mask;
     always_comb begin
-        dat_wr = 1'b0; dat_a = R_SE; dat_d = ib;
+        f_bad = 1'b0; f_mask = 8'hFF;
+        case (fld_r)
+            3'd1: f_bad = insane(bv, 8'h00, 8'h99);
+            3'd2: begin f_mask = 8'h1F; f_bad = insane(bv & 8'h1f, 8'h01, 8'h12); end
+`ifdef RTC_FLD_MUT
+            3'd3: begin f_mask = 8'h3F; f_bad = insane(bv & 8'h3f, 8'h01, 8'h31); end    // (mutant: no carry)
+`else
+            3'd3: begin f_mask = 8'h3F; f_bad = insane(bv & 8'h3f, 8'h01, 8'h31) || dy_cy; end
+`endif
+            3'd4: begin f_mask = 8'h07; f_bad = insane(bv & 8'h07, 8'h00, 8'h06); end
+            3'd6: begin f_mask = 8'h7F; f_bad = insane(bv & 8'h7f, 8'h00, 8'h59); end
+`ifdef RTC_SAN_MUT1
+            3'd7: begin f_mask = 8'h7F; f_bad = insane(bv & 8'h7f, 8'h00, 8'h59); end   // (mutant: melonDS's range)
+`else
+            // the second keeps any valid BCD value: the DS reads a written 60 back as 60 (rtcprobe v1)
+            3'd7: begin f_mask = 8'h7F; f_bad = insane(bv & 8'h7f, 8'h00, 8'h79); end
+`endif
+            default: ;
+        endcase
+    end
+    always_comb begin
+        dat_wr = 1'b0; dat_ab = R_SE;
+        dat_b = fld_r == 3'd5 ? {2'd0, hour24(bv, s1[1])} : f_bad ? {7'd0, fld_r == 3'd2 || fld_r == 3'd3} : bv & f_mask;
         case (c_reg)
-            3'd4: if (p1) begin dat_wr = 1'b1; dat_a = R_S2; end
-            3'd1: if (s2_2) begin if (in_pos <= 4'd3) begin dat_wr = 1'b1; dat_a = R_AL1 + {2'd0, in_pos[1:0] - 2'd1}; end end
-                  else if (p1) begin dat_wr = 1'b1; dat_a = R_AL1 + 4'd2; end
-            3'd5: if (in_pos <= 4'd3) begin dat_wr = 1'b1; dat_a = R_AL2 + {2'd0, in_pos[1:0] - 2'd1}; end
-            3'd3: if (p1) begin dat_wr = 1'b1; dat_a = R_ADJ; end
-            3'd7: if (p1) begin dat_wr = 1'b1; dat_a = R_FRE; end
+            3'd4: begin dat_wr = p1; dat_ab = R_S2; end
+            // (the alarms' first bytes are at multiples of 4: their offsets OR in)
+            3'd1: begin
+                    dat_wr = s2_2 ? in_pos <= 4'd3 : p1;
+                    dat_ab = R_AL1 | {2'd0, s2_2 ? in_pos[1:0] - 2'd1 : 2'd2};
+                end
+            3'd5: begin dat_wr = in_pos <= 4'd3; dat_ab = R_AL2 | {2'd0, in_pos[1:0] - 2'd1}; end
+            3'd3: begin dat_wr = p1; dat_ab = R_ADJ; end
+            3'd7: begin dat_wr = p1; dat_ab = R_FRE; end
             default: ;
         endcase
         case (fld_r)
-            3'd1: begin dat_wr = 1'b1; dat_a = R_YR; dat_d = yr_in; end
-            3'd2: begin dat_wr = 1'b1; dat_a = R_MO; dat_d = mo_in; end
-            3'd5: begin dat_wr = 1'b1; dat_a = R_HR; dat_d = {2'd0, hour24(ib, s1[1])}; end
-            3'd3: begin dat_wr = 1'b1; dat_a = R_DY; dat_d = dy_carry ? 8'h01 : dy_in; end
-            3'd4: begin dat_wr = 1'b1; dat_a = R_DW; dat_d = sanitize(ib & 8'h07, 8'h00, 8'h06); end
-            3'd6: begin dat_wr = 1'b1; dat_a = R_MI; dat_d = sanitize(ib & 8'h7f, 8'h00, 8'h59); end
-`ifdef RTC_SAN_MUT1
-            3'd7: begin dat_wr = 1'b1; dat_a = R_SE; dat_d = sanitize(ib & 8'h7f, 8'h00, 8'h59); end   // (mutant: melonDS's range)
-`else
-            // the second keeps any valid BCD value: the DS reads a written 60 back as 60 (rtcprobe v1)
-            3'd7: begin dat_wr = 1'b1; dat_a = R_SE; dat_d = sanitize(ib & 8'h7f, 8'h00, 8'h79); end
-`endif
+            3'd1: begin dat_wr = 1'b1; dat_ab = R_YR; end
+            3'd2: begin dat_wr = 1'b1; dat_ab = R_MO; end
+            3'd5: begin dat_wr = 1'b1; dat_ab = R_HR; end
+            3'd3: begin dat_wr = 1'b1; dat_ab = R_DY; end
+            3'd4: begin dat_wr = 1'b1; dat_ab = R_DW; end
+            3'd6: begin dat_wr = 1'b1; dat_ab = R_MI; end
+            3'd7: begin dat_wr = 1'b1; dat_ab = R_SE; end
             default: ;
         endcase
     end
@@ -307,26 +343,22 @@ module nds_rtc #(
     logic [1:0] k_n;
     wire k_rel = pend && !io[2];
     wire k_start = (k_n != 2'd0 || k_rel) && ks == K_IDLE;
-    // the command's byte (dat_*) or the sequence's (rm_wa/rm_wd): rm_sel,
-    // the one choice that waits for the I/O request, is registered beside
-    // both and applied after the registers
-    wire rm_sel = !(ks == K_SEW || ks == K_MIW || ks == K_HRW || ks == K_DWW || ks == K_DYW || ks == K_MOW || ks == K_YRW || ks == K_CLR);
     always_comb begin
-        rm_we = 1'b0; rm_wa = dat_a; rm_wd = dat_d;
+        rm_we = 1'b0; rm_ab = dat_ab; rm_b = dat_b;
         rm_ra = ob_a;
         case (ks)
             K_SE: rm_ra = R_SE;
-            K_SEW: begin rm_we = 1'b1; rm_wa = R_SE; rm_wd = k_inc == 8'h60 ? 8'h00 : k_inc; rm_ra = R_MI; end
-            K_MIW: begin rm_we = 1'b1; rm_wa = R_MI; rm_wd = k_inc == 8'h60 ? 8'h00 : k_inc; rm_ra = R_HR; end
-            K_HRW: begin rm_we = 1'b1; rm_wa = R_HR; rm_wd = n_day ? 8'h00 : k_inc; rm_ra = R_MO; end
+            K_SEW: begin rm_we = 1'b1; rm_ab = R_SE; rm_b = k_inc == 8'h60 ? 8'h00 : k_inc; rm_ra = R_MI; end
+            K_MIW: begin rm_we = 1'b1; rm_ab = R_MI; rm_b = k_inc == 8'h60 ? 8'h00 : k_inc; rm_ra = R_HR; end
+            K_HRW: begin rm_we = 1'b1; rm_ab = R_HR; rm_b = n_day ? 8'h00 : k_inc; rm_ra = R_MO; end
             K_MOR: rm_ra = R_YR;            // (mo_l takes the month)
             K_YRR: rm_ra = R_DW;            // (lp takes the year's leap bit)
-            K_DWW: begin rm_we = 1'b1; rm_wa = R_DW; rm_wd = {5'd0, rq[2:0] >= 3'd6 ? 3'd0 : rq[2:0] + 3'd1}; rm_ra = R_DY; end
-            K_DYW: begin rm_we = 1'b1; rm_wa = R_DY; rm_wd = eom ? 8'h01 : k_inc; rm_ra = R_MO; end
-            K_MOW: begin rm_we = 1'b1; rm_wa = R_MO; rm_wd = yr_inc ? 8'h01 : {3'd0, k_inc[4:0]}; rm_ra = R_YR; end
-            K_YRW: begin rm_we = 1'b1; rm_wa = R_YR; rm_wd = k_inc; end
+            K_DWW: begin rm_we = 1'b1; rm_ab = R_DW; rm_b = {5'd0, rq[2:0] >= 3'd6 ? 3'd0 : rq[2:0] + 3'd1}; rm_ra = R_DY; end
+            K_DYW: begin rm_we = 1'b1; rm_ab = R_DY; rm_b = eom ? 8'h01 : k_inc; rm_ra = R_MO; end
+            K_MOW: begin rm_we = 1'b1; rm_ab = R_MO; rm_b = yr_inc ? 8'h01 : {3'd0, k_inc[4:0]}; rm_ra = R_YR; end
+            K_YRW: begin rm_we = 1'b1; rm_ab = R_YR; rm_b = k_inc; end
             K_DCR: rm_ra = R_MO;            // (a written day's carry: the month, then K_MOW)
-            K_CLR: begin rm_we = 1'b1; rm_wa = kc; rm_wd = (kc == R_DY || kc == R_MO) ? 8'h01 : 8'h00; end
+            K_CLR: begin rm_we = 1'b1; rm_ab = kc; rm_b = (kc == R_DY || kc == R_MO) ? 8'h01 : 8'h00; end
             default: rm_we = dat_w;
         endcase
     end
@@ -336,27 +368,33 @@ module nds_rtc #(
     // a byte in the clock after writing it: a command's field writes and
     // the reads of a field are separate transfers, each count step writes
     // one field and reads another.
-    logic        rw_v, rw_sel;
-    logic [3:0]  rw_a, rw_ca;
-    logic [7:0]  rw_d, rw_cd;
+    logic        rw_v;
+    logic [3:0]  rw_ab;
+    logic [7:0]  rw_b;
     always_ff @(posedge clk) begin
-        rw_v <= rm_we; rw_sel <= rm_sel;
-        rw_a <= rm_wa; rw_d <= rm_wd; rw_ca <= dat_a; rw_cd <= dat_d;
-        if (rw_v) rm[rw_sel ? rw_ca : rw_a] <= rw_sel ? rw_cd : rw_d;
+        rw_v <= rm_we;
+        rw_ab <= rm_ab; rw_b <= rm_b;
+        if (rw_v) rm[rw_ab] <= rw_b;
         rq <= rm[rm_ra];
     end
 
+    // the register's read data: io itself. It was io a clock late (io_rdata <= io), read by nds_io only in the clock
+    // after a read request (io_ack), and a read doesn't change io (only a write with byte 0 does), so io then is the
+    // same; after a write the fabric's acks carry no read data anyone takes
+`ifdef RTC_RD_MUT
+    assign io_rdata = {24'd0, io[7:1], ob[out_bit]};    // (mutant: bit 0 from the chip's next output bit)
+`else
+    assign io_rdata = {24'd0, io};
+`endif
     always_ff @(posedge clk) begin
         if (rst) begin
             io <= '0;
             poc <= 1'b1; s1 <= 3'b001; s2_2 <= 1'b0;
             in_b <= '0; in_bit <= '0; out_bit <= '0; out_pos <= '0; in_pos <= '0;
             c_ok <= 1'b0; c_rd <= 1'b0; c_reg <= '0;
-            sc <= SC0; pend <= 1'b0; k_n <= '0; io_rdata <= '0;
+            sc <= SC0; pend <= 1'b0; k_n <= '0;
             ks <= K_CLR; kc <= '0;   // the RAM starts as after a reset command
         end else begin
-            io_rdata <= {24'd0, io};
-
             // seconds: counted while CS is low, held as one pending second otherwise
             case (ks)
                 K_IDLE: if (k_start) ks <= K_SE;
@@ -403,28 +441,28 @@ module nds_rtc #(
                 end
             end
             if (cmd_in) begin
-                c_ok <= cmd[3:0] == 4'h6; c_rd <= cmd[7]; c_reg <= cmd[6:4];
+                c_ok <= cmd_b[3:0] == 4'h6; c_rd <= cmd_b[7]; c_reg <= cmd_b[6:4];
             end
 
             // command writes (melonDS's CmdWrite: the read bit is not checked);
             // RAM bytes through rm_* above
             if (dat_in) case (c_reg)
                 3'd0: if (p1) begin
-                    s1 <= ib[3:1];
-                    if (ib[0]) begin
+                    s1 <= bv[3:1];
+                    if (bv[0]) begin
                         poc <= 1'b0; s2_2 <= 1'b0;
                         ks <= K_CLR; kc <= '0;
                         k_n <= '0;   // a second committed before this was counted, then cleared
                     end
                 end
-                3'd4: if (p1) s2_2 <= ib[2];
+                3'd4: if (p1) s2_2 <= bv[2];
                 default: ;
             endcase
             // the date's month and leap year for the written day's end of month, and its carry into the month
             case (fld)
-                3'd1: lp <= leap(yr_in);
-                3'd2: mo_l <= mo_in[4:0];
-                3'd3: if (dy_carry) ks <= K_DCR;
+                3'd1: lp <= leap(yr_b);
+                3'd2: mo_l <= mo_b[4:0];
+                3'd3: if (dy_cy) ks <= K_DCR;
                 default: ;
             endcase
         end

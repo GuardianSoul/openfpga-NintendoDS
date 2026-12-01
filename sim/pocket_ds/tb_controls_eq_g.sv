@@ -20,8 +20,8 @@ module tb_controls_eq;
     nds_controls_old ref_ (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
         .combo_sel(csel), .gest, .speed, .layout_set(2'd0), .set_new(1'b0),
         .layout(lo), .touch(to), .cursor(co), .pen(po), .cur_x(xo), .cur_y(yo), .pen_x(pxo), .pen_y(pyo), .ds_keys(ko));
-    nds_controls dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel(csel), .gest, .speed, .layout_set(2'd0), .set_new(1'b0),
+    nds_controls dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame, .toggle(2'd0),
+        .combo_sel(csel), .gest, .speed, .rotation(2'd0), .layout_set(2'd0), .set_new(1'b0),
         .layout(ln), .touch(tn), .cursor(cn), .pen(pn), .cur_x(xn), .cur_y(yn), .pen_x(pxn), .pen_y(pyn), .ds_keys(kn));
     longint n = 0, errors = 0, pens = 0, touches = 0, moved = 0, clamped = 0;
     reg [7:0] px_q = 0;

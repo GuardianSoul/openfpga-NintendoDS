@@ -26,7 +26,9 @@ proc tr_cone {name} {
 
 proc tr_one {fh kind corner} {
     global TR_MAX
+    set clock_index 0
     foreach_in_collection c [all_clocks] {
+        incr clock_index
         set n [get_clock_info -name $c]
         if {$kind eq "SETUP"} {
             set paths [get_timing_paths -setup -to_clock $n -less_than_slack 0 -npaths $TR_MAX -nworst 1]
@@ -42,6 +44,8 @@ proc tr_one {fh kind corner} {
             set to [get_node_info -name [get_path_info $p -to]]
             set k [tr_cone $to]
             set tns [expr {$tns + $s}]; incr cnt
+            puts $fh [format "ENDPOINT %s %s %s slack %.3f req %.3f from %s to %s" $kind $corner $n $s \
+                [get_path_info $p -clock_relationship] [get_node_info -name [get_path_info $p -from]] $to]
             if {![info exists ct($k)]} { set ct($k) 0.0; set cn($k) 0 }
             set ct($k) [expr {$ct($k) + $s}]; incr cn($k)
         }
@@ -59,6 +63,20 @@ proc tr_one {fh kind corner} {
             [expr {$cnt >= $TR_MAX ? " (capped)" : ""}]]
         foreach k [lsort [array names ct]] {
             puts $fh [format "CONE %s %s %s %s tns %.3f failing %d" $kind $corner $n $k $ct($k) $cn($k)]
+        }
+        # Keep every failing endpoint in the receipt, and bounded full-path
+        # detail in archived .rpt files. The old default-corner diagnostics
+        # cannot reconstruct a different corner after Jenkins removes its DB.
+        if {$cnt > 0} {
+            set safe [regsub -all {[^a-zA-Z0-9_-]} $corner _]
+            set detail [format "output_files/negative_%s_%s_%d.rpt" $kind $safe $clock_index]
+            if {$kind eq "SETUP"} {
+                report_timing -setup -to_clock $n -less_than_slack 0 -npaths 200 -nworst 1 -detail full_path -file $detail
+            } else {
+                report_timing -hold -to_clock $n -less_than_slack 0 -npaths 200 -nworst 1 -detail full_path -file $detail
+            }
+            puts $fh [format "DETAIL %s %s %s %s endpoints %d limit 200%s" $kind $corner $n $detail $cnt \
+                [expr {$cnt > 200 ? " (detail capped; endpoint receipt retained)" : ""}]]
         }
     }
 }

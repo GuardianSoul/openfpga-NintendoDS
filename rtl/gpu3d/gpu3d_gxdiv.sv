@@ -123,8 +123,26 @@ module gpu3d_gxdiv #(
         logic [63:0] nfull;                // for the restart
         logic [31:0] d;
         logic [31:0] qr;                   // the quotient
-        logic [6:0]  cnt;
+        logic [6:0]  cnt_q;
         logic        first;
+        // R4 (with SMALL): the bit counts are even (10/16/32/64, 64 at a restart, two a clock), so cnt's bit 0 is 0
+        // and each clock's two bits cnt - 1, cnt - 2 are pair cnt / 2 - 1 of the numerator: one 32-way select a bit
+        // instead of two 64-way ones, one 5-bit decrement for both indices
+        localparam bit EVEN = R4 && SMALL;
+        wire  [6:0]  cnt = {cnt_q[6:1], EVEN ? 1'b0 : cnt_q[0]};
+        // EVEN: the count's step cnt - 2 is {cnt / 2 - 1, 0}, and the pair index cnt / 2 - 1 is that decrement's
+        // low five bits: one 6-bit decrement for both
+        wire  [5:0]  cdec = cnt[6:1] - 6'd1;
+`ifdef GXDIV_EVEN_MUT
+        wire  [4:0]  pr  = cnt[5:1] - 5'd2;                  // (mutant: the pair one below)
+`else
+        wire  [4:0]  pr  = EVEN ? cdec[4:0] : cnt[5:1] - 5'd1;
+`endif
+`ifdef GXDIV_CDEC_MUT
+        wire  [6:0]  cnt_s2 = {cdec[5:1], 2'b00};            // (mutant: the step's bit 1 dropped)
+`else
+        wire  [6:0]  cnt_s2 = EVEN ? {cdec, 1'b0} : cnt - 7'd2;
+`endif
 
         function automatic [63:0] low(input [63:0] v, input [1:0] b);
             case (b)
@@ -138,39 +156,39 @@ module gpu3d_gxdiv #(
         // SMALL: the numerator stays in nfull as it was at the start, and each step brings down its bit
         // cnt - 1 (cnt counts the quotient bits still to come: from 10/16/32/64, or 64 after a restart), so
         // there is no shifting copy and the restart needs no reload. Cycle-identical, the same partial quotients.
-        wire        nmsb = SMALL ? nfull[cnt[5:0] - 6'd1] : n[63];
+        wire        nmsb = EVEN ? nfull[{pr, 1'b1}] : SMALL ? nfull[cnt[5:0] - 6'd1] : n[63];
         wire [33:0] sh  = {r, nmsb};
         wire [34:0] dif = {1'b0, sh} - {3'b0, d};
         // R4: the next bit's step after this one, in the same clock
         wire [32:0] r1   = !dif[34] ? dif[32:0] : sh[32:0];
-        wire        nb2  = nfull[cnt[5:0] - 6'd2];
+        wire        nb2  = EVEN ? nfull[{pr, 1'b0}] : nfull[cnt[5:0] - 6'd2];
         wire [33:0] sh2  = {r1, nb2};
         wire [34:0] dif2 = {1'b0, sh2} - {3'b0, d};
         always_ff @(posedge clk) begin
             if (rst) begin
-                busy <= 1'b0; first <= 1'b0; cnt <= 7'd0;
+                busy <= 1'b0; first <= 1'b0; cnt_q <= 7'd0;
             end else if (start) begin
                 busy <= 1'b1; first <= qb != 2'd3;
                 d <= den; nfull <= num;
-                r <= top(num, qb); cnt <= bits(qb); qr <= 32'd0;
+                r <= top(num, qb); cnt_q <= bits(qb); qr <= 32'd0;
                 if (!SMALL) n <= low(num, qb);
             end else if (busy) begin
                 first <= 1'b0;
                 if (first && r >= {1'b0, d}) begin
                     // the quotient has more bits than stated: all 64
-                    r <= 33'd0; cnt <= 7'd64; qr <= 32'd0;
+                    r <= 33'd0; cnt_q <= 7'd64; qr <= 32'd0;
                     if (!SMALL) n <= nfull;
                 end else if (R4 && SMALL) begin
                     r <= !dif2[34] ? dif2[32:0] : sh2[32:0];
                     qr <= {qr[29:0], !dif[34], !dif2[34]};
-                    cnt <= cnt - 7'd2;
+                    cnt_q <= cnt_s2;
                     if (cnt == 7'd2) busy <= 1'b0;
                 end else begin
                     if (!dif[34]) r <= dif[32:0];
                     else r <= sh[32:0];
                     qr <= {qr[30:0], !dif[34]};
                     if (!SMALL) n <= {n[62:0], 1'b0};
-                    cnt <= cnt - 7'd1;
+                    cnt_q <= cnt - 7'd1;
                     if (cnt == 7'd1) busy <= 1'b0;
                 end
             end
@@ -178,4 +196,67 @@ module gpu3d_gxdiv #(
         assign q = qr;
         assign dbg_cnt = cnt;
     end endgenerate
+endmodule
+
+// The finish unit's parallel X/Y jobs use a fixed 10-bit initial quotient
+// and an already-held, even divisor. Shift both unsigned operands right
+// by one. This keeps each quotient digit, including the overflow retry.
+module gpu3d_gxdiv_xy (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        start,
+    input  logic [30:0] num,
+    input  logic [23:0] den,          // stable throughout a job
+    output logic        busy,
+    output logic [31:0] q
+);
+    logic [31:0] numerator;
+    logic [23:0] rem;
+    logic [4:0]  pair_index;
+    logic        first;
+
+    wire [63:0] padded_num = {32'd0, numerator};
+    wire [1:0] bits = padded_num[{pair_index, 1'b0} +: 2];
+    wire [24:0] sh1 = {rem, bits[1]};
+    wire [25:0] dif1 = {1'b0, sh1} - {2'b0, den};
+    wire [23:0] r1 = dif1[25] ? sh1[23:0] : dif1[23:0];
+    wire [24:0] sh2 = {r1, bits[0]};
+    wire [25:0] dif2 = {1'b0, sh2} - {2'b0, den};
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            busy <= 1'b0;
+            first <= 1'b0;
+        end else if (start) begin
+            busy <= 1'b1;
+            first <= 1'b1;
+            pair_index <= 5'd4;
+            numerator <= {1'b0, num};
+            rem <= {3'b0, num[30:10]};
+            q <= '0;
+        end else if (busy) begin
+            first <= 1'b0;
+            if (first && rem >= den) begin
+                rem <= '0;
+                pair_index <= 5'd31;
+                q <= '0;
+            end else begin
+                rem <= dif2[25] ? sh2[23:0] : dif2[23:0];
+                q <= {q[29:0], !dif1[25], !dif2[25]};
+                pair_index <= pair_index - 5'd1;
+                if (pair_index == 5'd0) busy <= 1'b0;
+            end
+        end
+    end
+
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    logic [23:0] start_den;
+    always_ff @(posedge clk) begin
+        if (start && !rst) start_den <= den;
+        if (busy && !rst && (den == '0 || den != start_den))
+            $error("gpu3d_gxdiv_xy: invalid or changing finish divisor");
+    end
+    // synthesis translate_on
+`endif
 endmodule

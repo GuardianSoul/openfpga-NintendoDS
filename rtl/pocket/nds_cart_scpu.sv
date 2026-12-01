@@ -111,7 +111,20 @@ module nds_cart_scpu #(
     // SERV's SDRAM access (one at a time; SERV holds cyc until the acknowledge)
     wire [31:0] sv_a = db_cyc ? db_adr : ib_adr;
     wire sv_req = ((db_cyc && !io) || ib_cyc) && !sv_fly && !sv_hold && !sv_ack;
-    wire [23:0] sv_w = sv_a[30] ? sv_a[25:2] : FW_W + {12'd0, sv_a[13:2]};
+    // FW_W + o/4 (o < 16 KiB): with FW_W's 11 low bits clear, the sum's low bits are o's and the rest is one of two
+    // constants (o's bit 13 the carry), so no adder
+    localparam [12:0] FW_H0 = FW_W[23:11], FW_H1 = FW_W[23:11] + 13'd1;
+    wire [23:0] sv_fw;
+    generate if (FW_W[10:0] == 11'd0) begin : g_fwc
+`ifdef SCPU_FW_MUT
+        assign sv_fw = {sv_a[12] ? FW_H1 : FW_H0, sv_a[12:2]};   // deliberate bug: the carry from bit 12, not 13
+`else
+        assign sv_fw = {sv_a[13] ? FW_H1 : FW_H0, sv_a[12:2]};
+`endif
+    end else begin : g_fwa
+        assign sv_fw = FW_W + {12'd0, sv_a[13:2]};
+    end endgenerate
+    wire [23:0] sv_w = sv_a[30] ? sv_a[25:2] : sv_fw;
     assign m_wdata = db_dat;
     wire io_go = io && !io_ack && !sv_hold && (db_we || db_adr[3:2] != 2'd3 || event_v);
     assign r_valid = m_rvalid && m_quad;    // (a quad is always the client's)
@@ -156,6 +169,19 @@ module nds_cart_scpu #(
     function automatic [13:0] pad14(input [SB-1:0] x);
         pad14 = x;
     endfunction
+    // the last slot's SDRAM block, CACHE_W[23:10] + slot: with CACHE_W[21:10] clear, the slot's 12 low bits and a
+    // 2-bit sum above them, no adder
+    wire [13:0] ls14 = pad14(last_slot);
+    wire [13:0] slot_w;
+    generate if (CACHE_W[21:10] == 12'd0) begin : g_slc
+`ifdef SCPU_SLOT_MUT
+        assign slot_w = {CACHE_W[23] ^ ls14[13], CACHE_W[22] ^ ls14[12], ls14[11:0]};   // deliberate bug: no carry
+`else
+        assign slot_w = {CACHE_W[23] ^ ls14[13] ^ (CACHE_W[22] & ls14[12]), CACHE_W[22] ^ ls14[12], ls14[11:0]};
+`endif
+    end else begin : g_sla
+        assign slot_w = CACHE_W[23:10] + ls14;
+    end endgenerate
 
     assign dg_wait = st == H_MISS;
     assign dg_cmd = fc_send;
@@ -232,7 +258,7 @@ module nds_cart_scpu #(
                 end else begin miss <= 1; st <= H_MISS; end
                 H_MISS: if (!miss) begin st <= fast ? H_READ : H_LOOK; fast <= 0; end
                 H_READ: begin
-                    m_valid <= 1; m_write <= 0; m_quad <= 1; m_addr <= {CACHE_W[23:10] + pad14(last_slot), qaddr[11:2]}; m_be <= 4'b0000;
+                    m_valid <= 1; m_write <= 0; m_quad <= 1; m_addr <= {slot_w, qaddr[11:2]}; m_be <= 4'b0000;
                     mem_busy <= 1; mem_sv <= 0; mem_n <= 0; st <= H_DATA;
                 end
                 H_DATA: st <= H_IDLE;

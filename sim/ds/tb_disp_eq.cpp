@@ -11,6 +11,14 @@
 // power changes; resets (no CPU access for 4,000 clocks after one: the CPUs
 // stay in reset while nds_top's BIOS loader runs).
 //   tb_disp_eq [--cycles N] [--seed S] [--jitter N] [--race P] [--rst N (one reset in N clocks)]
+//              [--en V (DISPCNT 12:8 written as V only)] [--old-en (the layer-enable model checks Vold too)]
+//              [--no-cmp (no lockstep: only the layer-enable model)]
+// Vnew's layer enables are checked against the two-stage rule every Q_PRE
+// (tb_disp_eq_top en_chk/en_err; R168 relaxed, plan-next 18). --en V keeps
+// the enables constant so a version with a different enable latency (the
+// three-stage one before the relax) runs in lockstep: after each reset the
+// engines stay powered off until both DISPCNTs are written and a line has
+// passed, so every enable stage holds V when an engine starts.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -77,6 +85,7 @@ int main(int argc, char** argv)
     Verilated::fatalOnError(false);         // design checks ($error) are counted, not fatal
     u64 cycles = 3000000, seed = 1, rstp = 1000000;
     int jitter = 20, race = 30, lat = 13, dcyc = 16, maxq = 2;
+    int en_v = -1; bool old_en = false, no_cmp = false;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
         if (s == "--cycles" && i + 1 < argc) cycles = strtoull(argv[++i], 0, 0);
@@ -84,6 +93,9 @@ int main(int argc, char** argv)
         else if (s == "--jitter" && i + 1 < argc) jitter = atoi(argv[++i]);
         else if (s == "--race" && i + 1 < argc) race = atoi(argv[++i]);
         else if (s == "--rst" && i + 1 < argc) rstp = strtoull(argv[++i], 0, 0);
+        else if (s == "--en" && i + 1 < argc) en_v = strtol(argv[++i], 0, 0) & 0x1F;
+        else if (s == "--old-en") old_en = true;
+        else if (s == "--no-cmp") no_cmp = true;
     }
     rng_s = mix(seed * 7919 + 1) | 1;
     Vold* a = new Vold;
@@ -100,8 +112,18 @@ int main(int argc, char** argv)
     bool pend = false;
     u32 p_we = 0, p_cpu = 0, p_be = 0, p_wdata = 0;
     u64 n_chk = 0, n_wr = 0, n_rd = 0, n_pre = 0, n_px = 0, n_cap = 0, n_late = 0, n_rst = 0, n_st = 0;
+    // --en: after a reset, engines off until both DISPCNTs hold V for a line (en_boot: bit e = engine e written)
+    u32 en_boot = 0, pow_saved = 0x0203; u64 en_on = 0; bool en_wait = false;
     a->clk = 0; b->clk = 0;
     while (cyc < cycles) {
+        if (en_v >= 0) {
+            if (cyc < rst_until) {
+                if (!en_wait) pow_saved = in.powcnt1;
+                en_wait = true; en_boot = 0; en_on = 0; in.powcnt1 = 0;
+            }
+            if (en_wait && en_boot == 3 && !en_on) en_on = cyc + 2 * 4260;
+            if (en_wait && en_on && cyc >= en_on) { en_wait = false; in.powcnt1 = pow_saved; }
+        }
         // ---- inputs for this clock (before the outputs that answer)
         in.rst = cyc < rst_until;
         in.vram_wr = 0; in.io_req = 0; in.io_we = 0; in.pal_we = 0; in.oam_we = 0;
@@ -129,6 +151,7 @@ int main(int argc, char** argv)
                 default: w = rn(0x1C); break;
                 }
                 u32 e = rn(2);
+                if (en_wait && en_boot != 3) { w = 0x00; e = (en_boot & 1) ? 1 : 0; }
                 in.io_addr = e << 10 | w;
                 static const u32 bes[] = {0xF, 0xF, 0xF, 0x3, 0xC, 0x1, 0x2, 0x4, 0x8, 0x3, 0xC};
                 p_be = bes[rn(11)];
@@ -136,6 +159,8 @@ int main(int argc, char** argv)
                 if (w == 0x00 && rn(4)) d = (d & ~0x30000u) | 0x10000u;   // mostly display mode 1
                 if (w == 0x00 && rn(2)) d &= ~0x80u;                      // mostly no forced blank
                 if (w == 0x19 && rn(2)) d &= 0x7FFFFFFFu;                  // capture often
+                if (en_wait && en_boot != 3) { p_we = 1; p_cpu = 0; p_be = 0xF; en_boot |= 1u << e; }
+                if (en_v >= 0 && w == 0x00 && p_we) d = (d & ~0x1F00u) | (u32)en_v << 8;
                 p_wdata = d;
                 if (p_we) n_wr++; else n_rd++;
                 if (seq && (q & 8)) n_pre++;
@@ -157,7 +182,7 @@ int main(int argc, char** argv)
             }
             if (rn(30000) == 0) { in.vram_wr = 1; vver++; }
             if (rn(500000) == 0) in.lcdc_ab = rn(16);
-            if (rn(2000000) == 0) in.powcnt1 ^= rn(2) ? 0x0002 : 0x0200;
+            if (rn(2000000) == 0 && !en_wait) in.powcnt1 ^= rn(2) ? 0x0002 : 0x0200;
             if (rn(rstp) == 0) { rst_until = cyc + 1 + rn(4); quiet_until = rst_until + 4000; n_rst++; }
         }
         if (in.rst) { in.oam_cre = 0; }
@@ -172,7 +197,7 @@ int main(int argc, char** argv)
         if (beat) in.vr_rdata = mix((u64)vq.front().blk << 2 | vq.front().next | vver << 24);
         apply(a, in); apply(b, in);
         a->eval(); b->eval();
-        compare(a, b);
+        if (!no_cmp) compare(a, b);
         if (Verilated::gotError() && !n_chk) { n_chk = cyc; printf("cycle %llu: a design check failed\n", (unsigned long long)cyc); }
         if (a->px_valid) n_px++;
         if (a->cap_we && in.cap_ready) n_cap++;
@@ -207,6 +232,11 @@ int main(int argc, char** argv)
            (unsigned long long)cyc, (unsigned long long)n_wr, (unsigned long long)n_rd, (unsigned long long)n_pre,
            (unsigned long long)n_st, (unsigned long long)n_px, (unsigned long long)n_cap, (unsigned long long)n_late,
            (unsigned long long)n_rst, (unsigned long long)ohash, (unsigned long long)errs);
+    printf("layer enables: new %u checks, %u off the two-stage rule; old %u checks, %u off it%s\n",
+           (unsigned)b->en_chk, (unsigned)b->en_err, (unsigned)a->en_chk, (unsigned)a->en_err,
+           old_en ? "" : " (old not judged)");
+    bool en_bad = b->en_err != 0 || b->en_chk == 0 || (old_en && a->en_err != 0);
+    if (en_bad) errs++;
     if (n_chk) printf("(a design check failed at cycle %llu: an $error in a model, see above; not a mismatch)\n", (unsigned long long)n_chk);
     printf(errs ? "FAIL\n" : "PASS\n");
     a->final(); b->final();

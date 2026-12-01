@@ -4,7 +4,9 @@
 // The CPU-visible registers (SAD, DAD, CNT, the fill words) live in
 // nds_sys's register RAM, which this engine reads through a granted port
 // (CPU reads first). The working state lives in a RAM of its own, 8 words:
-//   current source | current destination | {chunk[6:0], remaining[20:0]}
+//   {chunk[4:0], remaining[20:0]} | DAD[27:1] | SAD[27:1]
+// The two high chunk bits are written at each save. The addresses'
+// bit zero is in its own table so a bus that ignores it can drop it.
 // written by the engine only. CNT reads take bit 31 from the enable flop.
 // k = cpu*4 + channel. Flops per channel: enable, start mode, the address
 // controls latched at the enable edge, and running / in-progress / resume.
@@ -40,7 +42,12 @@ module sys_dma #(
     // nothing can change the word during the run (the CPU's bus waits for its whole DMA, R129), so each unit's
     // read gave the same value. A preempted run reads it again when it resumes. (Burnout's menu clears 2 x 48 KiB
     // of BG with 16-bit fills every VBlank: a read and a write request a unit, 7.2 system cycles against ~2)
-    parameter bit FILL1 = 0
+    parameter bit FILL1 = 0,
+    // UALL (with FAST; plan-next 16.15, nds_fabric DMA_UALL): every ARM9 unit with a DS-measured route is one
+    // request: 16-bit too, and sources main RAM (any direction), shared WRAM, I/O (not a FILL1 run), palette, VRAM
+    // and OAM, to FAST's destinations, or to main RAM from a source that isn't main RAM. The ARM7's units, main->main
+    // (DMA_PMM's floor), the GBA slot and the BIOS keep the read and the write apart. 0: FAST's units only
+    parameter bit UALL = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -90,16 +97,24 @@ module sys_dma #(
 
     // ---- the work RAM
     logic [2:0]  work_wa;
-    logic [95:0] work_rd, work_wd;
+    logic [79:0] work_rd, work_wd;
     logic        work_we;
-    logic [11:0] work_be;
+    // (rows for ARM9 channels 1-3 only: only a GX FIFO run, ARM9 mode 7,
+    // reads its chunk count, and only a preempted run reloads it; nothing
+    // preempts channel 0, so its row stays 0)
+    logic [1:0]  chunk_hi [0:3];
+    logic [1:0]  chunk_hi_q;
+    logic [1:0]  addr_bit0 [0:7];
+    logic [1:0]  addr_bit0_q;
 
     wire rise = cnt_we && be[3] && wdata[31] && !en[k];
     assign en_q = en;
     wire [31:0] cnt_rd = reg_rd[31:0];          // CNT, when an {01,ch} read lands
 
-    sys_ram96 #(.AW(3)) u_work (.clk, .we(work_we), .be(work_be), .waddr(work_wa),
-        .wdata(work_wd), .raddr(ek), .rdata(work_rd));
+    // The enable edge already excludes a new engine read. Read its old
+    // progress in parallel with SAD/DAD, to keep it on the copy write.
+    sys_ram #(.AW(3), .W(80)) u_work (.clk, .we(work_we), .waddr(work_wa),
+        .wdata(work_wd), .raddr(rise ? k : ek), .rdata(work_rd));
 
     // the enable edge's SAD/DAD read was issued last cycle
     logic        lr_v;
@@ -107,14 +122,16 @@ module sys_dma #(
 
     // ---- engine
     typedef enum logic [2:0] {E_IDLE, E_RCNT, E_RSD, E_SETUP, E_MRD, E_MWR, E_SAVE} est_t;
-    est_t        est;
+    (* syn_encoding = "compact" *) est_t est;
     logic [31:0] e_cnt, e_src, e_dst, e_data;
     logic [20:0] e_rem;
     logic [6:0]  e_chunk;
     logic        e_res;             // the loaded channel resumes a preempted run
     logic [1:0]  e_why;             // save reason: 0 preempt, 1 GX chunk end, 2 finished
     logic        e_fv;              // FILL1: e_data holds the run's fill word
-    logic [1:0]  rtag;              // engine read in flight: 1 CNT and work, 3 SAD/DAD
+    // engine read landing: CNT and the work word in E_RSD, SAD/DAD in E_SETUP
+    // (each read moves est on with it, so est tells which: rtag 1 / 3 before)
+    logic        rtag;
 
     // priority pick: ARM9 0..3, then ARM7 0..3
     logic [2:0] pick;
@@ -140,10 +157,28 @@ module sys_dma #(
     wire save_go = est == E_SAVE && !lr_v;
     assign work_we = lr_v || save_go;
     assign work_wa = lr_v ? lr_k : ek;
-    assign work_be = lr_v ? 12'h0FF : 12'hFFF;
-    // (the edge copy writes byte lanes 0-7 only: the {chunk, remaining}
-    // word needs no mux)
-    assign work_wd = {4'd0, e_chunk, e_rem, lr_v ? reg_rd : {e_dst, e_src}};
+    // If an engine save updates the copied row on the read edge,
+    // the saved progress in the engine is newer than the RAM's OLD_DATA.
+    logic lr_after_save;
+    always_ff @(posedge clk) begin
+        lr_after_save <= rise && save_go && k == ek;
+`ifdef DMA_CHI_MUT
+        if (save_go && !ek[2] && ek[1:0] != 2'd0) chunk_hi[ek[1:0]] <= {e_chunk[6], 1'b0};   // (mutant: bit 5 lost)
+`else
+        if (save_go && !ek[2] && ek[1:0] != 2'd0) chunk_hi[ek[1:0]] <= e_chunk[6:5];
+`endif
+        chunk_hi_q <= chunk_hi[ek[1:0]];
+        if (work_we) addr_bit0[work_wa] <= lr_v ? {reg_rd[32], reg_rd[0]} : {e_dst[0], e_src[0]};
+        addr_bit0_q <= addr_bit0[ek];
+    end
+    wire [25:0] progress = lr_v && !lr_after_save ? work_rd[79:54] : {e_chunk[4:0], e_rem};
+    assign work_wd = {progress, lr_v ? {reg_rd[59:33], reg_rd[27:1]} : {e_dst[27:1], e_src[27:1]}};
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk)
+        if (!rst && lr_v && rise && lr_k == k)
+            $error("sys_dma: consecutive enable edges addressed the same work row");
+`endif
     assign lat_lost = 1'b0;          // kept for the bench; the copy can no longer be lost
 
 
@@ -153,7 +188,13 @@ module sys_dma #(
     // a count of 0 means cmask + 1 units: the remaining count is kept masked
     // and the run ends when its masked decrement reaches 0, so 0 wraps there
     wire [20:0] count   = cnt_rd[20:0] & cmask;
-    wire        gx      = !e_cpu && mode[ek] == 3'd7;
+    // (an ARM7 channel's mode is {0, CNT 29:28}: its bit 2 is never read, so it
+    // goes; gx reads the ARM9 row of ek's number)
+`ifdef DMA_MODE7_MUT
+    wire        gx      = mode[{1'b0, ek[1:0]}] == 3'd7;   // (mutant: an ARM7 channel with ARM9's gx)
+`else
+    wire        gx      = !e_cpu && mode[{1'b0, ek[1:0]}] == 3'd7;
+`endif
     wire        sz32    = e_cnt[26];
     // FAST: the unit as one request (main RAM to I/O but the timers, palette,
     // VRAM or OAM, 32-bit, ARM9)
@@ -161,7 +202,15 @@ module sys_dma #(
                        || (e_dst[31:24] == 8'h04 && !(e_dst[23:12] == 12'd0 && e_dst[11:4] == 8'h10));
     // (an incrementing source: the unit steps the destination with the one
     // adder, anext, and the source with a +4 incrementer)
-    wire        unit    = FAST && !e_cpu && sz32 && e_src[31:24] == 8'h02 && sctl[ek] == 2'd0 && u_dst;
+    wire        s_main  = e_src[31:24] == 8'h02;
+    wire        s_fill  = FILL1 && sctl[ek] == 2'd2 && e_src[27:4] == 24'h40000E;
+    wire        u_src   = s_main || e_src[31:24] == 8'h03 || (e_src[31:24] == 8'h04 && !s_fill)
+                       || e_src[31:24] == 8'h05 || e_src[31:24] == 8'h06 || e_src[31:24] == 8'h07;
+    wire        unit    = !UALL ? FAST && !e_cpu && sz32 && s_main && sctl[ek] == 2'd0 && u_dst
+                                : FAST && !e_cpu && u_src && (u_dst || (e_dst[31:24] == 8'h02 && !s_main));
+    // UALL: the unit's source step (the one adder, anext, steps the destination)
+    wire [1:0]  sctl_e  = sctl[ek];
+    wire [27:0] sstep   = sctl_e == 2'd2 ? 28'd0 : sctl_e == 2'd1 ? (sz32 ? -28'd4 : -28'd2) : (sz32 ? 28'd4 : 28'd2);
     wire [1:0]  actl    = est == E_MWR || unit ? dctl[ek] : sctl[ek];
     wire [27:0] astep   = actl == 2'd2 ? 28'd0 : actl == 2'd1 ? (sz32 ? -28'd4 : -28'd2) : (sz32 ? 28'd4 : 28'd2);
     wire [27:0] anext   = (unit ? e_dst[27:0] : m_addr[27:0]) + astep;
@@ -192,7 +241,9 @@ module sys_dma #(
     assign m_unit   = est == E_MRD && unit;
     assign m_dst    = e_dst;
     // units left after this one reach the next quad: e_rem > 4 - word (0: a full count)
-    assign m_more   = e_rem[2:0] == 3'd0 || e_rem[20:3] != 18'd0 || e_rem[2:0] > 3'd4 - {1'b0, e_src[3:2]};
+    // (UALL: only an incrementing main-RAM source reads ahead)
+    assign m_more   = (!UALL || (s_main && sctl[ek] == 2'd0))
+                   && (e_rem[2:0] == 3'd0 || e_rem[20:3] != 18'd0 || e_rem[2:0] > 3'd4 - {1'b0, e_src[3:2]});
     assign m_req    = est == E_MRD || est == E_MWR;
     assign m_we     = est == E_MWR;
     assign m_cpu    = e_cpu;
@@ -201,33 +252,41 @@ module sys_dma #(
     assign m_src    = e_src;
     assign m_wdata  = sz32 ? e_data : {e_data[15:0], e_data[15:0]};
 
-    logic [7:0] fin_irq;
+    // the finish IRQ: one pulse flag for the engine's channel ek. E_SAVE's
+    // finish goes to E_IDLE, which picks a new channel a clock later at the
+    // earliest, so ek still names the finished channel while the pulse is out
+    logic       fin_v;
     always_ff @(posedge clk) begin
-        fin_irq <= '0;
+        fin_v <= 1'b0;
         if (rst) begin
             en <= '0; run <= '0; inprog <= '0; resume <= '0;
             for (int i = 0; i < 8; i++) begin mode[i] <= '0; sctl[i] <= '0; dctl[i] <= '0; end
-            est <= E_IDLE; lr_v <= 1'b0; rtag <= '0;
+            est <= E_IDLE; lr_v <= 1'b0; rtag <= 1'b0;
         end else begin
             // engine reads land the cycle after they are issued, straight into
             // the working registers: first CNT and the work word (Start()'s
             // count rules), then SAD/DAD for the reload address modes
-            rtag <= eng_rgo ? (est == E_RCNT ? 2'd1 : 2'd3) : 2'd0;
-            case (rtag)
-                2'd1: begin
+            rtag <= eng_rgo;
+`ifdef DMA_RTAG_MUT
+            case ({rtag, est == E_SETUP || est == E_RSD})   // (mutant: E_RSD's landing taken as SAD/DAD too)
+`else
+            case ({rtag, est == E_SETUP})   // (a state test, so est stays a state machine: one-hot)
+`endif
+                2'b10: begin
                     e_cnt <= cnt_rd;
-                    e_src <= {4'd0, work_rd[27:0]}; e_dst <= {4'd0, work_rd[59:32]};
+                    e_src <= {4'd0, work_rd[26:0], addr_bit0_q[0]};
+                    e_dst <= {4'd0, work_rd[53:27], addr_bit0_q[1]};
                     if (e_res) begin
-                        e_rem <= work_rd[84:64]; e_chunk <= work_rd[91:85];
+                        e_rem <= work_rd[74:54]; e_chunk <= {chunk_hi_q, work_rd[79:75]};
                     end else begin
                         logic [20:0] r;
-                        r = inprog[ek] ? work_rd[84:64] : count;
+                        r = inprog[ek] ? work_rd[74:54] : count;
                         e_rem   <= r;
                         e_chunk <= (gx && (r > 21'd112 || r == 21'd0)) ? 7'd112 : r[6:0];
                         inprog[ek] <= 1'b1;
                     end
                 end
-                2'd3: begin
+                2'b11: begin
                     if (!e_res && e_cnt[24:23] == 2'd3) e_src <= {4'd0, reg_rd[27:0]};
                     if (!e_res && e_cnt[22:21] == 2'd3) e_dst <= {4'd0, reg_rd[59:32]};
                 end
@@ -241,7 +300,7 @@ module sys_dma #(
             for (int i = 0; i < 8; i++) begin
                 logic t;
                 if (i < 4) t = mode[i] == 3'd7 ? gx_low : mode[i] != 3'd0 && trig9[mode[i]];
-                else       t = mode[i] != 3'd0 && trig7[mode[i][1:0]];
+                else       t = mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]];
                 if (en[i] && t) run[i] <= 1'b1;
                 if (i < 4 && mode[i] != 3'd0 && stop9[mode[i]]) en[i] <= 1'b0;
             end
@@ -250,7 +309,7 @@ module sys_dma #(
                 E_IDLE: if (any && !lr_v && !rise) begin ek <= pick; e_res <= resume[pick]; est <= E_RCNT; end
                 E_RCNT:  if (eng_rgo) est <= E_RSD;
                 E_RSD:   if (eng_rgo) est <= E_SETUP;
-                E_SETUP: if (rtag == 2'd0) begin
+                E_SETUP: if (!rtag) begin
                     resume[ek] <= 1'b0;
                     e_fv <= 1'b0;
                     est <= E_MRD;
@@ -258,7 +317,8 @@ module sys_dma #(
                 E_MRD: if (m_ack && unit) begin
                     // FAST: the unit's read and write are both done
                     // (a unit's source is main RAM: its low 22 bits, mirrors beyond)
-                    e_src[21:2] <= e_src[21:2] + 20'd1; e_dst <= {4'd0, anext};
+                    if (UALL) e_src <= {4'd0, e_src[27:0] + sstep}; else e_src[21:2] <= e_src[21:2] + 20'd1;
+                    e_dst <= {4'd0, anext};
                     e_rem <= rem_dec; e_chunk <= chk_dec;
                     if (rem_last)            begin e_why <= 2'd2; est <= E_SAVE; end
                     else if (gx && chk_last)  begin e_why <= 2'd1; est <= E_SAVE; end
@@ -282,7 +342,7 @@ module sys_dma #(
                         default: begin
                             run[ek] <= 1'b0; inprog[ek] <= 1'b0;
                             if (!e_cnt[25]) en[ek] <= 1'b0;
-                            fin_irq[ek] <= e_cnt[30];
+                            fin_v <= e_cnt[30];
                         end
                     endcase
                     est <= E_IDLE;
@@ -303,6 +363,11 @@ module sys_dma #(
 
     assign busy = {|run[7:4], |run[3:0]};
     assign dbg_run = run;
+    wire  [7:0] fin_irq = {8{fin_v}} & (8'd1 << ek);
+`ifdef DMA_FINV_MUT
+    assign irq9 = fin_irq[3:0] | {3'd0, fin_v & ek[2]};   // (mutant: an ARM7 finish also raises ARM9 DMA 0)
+`else
     assign irq9 = fin_irq[3:0];
+`endif
     assign irq7 = fin_irq[7:4];
 endmodule

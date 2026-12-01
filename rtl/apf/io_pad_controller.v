@@ -45,6 +45,7 @@ module io_pad_controller (
 
 input   wire            clk,
 input   wire            reset_n,
+input   wire    [18:0]  heartbeat_cnt,  // NDS_Pocket (room): apf_top's reset counter, free-running from 0 like the copy here was
 
 inout   reg             pad_1wire,
 
@@ -80,7 +81,7 @@ synch_3 s01(pad_1wire, pad_1wire_s, clk, pad_1wire_r, pad_1wire_f);
     reg         auto_poll_queue;
 
     reg         heartbeat_queue;
-    reg [18:0]  heartbeat_cnt; // 7ms; its low 16 bits are the auto poll's 882us
+    // heartbeat_cnt (an input, apf_top's count[18:0]): 7ms; its low 16 bits are the auto poll's 882us
     wire        auto_poll_end = &heartbeat_cnt[15:0];
 
 
@@ -97,7 +98,6 @@ synch_3 s01(pad_1wire, pad_1wire_s, clk, pad_1wire_r, pad_1wire_f);
 always @(posedge clk) begin
     tx_word_start <= 0;
 
-    heartbeat_cnt <= heartbeat_cnt + 1'b1;
 
     // increment rx timeout, override and reset when idle below
     if(auto_poll_end) rx_timeout <= rx_timeout + 1'b1;
@@ -143,7 +143,13 @@ always @(posedge clk) begin
             cnt <= cnt + 1'b1;
             case(cnt)
             0: cont1_key <= rx_word_shift;
-            1: cont1_joy <= rx_word_shift;
+            // (NDS_Pocket, room: core_top_ds reads cont1_joy[10:8] and [2:0] only ORed, nds_controls' left-stick
+            // "value % 8 != 0": bits 8 and 0 hold those ORs and 10:9, 2:1 stay 0, 4 flops fewer)
+`ifdef IPM_JOYOR_MUT
+            1: cont1_joy <= {rx_word_shift[31:11], 2'b00, |rx_word_shift[10:9], rx_word_shift[7:3], 2'b00, |rx_word_shift[2:0]};
+`else
+            1: cont1_joy <= {rx_word_shift[31:11], 2'b00, |rx_word_shift[10:8], rx_word_shift[7:3], 2'b00, |rx_word_shift[2:0]};
+`endif
             2: cont1_trig <= rx_word_shift[15:0];
 
             3: cont2_key <= rx_word_shift;
@@ -208,7 +214,9 @@ end
     reg         rx_word_done;
     reg [31:0]  rx_word_shift;
 
-    reg         tx_word_start, tx_word_start_1;
+    // (room: no copy of tx_word_start for its rising edge: it is a one-clock pulse, raised in ST_IDLE, which leaves
+    // ST_IDLE in the same clock, so it is never high two clocks running)
+    reg         tx_word_start;
     reg         tx_word_done;
     reg         tx_word_hb;     // the heartbeat 4AFE0000, else the poll 4A10000C
     // the word's bit tr_bit, from bit 31
@@ -225,22 +233,27 @@ end
     localparam  TR_RX_DONE      = 'd7;
 
     reg [3:0]   tr_state;
+    // a bit's last clock: BITLEN-1 when sending, BITLEN*5/6 when receiving
+`ifdef IPM_BITEND_MUT
+    wire        tr_bit_end = tr_state == TR_TX_CONTINUE && tr_cnt == BITLEN-2 || tr_state == TR_RX_START && tr_cnt == BITLEN*5/6;
+`else
+    wire        tr_bit_end = tr_state == TR_TX_CONTINUE && tr_cnt == BITLEN-1 || tr_state == TR_RX_START && tr_cnt == BITLEN*5/6;
+`endif
 
 always @(posedge clk) begin
 
     rx_word_done <= 0;
     tx_word_done <= 0;
 
-    tx_word_start_1 <= tx_word_start;
-
     case(tr_state)
     TR_IDLE: begin
-        tr_bit <= 0;
-        tr_cnt <= 0;
-
         pad_1wire <= 1'bZ;
 
-        if(tx_word_start & ~tx_word_start_1) begin
+`ifdef IPM_TXSTART_MUT
+        if(tx_word_start & ~tx_word_hb) begin
+`else
+        if(tx_word_start) begin
+`endif
             // transmit word
             tr_state <= TR_TX_START;
         end
@@ -254,7 +267,6 @@ always @(posedge clk) begin
     // transmit 32bit
     TR_TX_START: begin
         // insert delay
-        tr_cnt <= tr_cnt + 1'b1;
         if(&tr_cnt) begin
             // drive from tristate(high) to explicitly high to prevent glitching
             pad_1wire <= 1'b1;
@@ -262,7 +274,6 @@ always @(posedge clk) begin
         end
     end
     TR_TX_CONTINUE: begin
-        tr_cnt <= tr_cnt + 1'b1;
         case(tr_cnt)
         0: begin
             pad_1wire <= 1'b0;
@@ -274,8 +285,6 @@ always @(posedge clk) begin
             pad_1wire <= 1'b1;
         end
         (BITLEN-1): begin
-            tr_cnt <= 0;
-            tr_bit <= tr_bit + 1'b1;
             if(tr_bit == 31) begin
                 tr_state <= TR_TX_DONE;
             end
@@ -289,17 +298,13 @@ always @(posedge clk) begin
 
     // receive 32bit
     TR_RX_START: begin
-        tr_cnt <= tr_cnt + 1'b1;
         case(tr_cnt)
         (BITLEN/2-4): begin
             rx_word_shift <= {rx_word_shift[30:0], pad_1wire_s};
         end
         (BITLEN*5/6): begin
-            tr_cnt <= 0;
-
             // wait for next falling edge
             tr_state <= TR_RX_WAITEDGE;
-            tr_bit <= tr_bit + 1'b1;
             if(tr_bit == 31) begin
                 // if this is bit32, don't wait and finish
                 tr_state <= TR_RX_DONE;
@@ -321,6 +326,13 @@ always @(posedge clk) begin
         tr_state <= TR_IDLE;
     end
     endcase
+
+    // the bit timer and bit count (room: one clear and one count enable for all states, not an assignment per state):
+    // tr_cnt counts in TX_START, TX_CONTINUE and RX_START and clears in TR_IDLE and at a bit's end, where tr_bit counts
+    if(tr_state == TR_IDLE || tr_bit_end) tr_cnt <= 0;
+    else if(tr_state == TR_TX_START || tr_state == TR_TX_CONTINUE || tr_state == TR_RX_START) tr_cnt <= tr_cnt + 1'b1;
+    if(tr_state == TR_IDLE) tr_bit <= 0;
+    else if(tr_bit_end) tr_bit <= tr_bit + 1'b1;
 
     if(~reset_n_s | ~reset_tr_n) tr_state <= TR_IDLE;
 end

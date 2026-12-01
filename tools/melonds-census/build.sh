@@ -3,10 +3,12 @@
 # melonds-census.patch and compiles into build/census-melonds.
 # MELONDS_SRC: melonDS git checkout to export (default: the submodule; a
 # worktree with an empty submodule can point this at the main checkout's).
+# MELONDS_CLIP=1: melonDS's clipping (CMakeLists CENSUS_MELONDS_CLIP), into build/census-melonds-mclip: the geometry
+# test bench's reference (sim/gpu3d/geom.mk GEOM_DSCLIP 0)
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 src=${MELONDS_SRC:-$root/references/melonDS}
-out="$root/build/census-melonds"
+out="$root/build/census-melonds$([ "${MELONDS_CLIP:-0}" = 1 ] && echo -mclip || true)"
 pin=$(git -C "$root" ls-tree HEAD references/melonDS | awk '{print $3}')
 have=$(git -C "$src" rev-parse HEAD)
 [ "$pin" = "$have" ] || { echo "melonDS at $src is $have, pinned is $pin" >&2; exit 1; }
@@ -29,6 +31,6 @@ git -C "$out/melonDS" apply "$root/tools/melonds-census/ds-rules-gxclip.patch"
 git -C "$out/melonDS" apply "$root/tools/melonds-census/ds-rules-tmr.patch"
 git -C "$out/melonDS" apply "$root/tools/melonds-census/ds-rules-tmrcnt.patch"
 cmake -S "$root/tools/melonds-census" -B "$out/build" -DCMAKE_BUILD_TYPE=Release \
-    -DMELONDS_DIR="$out/melonDS" >/dev/null
+    -DMELONDS_DIR="$out/melonDS" -DCENSUS_MELONDS_CLIP=$([ "${MELONDS_CLIP:-0}" = 1 ] && echo ON || echo OFF) >/dev/null
 cmake --build "$out/build" -j8
 echo "built $out/build/census"

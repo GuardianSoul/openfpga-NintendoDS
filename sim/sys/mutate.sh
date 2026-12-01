@@ -28,7 +28,8 @@ one() {
 }
 if [ $# -ge 2 ]; then one "$@"; exit; fi
 rc=0
-one sys_math.sv   "s/6'd18 : 6'd34) - 6'(tick)/6'd17 : 6'd34) - 6'(tick)/" --only div   || rc=1
+one sys_math.sv   "s/if (dit == 7'd1) dst <= D_WAIT;/if (dit == 7'd2) dst <= D_WAIT;/" --only div   || rc=1
+one sys_math.sv   "1i \\\`define SQRT_FIN_MUT" --only sqrt   || rc=1
 one sys_math.sv   "s/r2 = sq_step(r1, q1, nib\[1:0\]);/r2 = sq_step(r1, q1, {nib[0], nib[1]});/" --only sqrt || rc=1
 one sys_timers.sv "s/? s_gt + togo : 4'hF;/? s_gt + togo + 4'd1 : 4'hF;/" --only timers   || rc=1
 one sys_timers.sv "s/? s_gt + togo : 4'hF;/? s_gt + togo : 4'hE;/" --only timers           || rc=1

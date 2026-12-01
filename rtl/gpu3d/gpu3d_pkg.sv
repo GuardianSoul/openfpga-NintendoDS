@@ -11,11 +11,14 @@ package gpu3d_pkg;
         logic signed [2:0][11:0] sb, se;  // segment k: [sb[k], se[k])
         logic [15:0]        wl, wr;
         logic [9:0]         xdiff;
+        // The endpoint lane profile uses {alt, abase} for each signed left
+        // endpoint and ad for the signed right endpoint at the same width.
         logic [4:0][15:0]   abase;        // r g b s t: min(left, right), modulo 2^16
         logic [4:0][16:0]   ad;           // |right - left|
         logic [4:0]         alt;          // left < right
         logic [4:0][15:0]   aqs;          // linear: ad / xdiff
         logic [4:0][9:0]    ars;          //         ad % xdiff
+        // The endpoint profile uses left Z and signed {zlt, dz}.
         logic [23:0]        zbase, dz;
         logic               zlt;
         logic [22:0]        xrecip;

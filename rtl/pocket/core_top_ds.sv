@@ -30,14 +30,30 @@ module core_top #(
     // RAM chain (rel15, 2026-11-21): the ARM7 port's two tag stores double-pumped on clk_2x (-2 M10K, the same cycles;
     // Codex 36afc58d3), and the ARM9 register file's three copies in M10K (-6 MLAB LABs, +3 M10K, the same cycles)
     parameter integer A7_TPUMP = 1,
-    parameter         A9_RF = "M10K",     // rc15f room: the ARM9 register file in M10K (-6 MLAB LABs, -96 FFs; block #2730), its 3 blocks from PSRAM m0/m1 and the raster dt20 ring back in MLABs
+    parameter integer A9_ITCLK = 1,  // the ARM9 I-tag RAM's fetch port on clk_sys_e, clk_sys 1 ns early (nds_pll_ds output 8): the M10K's
+                                     // launch skew off the I-tag -> q_w / q_cls cone (#3443: +0.42 ns at skew -1.23; its address side +1.86)
+    parameter integer A7_ER = 2,     // the ARM7 fetch side's critical word first + early restart (nds_arm7_port ER, with A7_XB): a fill costs the CPU ~1 word, not 4; 2: the data side too (ERD)
+    parameter integer A7_ITD = 1,    // the ARM7 fetch cache's {valid, tag} in its data RAMs' spare bits (nds_arm7_port ITD; -1 M10K, no fetch tag store)
+    parameter integer A7_DW = 3,     // DevZelda2: the ARM7 data cache 2-way (nds_arm7_port DW; with A7_DL 8: 8 KiB)
+    parameter integer A7_HS = 1,     // the ARM7 port keeps the SRAM between back-to-back accesses (nds_fr_arb HS, nds_arm7_port XH): 2 clk less a store / fill
+    parameter integer A7_XB = 1,     // the ARM7 port's line fills as 4-word SRAM bursts (nds_sram burst; Zelda PH NDSDiag056: 40 -> ~26 clk a fill)
+    parameter integer A7_IW = 4,     // the ARM7 fetch cache (4 KB) 2-way (4-way: #3366 5asR 1,859 LABs), its tags packed in the same pumped M10K (0.5.5j: Zelda PH ARM7 fetch
+                                     // refusals 32 % of a frame with direct-mapped, docs/results/diag055-20261129)
+    parameter         A9_RF = "M10K_BMLAB", // the ARM9 register file: ports A and C in M10K (rc15f room), port B in an MLAB read into fabric flops (its shifter -> adder cones started at the M10K output: #3739/#3778/#3780)
     parameter integer SYS_PUMP = 0,                 // nds_top SYS_PUMP: sys_math's results RAM written on clk_2x (-1 M10K) and its sqrt on clk_2x
     parameter integer WIFI = 3,                     // the DS WiFi block (nds_top WIFI; 0: absent, games see no WiFi; 3: a game's WiFi start reads back, no radio)
     parameter integer G2D_MOSAIC = 0,               // the 2D engine's mosaic (nds_top G2D_MOSAIC)
     parameter integer G2D_CAPTURE = 1,              // the 2D display capture (nds_top G2D_CAPTURE; 0: none, a temporary fit setting)
-    parameter integer G2D_TEX_IDXW = GPU3D != 0 ? 6 : 9,   // the 2D BG texel cache: log2 blocks (64 blocks = 2 + 1 M10K; 128 = 4 + 1: docs/2d-engine.md "M10K")
+    parameter integer G2D_TEX_IDXW = GPU3D != 0 ? 7 : 9,   // the 2D BG texel cache: log2 blocks (64 blocks = 2 + 1 M10K; 128 = 4 + 1: docs/2d-engine.md "M10K")
     parameter integer DIAG_SEC = 60,                // DIAG: a per-second record every DIAG_SEC frames (fewer: the Pocket-model check)
     parameter integer A7_IO = 1,                    // 1: ARM7 requests before ARM9 DMA units (nds_fabric A7_IO; the DS's ARM7 bus)
+    // SD_RLAT (plan-next 16.20, the miss latency): bit 0, the clk_sys word FIFO's write pointer through one flop (clk_mem and
+    // clk_sys are one timed group: STA holds the first flop to the 3:2 edge pair); bit 1, the shared clk_sys ports hand
+    // the FIFO's word on without a second register; bit 2, the SDRAM bus writes the FIFOs from the controller's
+    // registered word, without its own register. 0: as before
+    parameter integer SD_RLAT = 7,
+    parameter integer DMA_UALL = 0,                 // 1: every ARM9 DMA unit with a DS route in one fabric grant (nds_fabric/sys_dma; plan-next 16.15)
+    parameter integer VR_RFIX = 3,                  // nds_vram VR_RFIX (bit 0: line invalidation by address; bit 1: reads wait on pr_hit): the VRAM DMA fix A+B (claude/dma-eng f1b5890f6)
     parameter integer DMA_FILL1 = 1,                // 1: a DMA run from a fill word (DMAxFILL) reads it once (sys_dma FILL1)
     parameter integer DMA_UNIT = 1,                 // 1: an ARM9 DMA unit from main RAM as one fabric request (sys_dma FAST)
     parameter integer DMA_RA = 1,                   // 1: DMA units read the next source quad ahead (nds_fabric)
@@ -45,20 +61,34 @@ module core_top #(
     parameter integer DMA_PACE = 0,
     parameter integer DMA_PACE_GX = 34,             // nds_top DMA_PACE_GX: GX FIFO DMA words at 2.08 system cycles (0-1 FIFO entries, ds-rules row 52)               // nonzero: DMA units at the DS.s measured rate per route (nds_fabric table; 0 off)
     parameter integer DMA_GX = 3,                   // 1: DMA units post GX FIFO words to the geometry engine (nds_fabric); 3: the ARM9's GX FIFO/command-port writes too
-    parameter integer DMA_IOF = 1,
+    parameter integer DMA_IOF = 1,                   // bit 0/1: DMA I/O / GX-port unit writes acked without S_DONE (nds_fabric DMA_IOF)
     parameter integer G2D_HBD = 1,                   // nds_disp HBD: the HBlank DMA after the line's BG jobs (Golden Sun title jump)
     parameter integer GX_REL = 1,                    // nds_fabric GX_REL: an ARM9 waiting on the geometry engine releases the bus (NSMB intro parallax)
-    parameter integer DMA_PMM = 36,                  // 36: main->main DMA at the DS's 18 system cycles a word (nds_fabric DMA_PMM; 0 off)                   // bit 0/1: DMA I/O / GX-port unit writes acked without S_DONE (nds_fabric DMA_IOF)
+    parameter integer DMA_PMM = 0,                   // 0: main->main DMA unpaced (nds_fabric DMA_PMM; 36 = the DS's 18 system cycles a word). Playability-first relax
+                                                     // (plan-next 18, AGENTS.md 2026-11-04): no game or scene depends on the floor; DS-visible difference: ARM9 main->main
+                                                     // DMA is faster than the DS (dma_engine bench 6.88 against 18 bus cycles a 32-bit word, 5.69 against 16 a 16-bit one;
+                                                     // R132 main->main a known difference). Proof: sim/ds/dma_engine/pmm_relax.sh
+    parameter integer A7_FIRST = 0,                  // 0: the CPUs take turns on main RAM (nds_fabric A7_FIRST round-robin via last; 1 = the DS's ARM7 first, hwref run 30).
+                                                     // Playability-first relax (plan-next 18, AGENTS.md 2026-11-04): no game or scene depends on it; DS-visible difference:
+                                                     // an ARM9 main-RAM access waits at most one ARM7 access instead of the whole of an ARM7 load burst (tb_mrblock +lockout:
+                                                     // 91 ARM9 blocks in a 3,000-clock ARM7 burst, longest wait 59 clk, against 0; R186 a known difference). Proof: sim/ds/mrblock_test.sh
     parameter integer PO_WD = 1,                     // 1: palette/OAM writes end a clock sooner (nds_fabric PO_WD)
     parameter integer DMA_PW = 1,                    // 1: a DMA's main-RAM word write is posted (nds_fabric DMA_PW)
     parameter integer GX_GATH16 = 1,    // nds_top GX_GATH16: the GX spill's gather 16 entries deep
     parameter integer GX_FFVTX = 1,     // nds_top GX_FFVTX: the geometry engine's hardware vertex decode (docs/gx-speed-study.md C1; +14 ALMs); off in RC11 until proven on hardware (suspect for garbled vertices on RC11ns)
     parameter integer GX_TC1 = 1,       // nds_top GX_TC1: TEXCOORD texture mode 1 on the vector MAC lanes (docs/gx-speed-study.md C2)
-    parameter integer GX_ENGM10K = 1,   // nds_top GX_ENGM10K: 1: the geometry engine's VC and VOC tables in M10K (0: MLAB, -2 M10K; NDSPlay28)
-    parameter integer G3D_VYSM10K = 1,  // nds_top G3D_VYSM10K: 1: the raster front's vertex y table in M10K (0: MLAB, -1 M10K; NDSPlay28)
+    parameter integer GX_RF_PUMP = 1,   // GX register file with related 2x write phase
+    parameter integer GX_PAR = 3,       // nds_top GX_PAR (3: the finish unit gpu3d_gxfu, docs/gx-speed-study.md §10; plan-next §9.3 G-B)
+    parameter integer GX_FUSD = 0,      // nds_top GX_FUSD: with GX_PAR 3, the finish unit's divisions on the engine's divider
+    parameter integer GX_FUZS = 1,      // nds_top GX_FUZS (G-C): the finish unit's X/Y on two own dividers, Z on the engine's
+    parameter integer GX_FUBG = 1,      // nds_top GX_FUBG (engine31 step 1, plan-next §27): the finish unit's phase 1 (header and beats) in the background
+    parameter integer GX_MS = 1,        // nds_top GX_MS: with GX_PAR 3, the clip-matrix rebuild on the vector MAC with its orthographic extension (docs/gx-speed-study.md §9)
+    parameter integer GX_SPLIT = 1,     // nds_top GX_SPLIT (engine31 step 2, with GX_FUBG 1): the hardwired vertex front beside the microcode
+    parameter integer GX_ENGM10K = 1,   // (NDSPlay057t room2: the VC table, 2 MLAB LABs, in the block G3D_VYSM10K 0 frees; VOC is not built with PU)  // nds_top GX_ENGM10K: 1: the geometry engine's VC and VOC tables in M10K (0: MLAB, -2 M10K; NDSPlay28)
+    parameter integer G3D_VYSM10K = 0,   // (NDSPlay057t room2: back in its 1 MLAB LAB, the block to the geometry's VC table, 2 LABs; v44b had put it in M10K)  // nds_top G3D_VYSM10K: 1: the raster front's vertex y table in M10K (0: MLAB, -1 M10K; NDSPlay28)
     // nds_top GX_SPILL: the GX entries beyond the on-chip 512 spill to SDRAM (1). 0: the CPU's and DMA's GX writes wait
     // at 511 entries, as the DS's at its FIFO's 256 (Burnout's race: the spill's SDRAM path paced its GX DMA, plan-next 9.3)
-    parameter integer GX_SPILL = 1,
+    parameter integer GX_SPILL = 0,   // (spill off: GX writes wait at 511 entries, as the DS at its FIFO)
     parameter integer GX_SPLEAN = 1,    // nds_top GX_SPLEAN: with GX_SPILL 1, the spill's decisions from two counters (no 16-bit pointer subtracts)
     parameter integer GX_SPAW = 16,     // nds_top GX_SPAW: the GX spill ring, 16,384 entries (128 KiB at SDRAM 0x300000; free to 0x7FFFFF)
     parameter integer SHELL_CPU = 1,                // 1: the ROM cache's policy in firmware on SERV (nds_cart_scpu; its code in nds_boot.bin past 8 KiB); 0: nds_cart_cache
@@ -74,7 +104,7 @@ module core_top #(
     parameter integer VR_PH = 1,                    // 1: halfword VRAM writes posted with their half enables (nds_vram VR_PH; write FIFO 58 bits)
     parameter integer VR_PF = 1,
     parameter integer VR_PFS = 1,                   // 1: nds_vram VR_PFS (the prefetch's lines in sets by line bit 5, the read line in its M10K)
-    parameter integer RB_M10K = 1,                  // 1: nds_vram's read line in an M10K (2 MLAB LABs -> 1 M10K, rc8-packing row 9)                    // 1: next VRAM line prefetched for DMA reads (nds_vram VR_PF)
+    parameter integer RB_M10K = 1,   // (v44b: one of the two M10K ITD freed, 2 MLAB LABs back)                  // 1: nds_vram's read line in an M10K (2 MLAB LABs -> 1 M10K, rc8-packing row 9)                    // 1: next VRAM line prefetched for DMA reads (nds_vram VR_PF)
     parameter integer VR_CWF = 1,                   // 1: a VRAM line fill acks the read with its word (nds_vram VR_CWF)                    // 1: a full-word VRAM write is acked from a one-word buffer (nds_vram VR_WB)
     parameter integer VR_PASS = 1,                  // 1: 2D reads wait only for posted words in their own lines (nds_vram VR_PASS)
     parameter integer VR_RDB = 1,                   // 1: VRAM reads from the CPUs and DMA through an 8-word line (nds_vram VR_RDB)
@@ -115,12 +145,12 @@ module core_top #(
     parameter integer CPU_FAST = GPU3D != 0 ? 0 : 1, // 1: the CPUs on clk_cpu, 89.37 MHz (rtl/arm/cpu_domain.sv); on with 3D off (KH's movie), off with 3D (area)
     // ARM7 caches: 2^A7_IL fetch lines and 2^A7_DL data lines of 16 bytes. With
     // 3D the small ones (512 B / 256 B, -33 LABs, nds-fit #198; fit plan step 4)
-    parameter integer A7_IL = GPU3D != 0 ? 5 : 7,
-    parameter integer A7_DL = GPU3D != 0 ? 4 : 6,
+    parameter integer A7_IL = 9,      // 0.5.5: 4 KB ARM7 fetch cache (Zelda PH starts its first save a frame after melonDS: zph-file, game-faults Zelda; was 7: 2 KB, 2 more M10K) 2 KB ARM7 fetch cache with 3D too (was 5: 512 B; +1 M10K with A7_DL 6; ARM7 refused time -9.3 % of a frame, plan-next 19 / results/ramstudy-20261127)
+    parameter integer A7_DL = 7,      // 0.5.5: 2 KB ARM7 data cache (with A7_IL 8: the 4K/2K the Zelda save needs; was 6: 1 KB, 1 more M10K; before 4: 256 B)
     // switchable 3D features (nds_top G3D_*; 1 = as the DS, 0 = the DS's
     // behaviour with the feature off; docs/budget-3d.md options table)
     parameter integer G3D_AA = 0,
-    parameter integer G3D_TOON = 0,                 // restore order item 6 (budget-3d), room: nds_g3d_store WQ_M10K
+    parameter integer G3D_TOON = 1,                 // restore order item 6 (budget-3d), room: nds_g3d_store WQ_M10K
     parameter integer G3D_FOG = 0,
     parameter integer G3D_ATEST = 1,                // restore order item 1 (budget-3d): ~0 ALMs (Yosys −11 LUT)
     parameter integer G3D_EDGE = 0,
@@ -141,12 +171,18 @@ module core_top #(
     parameter integer G3D_PUMP = 1,                 // 3D: the texture/palette caches' tag stores double-pumped on clk_2x (2 -> 1 M10K each)
     parameter integer G3D_SWHOLD = 1,               // 3D: a late swap (the engine behind the DS model) still drawn the next frame (nds_gpu3d SWHOLD)
     parameter integer G3D_SWPC = 1,                 // 3D: a late sort runs once the started frame is drawn, not at the next VBlank (nds_gpu3d SWPC)
-    parameter integer G3D_TCV2W = 2,                // 3D: the texture cache's ways at the same 2^TL lines (nds_g3d_cache2 WAYS; budget-3d "Raster throughput against the DS's limits"). RC12c room: 2 (mkds-heavy 0 late lines as with 4; 1 gave 27-32 a frame, TCV2 0 163-164: docs/rc12c-room.md)
+    parameter integer G3D_TCV2W = 3,                // 3D: the texture cache's ways at the same 2^TL lines (nds_g3d_cache2 WAYS; budget-3d "Raster throughput against the DS's limits"). RC12c room: 2 (mkds-heavy 0 late lines as with 4; 1 gave 27-32 a frame, TCV2 0 163-164: docs/rc12c-room.md)
     parameter integer G3D_LMARK = 0,                // 3D (debug cards): a late 3D line in a colour by cause, not the rear plane (nds_gpu3d LMARK)
     parameter integer G3D_SWL = 15,                 // 3D: the late-swap window stays open this many lines past line 215 (nds_gpu3d SWHOLD; MKDS startline: sorts ending up to 118.6K clk, line 220)
     parameter integer G3D_SWROUTE = 1,              // 3D: a 3D frame shown late keeps its own frame's screen swap (POWCNT1 bit 15), not the live one (nds_top; ds-rules: a known difference)
     parameter integer G3D_LEAD = 192,               // 3D: the lines the raster may run ahead of the display (the DS's buffer: 46; 192: the whole frame, MKDS race intro corner)
     parameter integer G3D_CL = 10,                  // 3D: log2 polygon-store pool vertex chunks (11: ff4-newgame's peak line, NDSPlay28 with SOUND 0)
+    parameter integer G3D_WQAW = 6,                 // 3D: log2 polygon-store write-queue records (nds_g3d_store WQ_AW; plan-next §24 A: 64, same M10Ks)
+    parameter integer G3D_URG = 1,                  // 3D: the store's writes alternate with the CPUs/DMA on PSRAM when its queue is 3/4 full (§24 B)
+    // 3D store on PSRAM as blocks (plan-next §26 option a, docs/psram-ds.md "BW"): bit 0 a record (or a polygon's
+    // vertex records 2k, 2k+1) as one async block write (nds_psram BW, nds_mr_arb B_BLK), bit 1 the loader's vertex
+    // pairs as one 8-word read (B8), bit 2 the block write's chips start on its first word (BW_EARLY). 0: as before
+    parameter integer STORE_BW = 7,
     parameter integer G3D_DROP = 1,                 // 3D: a line's polygon the store pool can't hold is dropped instead of the frame (nds_g3d_store DROP; item 16)
     parameter integer G3D_SL = 9,                   // 3D: log2 polygon-store pool slots (MKDS race intro: up to 260 polygons on one line; ff4-newgame 308; NDSPlay28: 9)
     parameter integer G3D_TXD = 5,                  // 3D raster: texel request-to-use stages added (budget-3d)
@@ -166,8 +202,8 @@ module core_top #(
     // copy for the sequencer (FE_S; off: its reference-step adder path is half a cycle, #2436/#2438 -0.94 ns), 256 the
     // VRAM port's write queue (nds_vram WQ_FE, VR_WBQ's 16 x 56: 3 MLAB LABs -> 2 M10K; its head word feeds only the
     // buffer's load mux)
-    parameter integer RAM_MOVE = 322,   // (rc15f room: bit 32 (PSRAM B8 buffers) off, their 2 M10K to the ARM9 register file)               // RC8p2: the cart ROM line (2) and the PSRAM B8 buffers (32); RC11 room: + the display refs (64); RC12c room: + the VRAM write queue (256); 4/8 failed their blocks (#2265 +4 ALMs, #2263 -3.43 ns), 16 unpriced; 32 PSRAM B8 buffers
-    parameter integer G3D_TL = 9,                  // 3D texture cache: log2 sets
+    parameter integer RAM_MOVE = 322,   // (0.5.5: bit 32 (PSRAM B8 buffers) back on, the 2 M10K the room batch b1a7057b4 freed; rc15f room had it off for the ARM9 register file)               // RC8p2: the cart ROM line (2) and the PSRAM B8 buffers (32); RC11 room: + the display refs (64); RC12c room: + the VRAM write queue (256); 4/8 failed their blocks (#2265 +4 ALMs, #2263 -3.43 ns), 16 unpriced; 32 PSRAM B8 buffers
+    parameter integer G3D_TL = 10,                 // 3D texture cache: log2 sets
     parameter integer G3D_PL = 8,                   // 256 palette lines for short reuse windows in the 3D raster
     // 1 (the Pocket): main RAM and VRAM power up random, so the boot program clears them.
     // 0 only in sim/pocket_ds's state import (docs/state-import.md): memories as loaded,
@@ -298,9 +334,9 @@ module core_top #(
         if (!power_reset_n) power_count <= power_count + 1'b1;
         if (&power_count) power_reset_n <= 1;
     end
-    wire clk_bus, clk_mem, clk_cram, clk_vid, clk_vid90, clk_sys, clk_cpu, clk_2x, pll_locked;
+    wire clk_bus, clk_mem, clk_cram, clk_vid, clk_vid90, clk_sys, clk_cpu, clk_2x, clk_sys_e, pll_locked;
     nds_pll_ds core_pll (.refclk(clk_74a), .rst(!power_reset_n), .clk_bus(clk_bus), .clk_mem(clk_mem),
-        .clk_cram(clk_cram), .clk_vid(clk_vid), .clk_vid90(clk_vid90), .clk_sys(clk_sys), .clk_cpu(clk_cpu), .clk_2x(clk_2x), .locked(pll_locked));
+        .clk_cram(clk_cram), .clk_vid(clk_vid), .clk_vid90(clk_vid90), .clk_sys(clk_sys), .clk_cpu(clk_cpu), .clk_2x(clk_2x), .clk_sys_e(clk_sys_e), .locked(pll_locked));
     (* async_reg = "true" *) reg [2:0] rst_bus_s = 3'b111, rst_mem_s = 3'b111, rst_sys_s = 3'b111;
     always @(posedge clk_bus or negedge pll_locked)
         if (!pll_locked) rst_bus_s <= 3'b111; else rst_bus_s <= {rst_bus_s[1:0], 1'b0};
@@ -478,7 +514,7 @@ module core_top #(
     wire [NP-1:0] p_soft  = NP'({1'b0, 3'b000, (TX_HURRY & 2) == 0 && !hz2_s[1] && tx_hot, 2'b00});   // (Quartus: no ~ before a cast)
     wire [NP-1:0] p_cut   = ~p_soft;
     wire [NP-1:0] p_first = NP'({(TX_HURRY & 4) != 0, 6'b000000});
-    nds_sdram_bus #(.N(NP), .OPEN(SDRAM_OPEN), .OUT_REG(SDRAM_OREG), .OB_M10K(0), .HURRY(DL_PRI), .WRAP(0 != 0 ? 4 : 0), .RV(RING_I != 0 && RING_VQ != 0 ? 6 : -1)) sdram (.m_hurry(p_hurry), .m_cut(p_cut), .m_first(p_first), .clk(clk_mem), .init(rst_mem), .ready(sdram_ready),
+    nds_sdram_bus #(.N(NP), .OPEN(SDRAM_OPEN), .OUT_REG(SDRAM_OREG), .OB_M10K(0), .HURRY(DL_PRI), .WRAP(0 != 0 ? 4 : 0), .WREG((SD_RLAT & 4) == 0 ? 1 : 0), .RV(RING_I != 0 && RING_VQ != 0 ? 6 : -1)) sdram (.m_hurry(p_hurry), .m_cut(p_cut), .m_first(p_first), .clk(clk_mem), .init(rst_mem), .ready(sdram_ready),
         .m_valid(p_valid), .m_we(p_we), .m_addr(p_addr), .m_n(p_n), .m_wdata(p_wdata), .m_be(p_be), .m_take(p_take),
         .w_valid(p_w), .w_data(p_wd),
         .bw_valid(bw_valid), .bw_addr(bw_q[55:32]), .bw_data(bw_q[31:0]), .bw_he(bw_he), .bw_read(bw_read), .ref_late(sd_ref_late),
@@ -490,7 +526,7 @@ module core_top #(
     wire [31:0] wb_d, ws_d;
     nds_sdram_words #(.N(NP), .SEL(NP'(8'b00001010)), .A(3)) words_bus (.clk_mem(clk_mem), .w_valid(p_w), .w_data(p_wd),
         .rclk(clk_bus), .o_valid(wb_v), .o_data(wb_d));
-    nds_sdram_words #(.N(NP), .SEL(NP'(8'b01010101)), .A(4)) words_sys (.clk_mem(clk_mem), .w_valid(p_w), .w_data(p_wd),
+    nds_sdram_words #(.N(NP), .SEL(NP'(8'b01010101)), .A(4), .RS((SD_RLAT & 1) != 0 ? 1 : 2)) words_sys (.clk_mem(clk_mem), .w_valid(p_w), .w_data(p_wd),
         .rclk(clk_sys), .o_valid(ws_v), .o_data(ws_d));
     nds_sdram_bport #(.SHARED(1), .SYNC_TAKE(1)) bp_bridge (.clk_bus(clk_bus), .clk_mem(clk_mem), .reset(rst_bus),
         .c_valid(c_valid[2]), .c_write(c_write[2]), .c_quad(c_quad[2]), .c_addr(c_addr[71:48]), .c_wdata(c_wdata[95:64]),
@@ -577,14 +613,14 @@ module core_top #(
     // nds_psram (docs/psram-ds.md): the DS core's main-RAM port (clk_sys)
     // straight onto the two chips (clk_mem), PocketQuake's chip timing
     wire ps_clk_en;
-    wire mr_req, mr_we, mr_ack, mr_rvalid, mr_n8, mr_wnext;
+    wire mr_req, mr_we, mr_ack, mr_rvalid, mr_n8, mr_w4, mr_wnext;
     wire [22:2] mr_addr;
     wire [3:0] mr_be;
     wire [31:0] mr_wdata, mr_rdata;
-    nds_psram #(.FE_RD((RAM_MOVE & 32) != 0), .CLOCK_MHZ(100.541946), .CWF((A9_OPT >> 30) & 1), .B8(PSRAM_B8), .BW(0), .STREAM(PSRAM_STREAM)) psram (.clk_sys(clk_sys), .clk_mem(clk_mem), .reset_sys(rst_sys), .reset_mem(rst_mem),
+    nds_psram #(.FE_RD((RAM_MOVE & 32) != 0), .CLOCK_MHZ(100.541946), .CWF((A9_OPT >> 30) & 1), .B8(PSRAM_B8), .BW(GPU3D != 0 && (STORE_BW & 1) != 0), .BW_EARLY(GPU3D != 0 && (STORE_BW & 5) == 5), .STREAM(PSRAM_STREAM)) psram (.clk_sys(clk_sys), .clk_mem(clk_mem), .reset_sys(rst_sys), .reset_mem(rst_mem),
         .initialized(),
         .s_req(mr_req), .s_we(mr_we), .s_addr({3'd0, mr_addr}), .s_wdata(mr_wdata), .s_be(mr_be),
-        .s_ack(mr_ack), .s_rvalid(mr_rvalid), .s_rdata(mr_rdata), .s_n8(mr_n8), .s_wnext(mr_wnext),
+        .s_ack(mr_ack), .s_rvalid(mr_rvalid), .s_rdata(mr_rdata), .s_n8(mr_n8), .s_w4(mr_w4), .s_wnext(mr_wnext),
         .chip_clk_en(ps_clk_en),
         .cram0_a(cram0_a), .cram1_a(cram1_a), .cram0_dq(cram0_dq), .cram1_dq(cram1_dq),
         .cram0_wait(cram0_wait), .cram1_wait(cram1_wait),
@@ -633,11 +669,12 @@ module core_top #(
             endcase
     wire [SET_BITS-1:0] set_b;
     nds_sync #(.W(SET_BITS)) set_sync (.clk(clk_bus), .d(set_a), .q(set_b));
+    wire [1:0] screen_rotation = set_b[SET_SCREEN_ROTATION_BIT +: 2];
     nds_controls #(.FW(SHELL_CPU != 0)) controls (.clk(clk_bus), .reset(rst_bus), .apf_keys(cont1_key[15:0]), .apf_type(cont1_key[31:28]),
         .apf_joy(cont1_joy), .frame(frame_b),
-        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT]}), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 3], set_b[SET_X_IN_TOUCH_MODE_BIT +: 3],
+        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .toggle(set_b[SET_SELECT_LR_BIT +: 2]), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 3], set_b[SET_X_IN_TOUCH_MODE_BIT +: 3],
                set_b[SET_B_IN_TOUCH_MODE_BIT +: 3], set_b[SET_A_IN_TOUCH_MODE_BIT +: 3]}),
-        .speed(set_b[SET_CURSOR_SPEED_BIT +: 2]), .layout_set(2'd0), .set_new(1'b0),
+        .speed(set_b[SET_CURSOR_SPEED_BIT +: 2]), .rotation(screen_rotation), .layout_set(2'd0), .set_new(1'b0),
         .layout(layout_sel), .touch(touch), .cursor(cursor), .pen(pen), .cur_x(cur_x), .cur_y(cur_y), .pen_x(pen_x), .pen_y(pen_y), .ds_keys(ds_keys),
         .io_we0(ctl_we0), .io_we1(ctl_we1), .io_take(ctl_take), .io_wd(k_wdata), .io_pend(ctl_pend), .io_r0(ctl_r0),
         .io_st(ctl_st), .io_set(ctl_set));
@@ -680,7 +717,7 @@ module core_top #(
     wire [15:0] aud_l, aud_r;
     wire [31:0] snd_late;
     wire [15:0] snd_wait_max;
-    wire        fr_req, fr_we, fr_done;
+    wire        fr_req, fr_we, fr_done, fr_last, fr_burst;
     wire [17:2] fr_addr;
     wire [3:0]  fr_be;
     wire [31:0] fr_wdata, fr_rdata;
@@ -712,7 +749,7 @@ module core_top #(
     wire [31:0] diag_r_val;
     wire        diag_t_start, diag_t_stop, diag_l3d_v;
     wire [8:0]  diag_l3d_line;
-    nds_top #(.BOOTROM("bootrom.mif"), .RAM_MOVE(RAM_MOVE), .G3D_RING3(G3D_RING3), .A9_SOLO(A9_SOLO), .SOUND(SOUND), .SND_CAPTURE(SND_CAPTURE), .GPU3D(GPU3D), .G3D_AA(G3D_AA), .G3D_TOON(G3D_TOON), .G3D_FOG(G3D_FOG), .G3D_ATEST(G3D_ATEST), .G3D_EDGE(G3D_EDGE), .G3D_SHADOW(G3D_SHADOW), .G3D_LOWER(G3D_LOWER), .G3D_TCV2W(G3D_TCV2W), .G3D_SPO(G3D_SPO), .G3D_TXD(G3D_TXD), .G3D_PXD(G3D_PXD), .G3D_FPSKIP(G3D_FPSKIP), .G3D_TRU(G3D_TRU), .G3D_FPCLR(G3D_FPCLR), .G3D_YLIM2(G3D_YLIM2), .G3D_LLR(G3D_LLR), .G3D_RPRI(G3D_RPRI), .G3D_WYLD(G3D_WYLD), .G3D_TL(G3D_TL), .G3D_PL(G3D_PL), .G3D_TCV2(G3D_TCV2), .G3D_NXB(G3D_NXB), .G3D_VREG(G3D_VREG), .G3D_DSHARE(G3D_DSHARE), .G3D_LB2(G3D_LB2), .G3D_LOV(G3D_LOV), .G3D_EDIV4(G3D_EDIV4), .G3D_EDGE2(G3D_EDGE2), .G3D_EP2(G3D_EP2), .G3D_FDB(G3D_FDB), .G3D_PUMP(G3D_PUMP), .G3D_SWHOLD(G3D_SWHOLD), .G3D_SWPC(G3D_SWPC), .G3D_LMARK(G3D_LMARK), .G3D_SWL(G3D_SWL), .G3D_SWROUTE(G3D_SWROUTE), .G3D_LEAD(G3D_LEAD), .G3D_SL(G3D_SL), .G3D_CL(G3D_CL), .CAP_CHAIN(CAP_CHAIN), .VR_POST(VR_POST), .VR_RDB(VR_RDB), .VR_PASS(VR_PASS), .VR_WB(VR_WB), .VR_WBQ(VR_WBQ), .VR_HITB(VR_HITB), .VR_HPAIR(VR_HPAIR), .VR_CWF(VR_CWF), .VR_YIELD(VR_YIELD), .G3D_RING(RING), .A9_EVB(A9_EVB), .A9_EARLYD(A9_EARLYD), .BOOT_SRAM(BOOT_SRAM), .A9_OPT(A9_OPT), .A9_XD(A9_XD), .A9_XI(A9_XI), .A9_IWAYS(A9_IWAYS), .A7_IO(A7_IO), .DMA_UNIT(DMA_UNIT), .DMA_FILL1(DMA_FILL1), .DMA_RA(DMA_RA), .DMA_B8(DMA_B8), .DMA_PACE(DMA_PACE), .DMA_PACE_GX(DMA_PACE_GX), .DMA_PW(DMA_PW), .DMA_PMM(DMA_PMM), .DMA_IOF(DMA_IOF), .GX_REL(GX_REL), .G2D_HBD(G2D_HBD), .DMA_GX(DMA_GX), .GX_GATH16(GX_GATH16), .GX_FFVTX(GX_FFVTX), .GX_TC1(GX_TC1), .GX_ENGM10K(GX_ENGM10K), .G3D_VYSM10K(G3D_VYSM10K), .GX_SPAW(GX_SPAW), .GX_SPILL(GX_SPILL), .GX_SPLEAN(GX_SPLEAN), .ARM7_CACHE(ARM7_CACHE), .A7_IL(A7_IL), .A7_DL(A7_DL), .CPU_FAST(CPU_FAST), .WIFI(WIFI), .SYS_PUMP(SYS_PUMP), .G2D_MOSAIC(G2D_MOSAIC), .G2D_CAPTURE(G2D_CAPTURE), .OAM_SHARE(OAM_SHARE), .G2D_TEX_IDXW(G2D_TEX_IDXW), .G2D_HURRY(DL_PRI != 0 ? G2D_HURRY : 0), .G2D_CBD(G2D_CBD), .G2D_ER(G2D_ER), .G3D_RH_AT(DL_PRI != 0 && RING != 0 ? G3D_RH_AT : 0), .VR_PF(VR_PF), .VR_PFS(VR_PFS), .RB_M10K(RB_M10K), .VR_PH(VR_PH), .PO_WD(PO_WD), .G3D_DROP(G3D_DROP), .CAP_DB(CAP_DB), .G2D_OTEX_IDXW(G2D_OTEX_IDXW), .G2D_OPFT(G2D_OPFT), .G2D_CFL(G2D_CFL), .G2D_TXF(G2D_TXF), .A7_TPUMP(A7_TPUMP), .A9_RF(A9_RF), .G3D_EDEPTH(G3D_EDEPTH), .G2D_WSPLIT(G2D_WSPLIT)) ds (.hurry2d(ds_hurry2d), .rg_hurry(ds_rg_hurry), .clk(clk_sys), .clk_cpu(clk_cpu), .clk_2x(clk_2x), .rst(rst_sys), .rst_3d(rst_3d_s), .go(go),
+    nds_top #(.G3D_BW(STORE_BW & 3), .A7_ITD(A7_ITD), .A7_DW(A7_DW), .A7_HS(CPU_FAST == 0 ? A7_HS : 0), .A7_ER(CPU_FAST == 0 ? A7_ER : 0), .A7_XB(CPU_FAST == 0 ? A7_XB : 0), .A9_ITCLK(A9_ITCLK), .BOOTROM("bootrom.mif"), .RAM_MOVE(RAM_MOVE), .G3D_RING3(G3D_RING3), .A9_SOLO(A9_SOLO), .SOUND(SOUND), .SND_CAPTURE(SND_CAPTURE), .GPU3D(GPU3D), .G3D_AA(G3D_AA), .G3D_TOON(G3D_TOON), .G3D_FOG(G3D_FOG), .G3D_ATEST(G3D_ATEST), .G3D_EDGE(G3D_EDGE), .G3D_SHADOW(G3D_SHADOW), .G3D_LOWER(G3D_LOWER), .G3D_TCV2W(G3D_TCV2W), .G3D_SPO(G3D_SPO), .G3D_TXD(G3D_TXD), .G3D_PXD(G3D_PXD), .G3D_FPSKIP(G3D_FPSKIP), .G3D_TRU(G3D_TRU), .G3D_FPCLR(G3D_FPCLR), .G3D_YLIM2(G3D_YLIM2), .G3D_LLR(G3D_LLR), .G3D_RPRI(G3D_RPRI), .G3D_WYLD(G3D_WYLD), .G3D_TL(G3D_TL), .G3D_PL(G3D_PL), .G3D_TCV2(G3D_TCV2), .G3D_NXB(G3D_NXB), .G3D_VREG(G3D_VREG), .G3D_DSHARE(G3D_DSHARE), .G3D_LB2(G3D_LB2), .G3D_LOV(G3D_LOV), .G3D_EDIV4(G3D_EDIV4), .G3D_EDGE2(G3D_EDGE2), .G3D_EP2(G3D_EP2), .G3D_FDB(G3D_FDB), .G3D_PUMP(G3D_PUMP), .G3D_SWHOLD(G3D_SWHOLD), .G3D_SWPC(G3D_SWPC), .G3D_LMARK(G3D_LMARK), .G3D_SWL(G3D_SWL), .G3D_SWROUTE(G3D_SWROUTE), .G3D_LEAD(G3D_LEAD), .G3D_SL(G3D_SL), .G3D_CL(G3D_CL), .CAP_CHAIN(CAP_CHAIN), .VR_POST(VR_POST), .VR_RDB(VR_RDB), .VR_PASS(VR_PASS), .VR_WB(VR_WB), .VR_WBQ(VR_WBQ), .VR_HITB(VR_HITB), .VR_HPAIR(VR_HPAIR), .VR_CWF(VR_CWF), .VR_YIELD(VR_YIELD), .G3D_RING(RING), .A9_EVB(A9_EVB), .A9_EARLYD(A9_EARLYD), .BOOT_SRAM(BOOT_SRAM), .A9_OPT(A9_OPT), .A9_XD(A9_XD), .A9_XI(A9_XI), .A9_IWAYS(A9_IWAYS), .A7_IO(A7_IO), .DMA_UNIT(DMA_UNIT), .DMA_FILL1(DMA_FILL1), .DMA_UALL(DMA_UALL), .VR_RFIX(VR_RFIX), .DMA_RA(DMA_RA), .DMA_B8(DMA_B8), .DMA_PACE(DMA_PACE), .DMA_PACE_GX(DMA_PACE_GX), .DMA_PW(DMA_PW), .DMA_PMM(DMA_PMM), .A7_FIRST(A7_FIRST), .DMA_IOF(DMA_IOF), .GX_REL(GX_REL), .G2D_HBD(G2D_HBD), .DMA_GX(DMA_GX), .GX_GATH16(GX_GATH16), .GX_FFVTX(GX_FFVTX), .GX_TC1(GX_TC1), .GX_PAR(GX_PAR), .GX_FUSD(GX_FUSD), .GX_FUZS(GX_FUZS), .GX_FUBG(GX_FUBG), .GX_MS(GX_MS), .GX_SPLIT(GX_SPLIT), .GX_ENGM10K(GX_ENGM10K), .GX_RF_PUMP(GX_RF_PUMP), .G3D_VYSM10K(G3D_VYSM10K), .GX_SPAW(GX_SPAW), .GX_SPILL(GX_SPILL), .GX_SPLEAN(GX_SPLEAN), .ARM7_CACHE(ARM7_CACHE), .A7_IL(A7_IL), .A7_DL(A7_DL), .CPU_FAST(CPU_FAST), .WIFI(WIFI), .SYS_PUMP(SYS_PUMP), .G2D_MOSAIC(G2D_MOSAIC), .G2D_CAPTURE(G2D_CAPTURE), .OAM_SHARE(OAM_SHARE), .G2D_TEX_IDXW(G2D_TEX_IDXW), .G2D_HURRY(DL_PRI != 0 ? G2D_HURRY : 0), .G2D_CBD(G2D_CBD), .G2D_ER(G2D_ER), .G3D_RH_AT(DL_PRI != 0 && RING != 0 ? G3D_RH_AT : 0), .VR_PF(VR_PF), .VR_PFS(VR_PFS), .RB_M10K(RB_M10K), .VR_PH(VR_PH), .PO_WD(PO_WD), .G3D_DROP(G3D_DROP), .G3D_WQAW(G3D_WQAW), .G3D_URG(G3D_URG), .CAP_DB(CAP_DB), .G2D_OTEX_IDXW(G2D_OTEX_IDXW), .G2D_OPFT(G2D_OPFT), .G2D_CFL(G2D_CFL), .G2D_TXF(G2D_TXF), .A7_TPUMP(A7_TPUMP), .A7_IW(A7_IW), .A9_RF(A9_RF), .G3D_EDEPTH(G3D_EDEPTH), .G2D_WSPLIT(G2D_WSPLIT)) ds (.hurry2d(ds_hurry2d), .rg_hurry(ds_rg_hurry), .clk(clk_sys), .clk_cpu(clk_cpu), .clk_2x(clk_2x), .clk_sys_e(clk_sys_e), .rst(rst_sys), .rst_3d(rst_3d_s), .go(go),
         .cw_valid(cw_valid), .cw_addr(cw_addr), .cw_data(cw_data), .cw_he(cw_he), .cw_ack(cw_ack), .rg_wlast(ds_rg_wlast), .rg_wreq(ds_rg_wreq), .rg_waddr(ds_rg_waddr), .rg_wdata(ds_rg_wdata), .rg_wack(rg_wack),
         .rg_rreq(ds_rg_rreq), .rg_raddr(ds_rg_raddr), .rg_rack(rg_rack), .rg_rvalid(rg_rvalid), .rg_rdata(rg_rdata), .rg_wdrained(bw_empty), .rg_wfill(bw_fill), .rg_wpcnt(bw_pcnt), .rom_size(rom_size_b), .mem_dirty(MEM_DIRTY != 0),
         .wx_req(), .wx_we(), .wx_be(), .wx_addr(), .wx_wdata(), .wx_ack(1'b0), .wx_rdata(32'd0), .wx_irq(1'b0), .wx_power(), .wx_rtl_ack(), .wx_rtl_rdata(), .wx_rtl_irq(),
@@ -721,11 +758,11 @@ module core_top #(
         .keys(keys), .pen(pen), .pen_x(pen_x), .pen_y(pen_y),
         .rtc_valid(rtc_ok), .rtc_date(rtc_sys[63:32]), .rtc_time(rtc_sys[31:0]),
         .mr_req(mr_req), .mr_we(mr_we), .mr_addr(mr_addr), .mr_be(mr_be), .mr_wdata(mr_wdata),
-        .mr_ack(mr_ack), .mr_rvalid(mr_rvalid), .mr_rdata(mr_rdata), .mr_n8(mr_n8), .mr_wnext(mr_wnext),
+        .mr_ack(mr_ack), .mr_rvalid(mr_rvalid), .mr_rdata(mr_rdata), .mr_n8(mr_n8), .mr_w4(mr_w4), .mr_wnext(mr_wnext),
         .vm_req(vm_req), .vm_we(vm_we), .vm_blk(vm_blk), .vm_tex(vm_tex), .vm_addr(vm_addr), .vm_be(vm_be), .vm_wdata(vm_wdata),
         .vm_ack(vm_ack), .vm_rvalid(vm_rvalid), .vm_rdata(vm_rdata),
         .fr_req(fr_req), .fr_we(fr_we), .fr_addr(fr_addr), .fr_be(fr_be), .fr_wdata(fr_wdata),
-        .fr_done(fr_done), .fr_rdata(fr_rdata),
+        .fr_done(fr_done), .fr_last(fr_last), .fr_burst(fr_burst), .fr_rdata(fr_rdata),
         .sr_req(sr_req), .sr_sel(sr_sel), .sr_addr(sr_addr), .sr_ack(sr_ack), .sr_rdata(sr_rdata),
         .cr_req(cr_req), .cr_addr(cr_addr), .cr_ack(cr_ack), .cr_rvalid(cr_rvalid), .cr_rdata(cr_rdata),
         .px_valid(px_valid), .px_eng(px_eng), .px_line(px_line), .px_x(px_x), .px_rgb(px_rgb),
@@ -740,7 +777,7 @@ module core_top #(
         .diag_l3d_v(diag_l3d_v), .diag_l3d_line(diag_l3d_line));
 
     // ARM7 WRAM, shared WRAM, BIOS7: the async SRAM on clk_sys
-    nds_sram sram (.clk(clk_sys), .rst(rst_sys), .req(fr_req), .we(fr_we), .addr(fr_addr), .be(fr_be),
+    nds_sram sram (.clk(clk_sys), .rst(rst_sys), .req(fr_req), .burst(fr_burst), .last(fr_last), .we(fr_we), .addr(fr_addr), .be(fr_be),
         .wdata(fr_wdata), .done(fr_done), .rdata(fr_rdata),
         .sram_a(sram_a), .sram_dq(sram_dq), .sram_oe_n(sram_oe_n), .sram_we_n(sram_we_n),
         .sram_ub_n(sram_ub_n), .sram_lb_n(sram_lb_n));
@@ -755,7 +792,7 @@ module core_top #(
         .vm_ack(vm_ack), .vm_rvalid(vm_rvalid), .vm_rdata(vm_rdata),
         .s_req(vs_req), .s_we(vs_we), .s_quad(vs_quad), .s_addr(vs_addr), .s_wdata(vs_wdata), .s_be(vs_be),
         .s_ack(vs_ack), .s_rvalid(vs_rvalid), .s_rdata(vs_rdata));
-    nds_sdram_xport #(.QW(8), .SHARED(1)) x_vram (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(TX_HURRY != 0 && vm_tex), .m_hot(vs_hot), .reset(rst_sys),
+    nds_sdram_xport #(.QW(8), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vram (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(TX_HURRY != 0 && vm_tex), .m_hot(vs_hot), .reset(rst_sys),
         .s_req(vs_req), .s_we(vs_we), .s_quad(vs_quad), .s_addr(vs_addr), .s_wdata(vs_wdata), .s_be(vs_be),
         .s_ack(vs_ack), .s_rvalid(vs_rvalid), .s_rdata(vs_rdata),
         .m_valid(p_valid[2]), .m_we(p_we[2]), .m_addr(p_addr[71:48]), .m_n(p_n[11:8]), .m_wdata(p_wdata[95:64]),
@@ -768,7 +805,7 @@ module core_top #(
     nds_sr_port x_srport (.clk(clk_sys), .reset(rst_sys), .sr_req(sr_req), .sr_sel(sr_sel), .sr_addr(sr_addr),
         .sr_ack(sr_ack), .sr_rdata(sr_rdata), .s_req(ss_req), .s_addr(ss_addr),
         .s_ack(ss_ack), .s_rvalid(ss_rvalid), .s_rdata(ss_rdata));
-    nds_sdram_xport #(.QW(4), .SHARED(1)) x_sr (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
+    nds_sdram_xport #(.QW(4), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_sr (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
         .s_req(ss_req), .s_we(1'b0), .s_quad(1'b0), .s_addr(ss_addr), .s_wdata(32'd0), .s_be(4'hF),
         .s_ack(ss_ack), .s_rvalid(ss_rvalid), .s_rdata(ss_rdata),
         .m_valid(p_valid[4]), .m_we(p_we[4]), .m_addr(p_addr[119:96]), .m_n(p_n[19:16]), .m_wdata(p_wdata[159:128]),
@@ -778,8 +815,21 @@ module core_top #(
     // APF 0x0080 for slot 10, so no traffic while the game runs
     wire save_sel;
     wire [31:0] save_rd;
-    nds_save_read #(.BASE_W(24'h04_0000), .TWO(DIAG != 0)) save_read (.clk(clk_74a), .reset(rst_74),
-        .rq(rq), .rq_id(rq_id), .rq_ack(rq_ack), .words(save_bytes[20:2]),
+    // the read request's slot id (core_bridge_cmd_lean's parameter word 0x20, which it stores byte-swapped from
+    // bridge_wr_data) compared where the host writes it: one flop for "slot 10" instead of the 16-bit id (DIAG's
+    // second slot needs the id itself)
+    localparam [15:0] SAVE_SLOT = 16'd10;
+    reg rq_save = 1'b0;
+    always @(posedge clk_74a)
+        if (bridge_wr && bridge_addr[31:24] == 8'hF8 && bridge_addr[15:0] == 16'h0020)
+`ifdef TOP_RQS_MUT
+            rq_save <= {bridge_wr_data[23:16], bridge_wr_data[31:24]} == SAVE_SLOT + 16'd1;
+`else
+            rq_save <= {bridge_wr_data[23:16], bridge_wr_data[31:24]} == SAVE_SLOT;
+`endif
+    wire [15:0] rq_sid = DIAG != 0 ? rq_id : rq_save ? SAVE_SLOT : ~SAVE_SLOT;
+    nds_save_read #(.BASE_W(24'h04_0000), .TWO(DIAG != 0), .SLOT_ID(SAVE_SLOT)) save_read (.clk(clk_74a), .reset(rst_74),
+        .rq(rq), .rq_id(rq_sid), .rq_ack(rq_ack), .words(save_bytes[20:2]),
         .bridge_rd(bridge_rd), .bridge_addr(bridge_addr), .selected(save_sel), .bridge_data(save_rd),
         .runs(), .errors(),
         .clk_bus(clk_bus), .reset_bus(rst_bus), .m_valid(c_valid[6]), .m_addr(c_addr[167:144]),
@@ -811,7 +861,7 @@ module core_top #(
     wire s_de, s_hs, s_vs;
     reg vid_t = 0;                          // nds_video's output phase
     always @(posedge clk_vid) vid_t <= !vid_t;
-    nds_video video (.clk(clk_sys), .reset(rst_sys), .vid_t(vid_t), .layout_in(layout_sel), .rotation(set_b[SET_SCREEN_ROTATION_BIT +: 2]), .fill(set_b[SET_ASPECT_RATIO_BIT]), .touch(cursor), .pen(pen),
+    nds_video video (.clk(clk_sys), .reset(rst_sys), .vid_t(vid_t), .layout_in(layout_sel), .rotation(screen_rotation), .fill(set_b[SET_ASPECT_RATIO_BIT]), .touch(cursor), .pen(pen),
         // the drawn cursor is the pen's point: it follows a gesture and returns to the cursor after it
         // (docs/touch-gestures.md; pen_x/pen_y are cur_x/cur_y when no gesture runs)
         .cur_x(pen_x), .cur_y(pen_y),
@@ -822,7 +872,7 @@ module core_top #(
         .underruns(underruns), .layout(layout), .rgb(s_rgb), .de(s_de), .hs(s_hs), .vs(s_vs));
     wire [31:0] vr_c_wdata;
     wire [3:0] vr_c_be;
-    nds_sdram_xport #(.QW(4), .SHARED(1)) x_vrd (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
+    nds_sdram_xport #(.QW(4), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vrd (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
         .s_req(vr_req), .s_we(1'b0), .s_quad(1'b1), .s_addr(vr_addr), .s_wdata(32'd0), .s_be(4'hF),
         .s_ack(vr_ack), .s_rvalid(vr_rvalid), .s_rdata(vr_rdata),
         .m_valid(p_valid[0]), .m_we(p_we[0]), .m_addr(p_addr[23:0]), .m_n(p_n[3:0]), .m_wdata(p_wdata[31:0]),
@@ -830,7 +880,7 @@ module core_top #(
     // RING: the line ring's 32-byte block reads, bus port 6 (last: the others
     // keep their order)
     generate if (RING_I != 0) begin : g_ring
-        nds_sdram_xport #(.QW(8), .SHARED(1)) x_rg (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
+        nds_sdram_xport #(.QW(8), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_rg (.clk_sys(clk_sys), .clk_mem(clk_mem), .s_hot(1'b0), .m_hot(), .reset(rst_sys),
             .s_req(rg_rreq), .s_we(1'b0), .s_quad(1'b1), .s_addr(rg_raddr), .s_wdata(32'd0), .s_be(4'hF),
             .s_ack(rg_rack), .s_rvalid(rg_rvalid), .s_rdata(rg_rdata),
             .m_valid(p_valid[6]), .m_we(p_we[6]), .m_addr(p_addr[167:144]), .m_n(p_n[27:24]), .m_wdata(p_wdata[223:192]),

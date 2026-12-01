@@ -126,7 +126,8 @@ module nds_sdram_mc #(
     localparam integer RDL = RD_LAT + (OUT_REG != 0 ? 1 : 0);   // (OUT_REG: the READ reaches the pins a clock later)
     reg [RDL+1:0] rd_tag = 0;
     reg [RDL+1:0] rd_end = 0;               // the tag of a request's last READ
-    reg [15:0] low_half = 0;
+    // (beat 0 goes straight into r_data's low half: no low_half copy. Its READs are 2 clocks apart, so the low half
+    // holds from rd_tag[RDL] through r_valid, the clock the word is read; it moves early only between words)
 
     // ------------------------------------------------------------- engine
     localparam [2:0] S_INIT = 0, S_IDLE = 1, S_RD = 2, S_WR = 3, S_CH = 4, S_GAP = 5;
@@ -134,12 +135,18 @@ module nds_sdram_mc #(
     localparam [4:0] POWER_TICKS = 5'(POWERUP_CYCLES / (REFRESH_CYCLES + 1) + 1);   // the wait, in ref_timer's periods
     reg [4:0]  init_step = 0;
     reg        power_done = 0;
-    reg [10:0] ref_timer = 0;
+    // the refresh period count, REFRESH_CYCLES down to 0: $clog2(REFRESH_CYCLES + 1) bits (10 for 780); ref_timer is
+    // its view at the old 11 bits
+    localparam integer RTW = $clog2(REFRESH_CYCLES + 1);
+    reg [RTW-1:0] rt = 0;
+    wire [10:0] ref_timer = 11'(rt);
     reg [1:0]  ref_owed = 0;
     assign ref_late = ref_owed > 2'd1;
     reg [23:0] q_addr = 0;                  // the access's next word
     reg [3:0]  q_left = 0;                  // read words still to issue
-    reg [31:0] q_wdata = 0;
+    // a single write's data: the low half (q_wl) only from the request, used by its first WRITE; the high half
+    // (q_wh) also takes a chain word's, written by the WRITE after its low half's
+    reg [15:0] q_wl = 0, q_wh = 0;
     reg [3:0]  q_be = 0;
     reg        q_wrap = 0;
     reg [2:0]  step = 0;
@@ -194,10 +201,18 @@ module nds_sdram_mc #(
         c_ready <= 1'b0; r_valid <= 1'b0; r_last <= 1'b0;
         rd_tag <= {rd_tag[RDL:0], 1'b0};
         rd_end <= {rd_end[RDL:0], 1'b0};
-        if (rd_tag[RDL]) low_half <= dq_in;
-        if (rd_tag[RDL+1]) begin r_valid <= 1'b1; r_data <= {dq_in, low_half}; r_last <= rd_end[RDL+1]; end
-        if (ref_timer != 0) ref_timer <= ref_timer - 1'b1;
-        else if (ready || !power_done) begin ref_timer <= REFRESH_CYCLES[10:0]; if (ready && ref_owed != 2'd3) ref_owed <= ref_owed + 1'b1; end
+`ifdef SDMC_LH_MUT
+        if (rd_tag[RDL+1]) r_data[15:0] <= dq_in;      // deliberate bug: the low half takes beat 1
+`else
+        if (rd_tag[RDL]) r_data[15:0] <= dq_in;
+`endif
+        if (rd_tag[RDL+1]) begin r_valid <= 1'b1; r_data[31:16] <= dq_in; r_last <= rd_end[RDL+1]; end
+`ifdef SDMC_RT_MUT
+        if (ref_timer != 0) rt <= rt - 2'd2;                       // deliberate bug: the period counts by twos
+`else
+        if (ref_timer != 0) rt <= rt - 1'b1;
+`endif
+        else if (ready || !power_done) begin rt <= REFRESH_CYCLES[RTW-1:0]; if (ready && ref_owed != 2'd3) ref_owed <= ref_owed + 1'b1; end
         if (gap != 0) gap <= gap - 1'b1;
         if (rd_age != 0) rd_age <= rd_age - 1'b1;
         hit_q <= c_hit; conf_q <= c_conf; dv_q <= c_valid;
@@ -220,7 +235,7 @@ module nds_sdram_mc #(
                     3:  cmd <= C_REF;
                     13: cmd <= C_REF;
                     23: begin cmd <= C_MRS; a <= 13'h0231; ba <= 2'b00; end      // BL2, CL3, single writes
-                    27: begin ready <= 1'b1; st <= S_IDLE; ref_timer <= REFRESH_CYCLES[10:0]; ref_owed <= 0; end
+                    27: begin ready <= 1'b1; st <= S_IDLE; rt <= REFRESH_CYCLES[RTW-1:0]; ref_owed <= 0; end
                     default: ;
                 endcase
             end
@@ -240,7 +255,10 @@ module nds_sdram_mc #(
                 end else if (OPEN != 0 && c_valid && d_hit) begin
                     // OPEN: the row is open: the READs start next clock, gapless after the last request's
                     ba <= cb;
-                    q_addr <= c_addr; q_left <= c_n; q_wrap <= c_wrap; step <= 3'd1; st1 <= 1'b1; st2 <= 1'b0; stn <= 1'b1;
+                    // The normal commands need only the column. The chain's
+                    // same-row test owns q_addr[22:8] and loads it on entry.
+                    {q_addr[23], q_addr[7:0]} <= {c_addr[23], c_addr[7:0]};
+                    q_left <= c_n; q_wrap <= c_wrap; step <= 3'd1; st1 <= 1'b1; st2 <= 1'b0; stn <= 1'b1;
                     c_ready <= 1'b1; st <= S_RD; dv_q <= 1'b0;
                 end else if (OPEN != 0 && (wgo || c_valid && c_we) && rd_age != 0) begin
                     // OPEN: a write's ACTIVE waits for the last READ's data to leave the bus (as gap did)
@@ -258,7 +276,8 @@ module nds_sdram_mc #(
                     cmd <= C_ACT; ba <= c_rb[14:13]; a <= c_rb[12:0];
                     if (OPEN != 0 && !c_we) begin ob_v[cb] <= 1'b1; if (OB_M10K != 0) ob_rowk[cb] <= c_rb[12:0]; else ob_rowm[cb] <= c_rb[12:0]; end
                     dv_q <= 1'b0;
-                    q_addr <= c_addr; q_left <= c_n; q_wrap <= c_wrap; q_wdata <= c_wdata; q_be <= c_be; step <= 0; st1 <= 1'b0; st2 <= 1'b0; stn <= 1'b0;
+                    {q_addr[23], q_addr[7:0]} <= {c_addr[23], c_addr[7:0]};
+                    q_left <= c_n; q_wrap <= c_wrap; {q_wh, q_wl} <= c_wdata; q_be <= c_be; step <= 0; st1 <= 1'b0; st2 <= 1'b0; stn <= 1'b0;
                     c_ready <= 1'b1;
                     st <= c_we ? S_WR : S_RD;
                 end
@@ -280,10 +299,10 @@ module nds_sdram_mc #(
                 step <= step + 1'b1; st1 <= step == 3'd0; st2 <= step == 3'd1; stn <= step != 3'd7;
                 if (st1) begin
                     cmd <= C_WRITE; a <= col_a(col_of(q_addr), 1'b0);
-                    dq_oe <= 1'b1; dq_out <= q_wdata[15:0]; dqm <= ~q_be[1:0];
+                    dq_oe <= 1'b1; dq_out <= q_wl; dqm <= ~q_be[1:0];
                 end else if (st2) begin
                     cmd <= C_WRITE; a <= col_a(col_of(q_addr) | 10'd1, 1'b1);
-                    dq_oe <= 1'b1; dq_out <= q_wdata[31:16]; dqm <= ~q_be[3:2];
+                    dq_oe <= 1'b1; dq_out <= q_wh; dqm <= ~q_be[3:2];
                     st <= S_IDLE; gap <= 4'd4;                                    // tWR + tRP
                 end
             end
@@ -299,9 +318,14 @@ module nds_sdram_mc #(
                                      || chain_n == CHAIN[5:0] - 1'b1 || ref_owed != 0 || c_hurry);
                     cmd <= C_WRITE; dq_oe <= 1'b1; dqm <= {2{ch_hi ? !q_he : !bw_he[0]}};
                     a <= col_a(col_of(ch_hi ? q_addr : bw_addr) | {9'd0, ch_hi}, last);
-                    dq_out <= ch_hi ? q_wdata[31:16] : bw_data[15:0];
+                    dq_out <= ch_hi ? q_wh : bw_data[15:0];
                     if (!ch_hi) begin
-                        q_addr <= bw_addr; q_wdata <= bw_data; q_he <= bw_he[1];
+                        // (the low half goes out now from bw_data: only the high half is kept)
+`ifdef SDMC_WL_MUT
+                        q_addr <= bw_addr; q_wl <= bw_data[31:16]; q_he <= bw_he[1];   // deliberate bug: kept in the wrong half
+`else
+                        q_addr <= bw_addr; q_wh <= bw_data[31:16]; q_he <= bw_he[1];
+`endif
                         // bw_addr + 1 stays in bw_addr's bank and row unless
                         // the carry leaves bits 7:0
                         q_inc <= bw_addr[7:0] + 1'b1; q_row <= bw_addr[7:0] != 8'hFF;

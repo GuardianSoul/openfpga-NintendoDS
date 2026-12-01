@@ -19,14 +19,16 @@
 //   (#55, "power-up don't care").
 `default_nettype none
 
-module nds_sync #(parameter integer W = 1) (
+module nds_sync #(parameter integer W = 1, parameter integer N = 2) (
     input wire clk,
     input wire [W-1:0] d,
     output wire [W-1:0] q
 );
+    // N = 1 only where the source clock is timed against clk (one PLL, one clock group): STA holds d -> s0 to the
+    // nearest edge pair, so s0 is a clean sample and the second flop is latency alone
     (* async_reg = "true" *) reg [W-1:0] s0 = 0, s1 = 0;
     always @(posedge clk) begin s0 <= d; s1 <= s0; end
-    assign q = s1;
+    assign q = N == 1 ? s0 : s1;
 endmodule
 
 module nds_bundle_cdc #(parameter integer W = 32, parameter bit SOURCE_HOLDS = 0) (
@@ -58,7 +60,8 @@ module nds_bundle_cdc #(parameter integer W = 32, parameter bit SOURCE_HOLDS = 0
     end endgenerate
 endmodule
 
-module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4) (
+// RS: flops on the write pointer into rclk (1: wclk and rclk from one PLL, timed as one group; nds_sync N)
+module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter integer RS = 2) (
     input wire wclk,
     input wire wreset,                      // clears overflow (wclk)
     input wire wr,                  // dropped (and overflow set) when full
@@ -93,7 +96,7 @@ module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4) (
     assign wpcnt = pbin_w;
     wire [A:0] rgray_w, wgray_r;
     nds_sync #(.W(A+1)) s_r2w (.clk(wclk), .d(rgray), .q(rgray_w));
-    nds_sync #(.W(A+1)) s_w2r (.clk(rclk), .d(wgray), .q(wgray_r));
+    nds_sync #(.W(A+1), .N(RS)) s_w2r (.clk(rclk), .d(wgray), .q(wgray_r));
     assign full = wgray == {~rgray_w[A:A-1], rgray_w[A-2:0]};
     always @(posedge wclk) begin
         if (wr && !full) begin

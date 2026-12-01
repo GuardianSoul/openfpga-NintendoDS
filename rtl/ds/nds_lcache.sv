@@ -66,7 +66,10 @@ module nds_lcache #(
     parameter bit WLATE = 1'b0,
     parameter bit MATCH_ONLY = 1'b0, // pumped check returns match/valid, not a raw tag
     parameter bit INV_TAGGED = 1'b0, // caller checked c_v and c_tag against inv_tag
-    parameter bit PUMP  = 1'b0          // the copies as one double-pumped block (above)
+    parameter bit PUMP  = 1'b0,         // the copies as one double-pumped block (above)
+    // WAYS > 1 (MATCH_ONLY): the entry holds WAYS fields of TW / WAYS bits ({valid, tag} each, the client's), and the
+    // check matches when any field equals inv_tag's field (the ARM7 port's 4-way fetch cache: one entry a set)
+    parameter int WAYS  = 1
 ) (
     input  logic          clk,
     input  logic          clk2,         // PUMP: 2 x clk, phase 0
@@ -75,6 +78,7 @@ module nds_lcache #(
     input  logic          l_en,         // G > 0: the read port is the lookup's this cycle
     input  logic [LB-1:0] l_idx,
     output logic          l_v,          // valid as before the edge that read it
+    output logic          l_m,          // the lookup was masked (a fill of its line, a queued check, the scrub): l_v 0 says nothing about the line
     output logic          l_vn,         // valid now (as `vld[line]` read after that edge)
     output logic [TW-1:0] l_tag,
     // check (CHECK = 1)
@@ -119,18 +123,24 @@ module nds_lcache #(
     logic [EW-1:0] wwd;
     logic          f1, f2;              // last edge's read took the buffer's data
     logic [EW-1:0] fd;
+    // the last edge's write and what it wrote (below: the check's forwarding; LATE: the one-entry write buffer)
+    logic          lw_v = 1'b0;
+    logic [LB-1:0] lw_a;
+    logic [VW-1:0] lw_d;
+    logic [TW-1:0] lw_t;
     generate if (LATE) begin : g_wb
-        logic          pv = 1'b0;
-        logic [LB-1:0] pa;
-        logic [EW-1:0] pd;
-        always_ff @(posedge clk) begin pv <= we; pa <= wa; pd <= {wv, wt}; end
-        assign ww = pv; assign wwa = pa; assign wwd = pd;
+        // the buffer is the last edge's write (it was a second copy, pv/pa/pd, of lw_v/lw_a/{lw_d, lw_t})
+`ifdef LCACHE_WB_MUT
+        assign ww = lw_v; assign wwa = lw_a ^ LB'(1); assign wwd = {lw_d, lw_t};   // (mutant: the neighbouring entry)
+`else
+        assign ww = lw_v; assign wwa = lw_a; assign wwd = {lw_d, lw_t};
+`endif
         always_ff @(posedge clk) begin
             // Pumped WLATE writes committed on the preceding middle edge:
             // the read already sees the word that the plain store forwards.
-            f1 <= !PUMP && pv && pa == ra;
-            f2 <= !PUMP && pv && pa == c_idx;
-            fd <= PUMP ? '0 : pd;
+            f1 <= !PUMP && lw_v && lw_a == ra;
+            f2 <= !PUMP && lw_v && lw_a == c_idx;
+            fd <= PUMP ? '0 : {lw_d, lw_t};
         end
     end else begin : g_wd
         assign ww = we; assign wwa = wa; assign wwd = {wv, wt};
@@ -141,6 +151,13 @@ module nds_lcache #(
     // the same word through f1/f2 forwarding. Never feed a live invalidation
     // decision into this half-clock path; WLATE=0 retains its original buffer.
     logic check_match;
+    function automatic logic way_match(input logic [TW-1:0] a, input logic [TW-1:0] b);
+        logic m;
+        m = 1'b0;
+        if (WAYS <= 1) m = a == b;
+        else for (int w = 0; w < WAYS; w++) if (a[w * (TW / WAYS) +: TW / WAYS] == b[w * (TW / WAYS) +: TW / WAYS]) m = 1'b1;
+        return m;
+    endfunction
     generate if (PUMP) begin : g_pump
         logic          tg = 1'b0, tq = 1'b0, ph = 1'b0;
         logic          bw = 1'b0;
@@ -158,7 +175,7 @@ module nds_lcache #(
                     // caller holds that query's tag after its main-clock edge.
                     // Do not export a wide tag into the second half-cycle.
                     hb <= {qb[EW-1:TW], {TW{1'b0}}};
-                    hm <= qb[TW-1:0] == inv_tag;
+                    hm <= way_match(qb[TW-1:0], inv_tag);
                 end else hb <= qb;
             end
         end
@@ -217,8 +234,16 @@ module nds_lcache #(
     // G > 0: generations some entry may hold (power-up: only cur, 1)
     logic [(1<<VW)-1:0] dirty = (1 << VW)'(2);
     logic          sc_q = 1'b0;                // G > 0: last cycle's read was the scrubber's
-    logic [LB-1:0] sc_a;
     logic          sc_hold = 1'b0;             // the pass restarted since that read
+    // the read port's address a clock ago (the lookup's, below); with sc_q it was sp, the scrubber's read: the
+    // entry the scrubber examines, as a copy of sp taken at its read held it
+    logic [LB-1:0] la_q;
+    always_ff @(posedge clk) la_q <= ra;
+`ifdef LCACHE_SCA_MUT
+    wire  [LB-1:0] scrub_a = la_q ^ LB'(1);    // (mutant: the neighbouring entry)
+`else
+    wire  [LB-1:0] scrub_a = la_q;
+`endif
     // generations no longer current when this scrub pass started: clean
     // once it ends (nothing writes a generation after cur has left it)
     logic [(1<<VW)-1:0] snap = '0;
@@ -241,12 +266,9 @@ module nds_lcache #(
         qh_v = 1'b0; qh = 0;
         for (int i = CQ - 1; i >= 0; i--) if (qv[i]) begin qh_v = 1'b1; qh = i; end
     end
-    logic          lw_v;                // the last edge's write and what it wrote
-    logic [LB-1:0] lw_a;
-    logic [VW-1:0] lw_d;
-    logic [TW-1:0] lw_t;
+    // (lw_v, lw_a, lw_d, lw_t: the last edge's write and what it wrote, above)
     wire scrub_w = G != 0 && sc_q && !sc_hold && rq_v != '0 && rq_v != cur &&
-                   !(lw_v && lw_a == sc_a);
+                   !(lw_v && lw_a == scrub_a);
     logic          inv_w;               // the new invalidation is written now
     logic [LB-1:0] cq_a;
     // the tag the checked entry holds now (an invalidation writes it back)
@@ -267,7 +289,7 @@ module nds_lcache #(
         end else if (G == 0 && sw_wv) begin
             we = 1'b1; wa = sw_wa; wt = rq_t;
         end else if (scrub_w) begin
-            we = 1'b1; wa = sc_a; wt = rq_t;
+            we = 1'b1; wa = scrub_a; wt = rq_t;
         end
     end
     assign ra = G == 0 ? (sw_on ? sp : l_idx) : l_en ? l_idx : sp;
@@ -280,9 +302,8 @@ module nds_lcache #(
         lc_q <= cur;
     end
     assign l_v   = !lm_q && rq_v == lc_q && lc_q != '0;
-    // ... and now: the last edge's write forwarded, today's masks
-    logic [LB-1:0] la_q;
-    always_ff @(posedge clk) la_q <= ra;
+    assign l_m   = lm_q;
+    // ... and now: the last edge's write forwarded, today's masks (la_q: above)
     wire [VW-1:0] lvs = (lw_v && lw_a == la_q) ? lw_d : rq_v;
     assign l_vn  = lvs == cur && !(f_busy && f_idx == la_q) && !queued(la_q) && !sw_on && !sw_wv && !pend;
     assign l_tag = rq_t;
@@ -311,7 +332,7 @@ module nds_lcache #(
     end
     always_ff @(posedge clk) begin
         lw_v <= we; lw_a <= wa; lw_d <= wv; lw_t <= wt;
-        sc_q <= G != 0 && !l_en; sc_a <= sp; sc_hold <= 1'b0;
+        sc_q <= G != 0 && !l_en; sc_hold <= 1'b0;
         if (INV_TAGGED) begin
             qv <= qv_base | ({CQ{inv}} & inv_alloc);
             // Entries remain invalid unless the late check succeeds. Their
@@ -351,10 +372,10 @@ module nds_lcache #(
             // is dropped)
             retry   = sc_q && !sc_hold && scrub_w && (f_end || qh_v || inv);
             ex_done = sc_q && !sc_hold && !retry;
-            if (retry) begin sp <= sc_a; sc_hold <= 1'b1; end
+            if (retry) begin sp <= scrub_a; sc_hold <= 1'b1; end
             else if (!l_en) sp <= sp + 1'b1;
             // a whole pass: the generations stale when it began are clean
-            if (ex_done && sc_a == LB'(N - 1)) begin
+            if (ex_done && scrub_a == LB'(N - 1)) begin
                 dirty <= dirty & ~snap;
                 snap  <= dirty & ~snap & ~((1 << VW)'(1) << cur);
             end
@@ -388,7 +409,7 @@ endmodule
 // overlap's area"): the generation (cur, dirty, snap, pend), the scrubber, the lookup and check masks and the
 // pump's phase are shared, since every way is looked up, checked and scrubbed at the same line; each way keeps its
 // RAM (and check copy), its write enable and word, and its last write's forwarding. One write address a clock: a
-// fill end writes its way (f_way); a scrub rewrites every way of line sc_a holding an older generation. The
+// fill end writes its way (f_way); a scrub rewrites every way of the line it read last clock holding an older generation. The
 // configuration nds_g3d_cache2 uses only: G > 0, CHECK 1, M10K, no WLATE, no single-line invalidations (inv) and
 // no fill-busy masking (f_busy), which nds_lcache's other clients need. Against WAYS nds_lcache instances: the same
 // lookups and checks; a scrub that meets a fill end is retried for every way, not only the filled one.
@@ -400,7 +421,8 @@ module nds_lcache_n #(
     parameter int PUMP  = 0,
     // PACK (four ways of 10 bits or fewer, no PUMP): each copy's ways in one M10K, a 40-bit word with a byte
     // enable a way (gpu3d_ram_be4), instead of an M10K a way and copy (128 x 10 bits each: 8 M10K -> 2)
-    parameter bit PACK  = 1
+    parameter bit PACK  = 1,
+    parameter bit PACK_PUMP = 0
 ) (
     input  logic                 clk,
     input  logic                 clk2,
@@ -441,28 +463,47 @@ module nds_lcache_n #(
             ph <= tg == tq;
             if (!ph) begin bw <= we; bwa <= wa; end
         end
-        for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_w
-            logic [EW-1:0] bwd, qb, hb;
+        if (PACK_PUMP && WAYS == 2 && EW <= 10) begin : g_pack2
+            logic [19:0] write_data, head_data, scan_data, scan_hold;
             always_ff @(posedge clk2) begin
-                if (!ph) bwd <= wd[gw];
-                if (ph) hb <= qb;
+                if (!ph) write_data <= {10'(wd[1]), 10'(wd[0])};
+                if (ph) scan_hold <= scan_data;
             end
-            gpu3d_tdp2c #(.W(EW), .AW(LB)) u_m (.clk_a(clk), .a_addr(ra), .a_q(rq[gw]),
-                .clk_b(clk2), .b_addr(ph ? bwa : c_idx), .b_we(ph && bw[gw]), .b_d(bwd), .b_q(qb));
-            assign rq2[gw] = hb;
+            gpu3d_tdp2c_be2 #(.AW(LB)) u_m (
+                .clk_a(clk), .a_addr(ra), .a_q(head_data),
+                .clk_b(clk2), .b_addr(ph ? bwa : c_idx), .b_we(ph && |bw),
+                .b_be(bw), .b_d(write_data), .b_q(scan_data));
+            for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_lane
+                assign rq[gw] = head_data[10*gw +: EW];
+                assign rq2[gw] = scan_hold[10*gw +: EW];
+            end
+        end else begin
+            for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_w
+                logic [EW-1:0] bwd, qb, hb;
+                always_ff @(posedge clk2) begin
+                    if (!ph) bwd <= wd[gw];
+                    if (ph) hb <= qb;
+                end
+                gpu3d_tdp2c #(.W(EW), .AW(LB)) u_m (.clk_a(clk), .a_addr(ra), .a_q(rq[gw]),
+                    .clk_b(clk2), .b_addr(ph ? bwa : c_idx), .b_we(ph && bw[gw]), .b_d(bwd), .b_q(qb));
+                assign rq2[gw] = hb;
+            end
         end
-    end else if (PACK && WAYS == 4 && EW <= 10) begin : g_pack
+    end else if (PACK && (WAYS == 4 || WAYS == 3) && EW <= 10) begin : g_pack
+        // (WAYS 3: lane 3 unused, never written)
         logic [3:0][EW-1:0] pwd, pq, pq2;
         logic [3:0]         pwe;
-        always_comb
-            for (int w = 0; w < 4; w++) begin
+        always_comb begin
+            pwe = '0; pwd = '0;
+            for (int w = 0; w < WAYS; w++) begin
 `ifdef G3D_TPACK_MUT
-                pwe[w] = we[(w + 1) % 4]; pwd[w] = wd[(w + 1) % 4];   // (mutant: each way's word into the next lane)
+                pwe[w] = we[(w + 1) % WAYS]; pwd[w] = wd[(w + 1) % WAYS];   // (mutant: each way's word into the next lane)
 `else
                 pwe[w] = we[w]; pwd[w] = wd[w];
 `endif
                 rq[w] = pq[w]; rq2[w] = pq2[w];
             end
+        end
         gpu3d_ram_be4 #(.W(EW), .AW(LB)) u_l (.clk, .we(pwe), .waddr(wa), .wdata(pwd), .raddr(ra), .rdata(pq));
         gpu3d_ram_be4 #(.W(EW), .AW(LB)) u_c (.clk, .we(pwe), .waddr(wa), .wdata(pwd), .raddr(c_idx), .rdata(pq2));
     end else begin : g_plain
@@ -484,7 +525,14 @@ module nds_lcache_n #(
     logic          pend = 1'b0, any_fill = 1'b0;
     logic [(1<<VW)-1:0] dirty = (1 << VW)'(2);
     logic          sc_q = 1'b0, sc_hold = 1'b0;
-    logic [LB-1:0] sc_a;
+    // the lookup's address a clock ago: with sc_q the scrubber's read of sp, the line it examines (nds_lcache)
+    logic [LB-1:0] la_q, cq_a;
+    always_ff @(posedge clk) begin la_q <= ra; cq_a <= c_idx; end
+`ifdef LCACHE_SCA_MUT
+    wire  [LB-1:0] scrub_a = la_q ^ LB'(1);    // (mutant: the neighbouring line)
+`else
+    wire  [LB-1:0] scrub_a = la_q;
+`endif
     logic [(1<<VW)-1:0] snap = '0;
     wire  [VW-1:0] nxt = cur == VW'((1 << VW) - 1) ? VW'(1) : cur + VW'(1);
     // the last edge's write: the address shared, the word a way
@@ -494,7 +542,7 @@ module nds_lcache_n #(
     logic [WAYS-1:0] scrub_w;
     always_comb
         for (int w = 0; w < WAYS; w++)
-            scrub_w[w] = sc_q && !sc_hold && rq[w][EW-1:TW] != '0 && rq[w][EW-1:TW] != cur && !(lw_v[w] && lw_a == sc_a);
+            scrub_w[w] = sc_q && !sc_hold && rq[w][EW-1:TW] != '0 && rq[w][EW-1:TW] != cur && !(lw_v[w] && lw_a == scrub_a);
     always_comb begin
         we = '0; wa = f_idx;
         for (int w = 0; w < WAYS; w++) wd[w] = {VW'(0), rq[w][TW-1:0]};
@@ -505,14 +553,12 @@ module nds_lcache_n #(
             we[f_way] = 1'b1; wd[f_way] = {f_ok ? cur : VW'(0), f_tag};
 `endif
         end else if (|scrub_w) begin
-            we = scrub_w; wa = sc_a;
+            we = scrub_w; wa = scrub_a;
         end
     end
     assign ra = l_en ? l_idx : sp;
 
-    // ---- lookup and check: the last edge's write forwarded
-    logic [LB-1:0] la_q, cq_a;
-    always_ff @(posedge clk) begin la_q <= ra; cq_a <= c_idx; end
+    // ---- lookup and check: the last edge's write forwarded (la_q, cq_a: above)
     always_comb
         for (int w = 0; w < WAYS; w++) begin
             l_vn[w]  = ((lw_v[w] && lw_a == la_q) ? lw_d[w] : rq[w][EW-1:TW]) == cur && !pend;
@@ -526,13 +572,13 @@ module nds_lcache_n #(
         logic retry, ex_done;
         lw_v <= we; lw_a <= wa;
         for (int w = 0; w < WAYS; w++) lw_d[w] <= wd[w][EW-1:TW];
-        sc_q <= !l_en; sc_a <= sp; sc_hold <= 1'b0;
+        sc_q <= !l_en; sc_hold <= 1'b0;
         if (f_end && f_ok) any_fill <= 1'b1;
         retry   = sc_q && !sc_hold && |scrub_w && f_end;
         ex_done = sc_q && !sc_hold && !retry;
-        if (retry) begin sp <= sc_a; sc_hold <= 1'b1; end
+        if (retry) begin sp <= scrub_a; sc_hold <= 1'b1; end
         else if (!l_en) sp <= sp + 1'b1;
-        if (ex_done && sc_a == LB'(N - 1)) begin
+        if (ex_done && scrub_a == LB'(N - 1)) begin
             dirty <= dirty & ~snap;
             snap  <= dirty & ~snap & ~((1 << VW)'(1) << cur);
         end

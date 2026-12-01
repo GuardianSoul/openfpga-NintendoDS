@@ -49,7 +49,7 @@ module tb_b8_eq #(parameter integer B8 = 1, parameter integer STREAM = 0, parame
     wire [21:16] n0a, n1a; wire [15:0] n0dq, n1dq; wire n0w, n1w;
     wire n0adv, n1adv, n0cre, n1cre, n0ce0, n0ce1, n1ce0, n1ce1, n0oe, n1oe, n0we, n1we, n0ub, n0lb, n1ub, n1lb;
     nds_psram #(.T_INIT(200), .B8(B8), .STREAM(STREAM)) dut (.clk_sys, .clk_mem, .reset_sys(rst_sys), .reset_mem(rst_mem), .initialized(init_n),
-        .s_req, .s_we, .s_addr, .s_wdata, .s_be, .s_ack(ack_n), .s_rvalid(rv_n), .s_rdata(rd_n), .s_n8, .s_wnext(),
+        .s_req, .s_we, .s_addr, .s_wdata, .s_be, .s_ack(ack_n), .s_rvalid(rv_n), .s_rdata(rd_n), .s_n8, .s_w4(1'b0), .s_wnext(),
         .chip_clk_en(cke_n), .cram0_a(n0a), .cram1_a(n1a), .cram0_dq(n0dq), .cram1_dq(n1dq), .cram0_wait(n0w), .cram1_wait(n1w),
         .cram0_adv_n(n0adv), .cram1_adv_n(n1adv), .cram0_cre(n0cre), .cram1_cre(n1cre),
         .cram0_ce0_n(n0ce0), .cram0_ce1_n(n0ce1), .cram1_ce0_n(n1ce0), .cram1_ce1_n(n1ce1),

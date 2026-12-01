@@ -39,8 +39,8 @@ FW_SRCS = ['rtl/pocket/psx_pocket_pad_combo.sv', 'rtl/pocket/nds_controls.sv', '
 MUTANTS_FW = [
     # A/B/X/Y a frame late in the snapshot: a gesture starts a frame late
     [('rtl/pocket/nds_controls.sv', "reg [12:0] snap = 0;", "reg [12:0] snap = 0; reg [3:0] fb_late = 0;"),
-     ('rtl/pocket/nds_controls.sv', "if (frame) snap <= {pen, t_off, t_up, ana && !top_only, touch, keys[7:0]};",
-      "if (frame) begin snap <= {pen, t_off, t_up, ana && !top_only, touch, fb_late, keys[3:0]}; fb_late <= keys[7:4]; end")],
+     ('rtl/pocket/nds_controls.sv', "if (frame) snap <= {pen, t_off, t_up, ana && !top_only, touch, fb, cursor_dirs};",
+      "if (frame) begin snap <= {pen, t_off, t_up, ana && !top_only, touch, fb_late, cursor_dirs}; fb_late <= fb; end")],
     # the gesture's point clamped at 192
     [('sw/scpu/cache.c', "c_add(c_y, dy, 191) << 24", "c_add(c_y, dy, 192) << 24")],
     # the cursor clamped at 192

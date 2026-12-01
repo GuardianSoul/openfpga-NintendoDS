@@ -93,13 +93,14 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000) (
     // on both screens (the live one and the SDRAM bottom buffer)
     reg [7:0] sw_line = 8'hFF;              // the line whose bit is held
     reg sw_held = 0;
-    wire sw_new = px_valid && px_line != sw_line;
+    wire new_px_line = px_line != sw_line;
 `ifdef NDS_SWAP_LINE0_MUT
     wire top_l = top_a;                     // (mutation: the frame's bit, latched at line 0, as before)
 `else
-    wire top_l = sw_new ? swap : sw_held;
+    // Each consumer already gates its write with px_valid.
+    wire top_l = new_px_line ? swap : sw_held;
 `endif
-    always @(posedge clk) if (sw_new) begin sw_line <= px_line; sw_held <= swap; end
+    always @(posedge clk) if (px_valid && new_px_line) begin sw_line <= px_line; sw_held <= swap; end
     wire bot_px = px_eng == top_l;
     wire live_eng = gen_layout == 2'd2 ? top_l : !top_l;     // the engine the live screen shows
     // the cursor (2026-11-15): a white cross (arms 5 px) with a 1 px black outline and the
@@ -209,10 +210,19 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000) (
     wire ph = vt_s != vt_d;                 // the clock after the one that saw a clk_vid edge
     wire live_line = dl >= 3 && dl <= 194;
     wire [7:0] m = dl[7:0] - 8'd3;
-    wire buf_de = obuf && lc >= 240 && lc < 1264;
-    wire [8:0] buf_x = lc[10:2] - 9'd60;
-    wire live_de = live_line && hc >= 400 && hc < 1424;
-    wire [8:0] live_x = hc[10:2] - 9'd100;
+    // the pixel counters' subtractions, two bits wider: their top bits are the 256-pixel DE windows
+    // (lc 240..1263, hc 400..1423), so no compares
+    wire [9:0] buf_d = lc[11:2] - 10'd60;
+    wire [10:0] live_d = hc[12:2] - 11'd100;
+`ifdef NDS_VIDEO_WIN_MUT
+    wire hc_win = live_d[9:8] == 2'd0;                  // (mutant: one window bit dropped)
+`else
+    wire hc_win = live_d[10:8] == 3'd0;
+`endif
+    wire buf_de = obuf && buf_d[9:8] == 2'd0;
+    wire [8:0] buf_x = buf_d[8:0];
+    wire live_de = live_line && hc_win;
+    wire [8:0] live_x = live_d[8:0];
     // VS on DS line 2, its HS four pixels later (APF: HS at least 3 clocks
     // after VS; on the same clock openfpga-PlayStation saw a stray row above the
     // picture), then one black lead DE line: the APF scaler drops the first
@@ -220,8 +230,8 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000) (
     // lost and a coloured row showed at the top (#65 green, #72/#87 red)
     wire lead_line = dl == 2;
     wire pad_line = layout != 0 && dl == 195;           // single layouts; stacked pads with k == 192
-    wire pad_de = pad_line && hc >= 400 && hc < 1424;
-    wire lead_de = lead_line && hc >= 400 && hc < 1424;
+    wire pad_de = pad_line && hc_win;
+    wire lead_de = lead_line && hc_win;
     wire de0 = buf_de || live_de || lead_de || pad_de;
     wire hs0 = (obuf && lc < 4) || (lead_line ? hc >= 16 && hc < 20 : hc < 4 && (layout != 0 || live_line));
     wire vs0 = lead_line && hc < 4;

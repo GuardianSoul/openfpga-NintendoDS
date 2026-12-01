@@ -3,19 +3,7 @@
 // cycle it is written returns the old word. ce is the engine's clock enable
 // (rtl/ds runs it at half of clk_sys).
 
-module sound_ram #(
-    parameter int AW = 7,
-    parameter int DW = 34,
-    parameter bit ADPCM = 0         // words 128-216 start as the ADPCM step table (the FIFO RAM)
-) (
-    input  logic          clk,
-    input  logic          ce,
-    input  logic          we,
-    input  logic [AW-1:0] wa,
-    input  logic [DW-1:0] wd,
-    input  logic [AW-1:0] ra,
-    output logic [DW-1:0] q
-);
+package sound_ram_init;
     // IMA-ADPCM step table (89 entries), for the FIFO RAM's initial contents.
     function automatic logic [14:0] adpcm_step(input logic [6:0] i);
         unique case (i)
@@ -34,13 +22,53 @@ module sound_ram #(
             default: return 15'd0;
         endcase
     endfunction
+endpackage
+
+module sound_ram #(
+    parameter int AW = 7,
+    parameter int DW = 34,
+    parameter bit ADPCM = 0         // words 128-216 start as the ADPCM step table (the FIFO RAM)
+) (
+    input  logic          clk,
+    input  logic          ce,
+    input  logic          we,
+    input  logic [AW-1:0] wa,
+    input  logic [DW-1:0] wd,
+    input  logic [AW-1:0] ra,
+    output logic [DW-1:0] q
+);
     logic [DW-1:0] mem [0:(1<<AW)-1] /*verilator public_flat_rw*/;
     // {step/4 + step/8, step}: the decode adds step/8 or the pair as one term
     // (sound.sv vsum); indexes 89-127 are 0, so a step read there gives 0
     initial if (ADPCM) for (int i = 0; i < 128; i++)
-        mem[128 + i] = DW'({15'(adpcm_step(7'(i)) >> 2) + 15'(adpcm_step(7'(i)) >> 3), adpcm_step(7'(i))});
+        mem[128 + i] = DW'({15'(sound_ram_init::adpcm_step(7'(i)) >> 2) + 15'(sound_ram_init::adpcm_step(7'(i)) >> 3), sound_ram_init::adpcm_step(7'(i))});
     always_ff @(posedge clk) if (ce) begin
         if (we) mem[wa] <= wd;
+        q <= mem[ra];
+    end
+endmodule
+
+// The four 10-bit write lanes of a single M10K. A tag-only update
+// writes lane 3 with the word's two retained data bits.
+module sound_fifo_ram (
+    input  logic        clk, ce, we, data_we,
+    input  logic [7:0]  wa, ra,
+    input  logic [39:0] wd,
+    output logic [39:0] q
+);
+    (* ramstyle = "M10K" *) logic [3:0][9:0] mem [0:255] /*verilator public_flat_rw*/;
+    initial for (int i = 0; i < 128; i++) begin
+        logic [14:0] step;
+        step = sound_ram_init::adpcm_step(7'(i));
+        mem[128 + i] = {10'd0, 15'((step >> 2) + (step >> 3)), step};
+    end
+    always_ff @(posedge clk) if (ce) begin
+        if (we) begin
+            if (data_we) mem[wa][0] <= wd[9:0];
+            if (data_we) mem[wa][1] <= wd[19:10];
+            if (data_we) mem[wa][2] <= wd[29:20];
+            mem[wa][3] <= wd[39:30];
+        end
         q <= mem[ra];
     end
 endmodule
@@ -149,6 +177,22 @@ module sound_capbuf (
     input  logic [2:0]  ra,
     output logic [31:0] q
 );
+`ifdef ALTERA_RESERVED_QIS
+    // Keep a native OLD_DATA read on byte writes. The inferred
+    // form's collision logic can spill into fabric when it maps.
+    altsyncram #(
+        .operation_mode("DUAL_PORT"), .width_a(32), .widthad_a(3), .numwords_a(8),
+        .width_b(32), .widthad_b(3), .numwords_b(8), .width_byteena_a(4), .byte_size(8),
+        .address_reg_b("CLOCK0"), .rdcontrol_reg_b("CLOCK0"), .outdata_reg_b("UNREGISTERED"),
+        .clock_enable_input_a("NORMAL"), .clock_enable_input_b("NORMAL"),
+        .clock_enable_output_b("BYPASS"), .read_during_write_mode_mixed_ports("OLD_DATA"),
+        .power_up_uninitialized("FALSE"), .ram_block_type("M10K"),
+        .intended_device_family("Cyclone V"), .lpm_type("altsyncram")
+    ) u_ram (
+        .clock0(clk), .clocken0(ce), .address_a(wa), .data_a(wd), .byteena_a(be),
+        .wren_a(we), .address_b(ra), .q_b(q)
+    );
+`else
     logic [3:0][7:0] mem [0:7] /*verilator public_flat_rw*/;
     always_ff @(posedge clk) if (ce) begin
         if (we) begin
@@ -159,6 +203,7 @@ module sound_capbuf (
         end
         q <= mem[ra];
     end
+`endif
 endmodule
 
 // IMA-ADPCM step for (index, nibble bits 2:0): {next index, difference}.

@@ -106,6 +106,9 @@ echo "PROJECT_REVISION = \"$top\"" > $top.qpf
   # clk_sys on Y5. The PSRAM pin paths cross clk_sys -> clk_mem (comb5: 15 of 18 fits failed there)
   echo 'set_location_assignment PLLOUTPUTCOUNTER_X54_Y0_N1 -to "core_top:ic|nds_pll_ds:core_pll|altera_pll:pll|general[5].gpll~PLL_OUTPUT_COUNTER"'
   echo 'set_location_assignment PLLOUTPUTCOUNTER_X54_Y2_N1 -to "core_top:ic|nds_pll_ds:core_pll|altera_pll:pll|general[1].gpll~PLL_OUTPUT_COUNTER"'
+  # clk_sys_e (A9_ITCLK) beside clk_sys on Y1, so its insertion delay is clk_sys's and the phase alone sets its lead
+  # (unplaced: the I-tag -> q_w skew swung from -2.2 ns, #3462, to -0.45 ns, #3467, against -1.23 on one clock)
+  echo 'set_location_assignment PLLOUTPUTCOUNTER_X54_Y1_N1 -to "core_top:ic|nds_pll_ds:core_pll|altera_pll:pll|general[8].gpll~PLL_OUTPUT_COUNTER"'
   case "$qmode" in
     *a*) echo 'set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE AREA"' ;;
     *p*) echo 'set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"'
@@ -168,7 +171,7 @@ echo "PROJECT_REVISION = \"$top\"" > $top.qpf
            ds/nds_ram.sv ds/nds_lcache.sv ds/nds_arm7_port.sv ds/nds_arm7_port_min.sv ds/nds_fabric.sv ds/nds_vram.sv ds/nds_io.sv ds/nds_disp_refs.sv ds/nds_disp.sv \
            sound/sound_ram.sv sound/sound.sv \
            gpu3d/gpu3d_pkg.sv gpu3d/gpu3d_div4.sv gpu3d/gpu3d_ram.sv gpu3d/gpu3d_edge.sv gpu3d/gpu3d_front.sv gpu3d/gpu3d_fpass.sv gpu3d/gpu3d_raster.sv \
-           gpu3d/gpu3d_gxu_pkg.sv gpu3d/gpu3d_gxrom.sv gpu3d/gpu3d_gxrom_us.sv gpu3d/gpu3d_gxrom_ul.sv gpu3d/gpu3d_gxrom_uv.sv gpu3d/gpu3d_gxrom_uw.sv gpu3d/gpu3d_gxrom_uf.sv gpu3d/gpu3d_gxrom_up1.sv gpu3d/gpu3d_gxrom_up2.sv gpu3d/gpu3d_gxlight.sv gpu3d/gpu3d_gxvfin.sv gpu3d/gpu3d_gxdiv.sv gpu3d/gpu3d_gxfront.sv gpu3d/gpu3d_gxeng.sv gpu3d/gpu3d_gxsort.sv gpu3d/gpu3d_geom.sv ds/nds_blk_arb.sv ds/nds_g3d_plane.sv ds/nds_l3d_xscroll.sv ds/nds_fr_arb.sv ds/nds_mr_arb.sv ds/nds_g3d_store.sv ds/nds_g3d_ring.sv ds/nds_gpu3d.sv \
+           gpu3d/gpu3d_gxu_pkg.sv gpu3d/gpu3d_gxrom.sv gpu3d/gpu3d_gxrom_us.sv gpu3d/gpu3d_gxrom_ul.sv gpu3d/gpu3d_gxrom_uv.sv gpu3d/gpu3d_gxrom_uw.sv gpu3d/gpu3d_gxrom_uf.sv gpu3d/gpu3d_gxrom_up1.sv gpu3d/gpu3d_gxrom_up2.sv gpu3d/gpu3d_gxrom_up3.sv gpu3d/gpu3d_gxrom_up3m.sv gpu3d/gpu3d_gxlight.sv gpu3d/gpu3d_gxvfin.sv gpu3d/gpu3d_gxdiv.sv gpu3d/gpu3d_gxfront.sv gpu3d/gpu3d_gxeng.sv gpu3d/gpu3d_gxsort.sv gpu3d/gpu3d_geom.sv ds/nds_blk_arb.sv ds/nds_g3d_plane.sv ds/nds_l3d_xscroll.sv ds/nds_fr_arb.sv ds/nds_mr_arb.sv ds/nds_g3d_store.sv ds/nds_g3d_ring.sv ds/nds_gpu3d.sv \
            ds/nds_cart.sv ds/nds_spi.sv ds/nds_rtc.sv ds/nds_wifi.sv ds/nds_wifi_mc.sv ds/nds_top.sv; do
     echo "set_global_assignment -name SYSTEMVERILOG_FILE \"$root/rtl/$f\""
   done
@@ -225,10 +228,14 @@ echo "PROJECT_REVISION = \"$top\"" > $top.qpf
   echo "set_global_assignment -name LL_IGNORE_IO_BANK_SECURITY_CONSTRAINT OFF -section_id $r"
   echo "set_global_assignment -name LL_PR_REGION OFF -section_id $r"
   echo "set_global_assignment -name LL_ROUTING_REGION_EXPANSION_SIZE 2147483647 -section_id $r"
-  for m in "$c|arm9_mem:u_mem9|arm9_ram:u_itag" "$c|arm9_mem:u_mem9|arm9_ram:dway[0].u_i" "$c|arm9_mem:u_mem9|arm9_ram:dway[1].u_i" \
+  # Match the inferred cells below each RAM wrapper. The I-cache ways are
+  # iway[].g_hint.u_i or iway[].g_data.u_i, and the tags have a local wrapper.
+  m9="$c|arm9_mem:u_mem9"
+  for m in "$m9|*u_itag*|*" "$m9|arm9_ram:iway*.u_i|*" \
+           "$m9|sel*" "$m9|i_rdata*" "$m9|i_rhw*" \
            "$c|arm9_core:g_a9c.u_core9|arm_thumb:u_thumb" "$c|arm9_core:g_a9c.u_core9|q_w*" "$c|arm9_core:g_a9c.u_core9|q_cls*" \
            "$c|arm9_core:g_a9c.u_core9|q_hw*" "$c|arm9_core:g_a9c.u_core9|q_kind*" "$c|arm9_core:g_a9c.u_core9|q_pa*" \
-           "$c|arm9_core:g_a9c.u_core9|q_th*" "$c|arm9_core:g_a9c.u_core9|q_ab*"; do
+           "$c|arm9_core:g_a9c.u_core9|q_th*"; do
     echo "set_instance_assignment -name LL_MEMBER_OF $r -to \"$m\" -section_id $r"
   done
 } > $top.qsf
@@ -245,6 +252,7 @@ set clk_vid90 "${pll}\[4\].gpll~PLL_OUTPUT_COUNTER|divclk"
 set clk_sys  "${pll}\[5\].gpll~PLL_OUTPUT_COUNTER|divclk"
 set clk_cpu  "${pll}\[6\].gpll~PLL_OUTPUT_COUNTER|divclk"
 set clk_2x   "${pll}\[7\].gpll~PLL_OUTPUT_COUNTER|divclk"
+set clk_sys_e "${pll}\[8\].gpll~PLL_OUTPUT_COUNTER|divclk"   ;# clk_sys 1,554 ps early: the ARM9 I-tag fetch port (A9_ITCLK)
 # PSRAM pins: PocketQuake's constraints (core_constraints.sdc) on the gated
 # chip clock, as openfpga-PlayStation's hardware-run PSRAM stress probes used them.
 foreach c {cram0 cram1} n {chip0 chip1} {
@@ -301,6 +309,15 @@ set_multicycle_path -hold 2 -from $preq -to [get_clocks $clk_mem]
 set prd [get_keepers "$pp|got0\[*\]\[*\] $pp|got1\[*\]\[*\] $pp|*g_raw8*"]
 set_multicycle_path -setup 2 -from $prd -to [get_registers "$pp|s_rdata\[*\]"]
 set_multicycle_path -hold 2 -from $prd -to [get_registers "$pp|s_rdata\[*\]"]
+# (BW, core_top_ds STORE_BW: a block write's words, the bwd MLAB written on clk_sys as the client hands them
+# over, are read by the chips on clk_mem only in WR, as b_wdata: from the third clk_mem edge after the toggle for
+# the word written with it, many more for the others (BW_EARLY: word k is written k clk_sys after the toggle and
+# read about 11 k clk_mem after it). The same two edges.)
+set pbw [get_keepers -nowarn "$pp|*bwd*"]
+if {[get_collection_size $pbw] > 0} {
+    set_multicycle_path -setup 2 -from $pbw -to [get_clocks $clk_mem]
+    set_multicycle_path -hold 2 -from $pbw -to [get_clocks $clk_mem]
+}
 # The SDRAM ports (rtl/pocket/nds_sdram_bus.sv: nds_sdram_xport, clk_sys;
 # nds_sdram_bport, clk_bus): the arbiter reads a port's held request (b_*)
 # only after granting it, on the third clk_mem edge after the req_t flip
@@ -381,6 +398,12 @@ set_min_delay -from $vout -to $vin -14.9
 # pointers' skew bound), and hold is not required (-5 ns). Not a clock group:
 # set_clock_groups would override these bounds.
 # (Only with CPU_FAST: otherwise nothing uses the counter and the clock is absent.)
+# clk_sys_e (A9_ITCLK): the ARM9 I-tag RAM's fetch-port address register on clk_sys 1,554 ps early. Its read is used at
+# the clk_sys edge after next (16.0 ns), not the next one 1.6 ns later (#3457 / #3458: -15.27 ns): setup multicycle 2.
+# Hold stays on the next clk_sys edge (1.6 ns after the launch): the new word must not reach it, which it must not.
+if {[get_collection_size [get_clocks -nowarn $clk_sys_e]] > 0} {
+  set_multicycle_path -setup 2 -from [get_clocks $clk_sys_e] -to [get_clocks $clk_sys]
+}
 if {[get_collection_size [get_clocks -nowarn $clk_cpu]] > 0} {
   set_max_delay -from [get_clocks $clk_sys] -to [get_clocks $clk_cpu] 11.0
   set_max_delay -from [get_clocks $clk_cpu] -to [get_clocks $clk_sys] 11.0
@@ -395,6 +418,25 @@ if {[get_collection_size [get_clocks -nowarn $clk_cpu]] > 0} {
 # (tg -> ph), is one LUT, so the relaxed check keeps it well inside it (as arm_regfile PUMP, #788).
 set_multicycle_path -setup -end 2 -from [get_clocks $clk_sys] -to [get_clocks $clk_2x]
 set_multicycle_path -hold -end 1 -from [get_clocks $clk_sys] -to [get_clocks $clk_2x]
+# GX RF B alone holds the nominal read output through the intervening
+# write. Those B-to-system paths get a full operand cycle. The buffered
+# write and the phase toggle must meet the next 2x edge.
+set gx_rf_phase [get_registers -nowarn {*|gpu3d_gxrf:g_rf_pump.u_rf|phase_q*}]
+set gx_rf_mid [get_registers -nowarn {*|gpu3d_gxrf:g_rf_pump.u_rf|sys_phase* *|gpu3d_gxrf:g_rf_pump.u_rf|wa_q* *|gpu3d_gxrf:g_rf_pump.u_rf|wd_q* *|gpu3d_gxrf:g_rf_pump.u_rf|we_q*}]
+set gx_rf_b [get_registers -nowarn {*|gpu3d_gxrf:g_rf_pump.u_rf|*~portb_*}]
+set gx_phase_n [get_collection_size $gx_rf_phase]
+set gx_nmid [get_collection_size $gx_rf_mid]
+set gx_nb [get_collection_size $gx_rf_b]
+if {$gx_phase_n != 0 || $gx_nmid != 0 || $gx_nb != 0} {
+  if {$gx_phase_n < 1 || $gx_nmid < 45 || $gx_nb < 7} {
+    error "GX RF timing endpoints missing: $gx_phase_n phase, $gx_nmid half-cycle launch, $gx_nb B launch"
+  }
+  post_message -type info "GX RF paths: $gx_phase_n phase, $gx_nmid half-cycle launch, $gx_nb B launch"
+  set_multicycle_path -setup -end 1 -from $gx_rf_mid -to [get_clocks $clk_2x]
+  set_multicycle_path -hold -end 0 -from $gx_rf_mid -to [get_clocks $clk_2x]
+  set_multicycle_path -setup -start 2 -from $gx_rf_b -to [get_clocks $clk_sys]
+  set_multicycle_path -hold -start 1 -from $gx_rf_b -to [get_clocks $clk_sys]
+}
 # x_vwr (core_top_ds: the clk_sys -> clk_mem write chain FIFO, nds_dcfifo):
 # its Gray pointers cross between clk_sys and clk_mem, which are timed as one
 # group, so STA held wgray -> s_w2r's first flop to the nearest 2:3 edge pair
@@ -425,7 +467,7 @@ set_clock_groups -asynchronous \
   -group { bridge_spiclk } \
   -group { clk_74a } \
   -group { clk_74b } \
-  -group [get_clocks -nowarn "$clk_bus $clk_mem $clk_cram $clk_sys $clk_2x $clk_vid $clk_vid90 cram0_clk_out cram1_clk_out"] \
+  -group [get_clocks -nowarn "$clk_bus $clk_mem $clk_cram $clk_sys $clk_2x $clk_sys_e $clk_vid $clk_vid90 cram0_clk_out cram1_clk_out"] \
   -group [get_clocks {*audio_pll*}]
 # arm7_ds: one ARM7 cycle is two clocks. E's registers change only at the end of ph 1, and every register below
 # captures at the end of ph 1, two clocks after them. Not here: sho/shc, opc, the read and write numbers (ph 0),
@@ -484,6 +526,30 @@ post_message -type info "Timer slot -> ff_rd false path: [get_collection_size $t
 # places and routes them against a clk_sys period 1 ns shorter (DS_T1_NS, 0 = off); quartus_sta reads this file
 # without it, so the timing receipt and its PASS/FAIL stay against the real 67 MHz relationship.
 if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofexecutable) eq "quartus_fit"} {
+  # #3234: the compact single-RF card meets Geometry timing. Guide only
+  # the two remaining full-cycle setup cones in ARM9 and sound.
+  if {$gx_phase_n != 0} {
+    set rf_a9_launch [get_registers -nowarn {*|arm9_core:g_a9c.u_core9|q_hw* *|arm9_core:g_a9c.u_core9|q_w*}]
+    set rf_a9_c [get_registers -nowarn {*|arm9_core:g_a9c.u_core9|oh_c*}]
+    set rf_snd_launch [get_registers -nowarn {*|sound:g_snd.u_snd|capcnt0* *|sound:g_snd.u_snd|capcnt1*}]
+    set rf_snd_reg [get_registers -nowarn {*|sound:g_snd.u_snd|st.S_REG*}]
+    set n_a9_from [get_collection_size $rf_a9_launch]
+    set n_a9_to [get_collection_size $rf_a9_c]
+    set n_snd_from [get_collection_size $rf_snd_launch]
+    set n_snd_to [get_collection_size $rf_snd_reg]
+    # SOUND=0 dev cards build no sound unit at all: its half of the guide is skipped only then (no register of
+    # g_snd.u_snd exists); with the unit present a renamed or pruned cone still stops the fit
+    set snd_built [expr {[get_collection_size [get_registers -nowarn {*|sound:g_snd.u_snd|*}]] > 0}]
+    if {$n_a9_from < 10 || $n_a9_to < 3 || ($snd_built && ($n_snd_from < 4 || $n_snd_to < 1))} {
+      error "GX RF chip tail paths: ARM9 $n_a9_from/$n_a9_to, sound $n_snd_from/$n_snd_to"
+    }
+    set rf_tail_max [expr {[get_clock_info -period [get_clocks $clk_sys]] - 0.45}]
+    set_max_delay -from $rf_a9_launch -to $rf_a9_c $rf_tail_max
+    if {$snd_built} {
+      set_max_delay -from $rf_snd_launch -to $rf_snd_reg $rf_tail_max
+    }
+    post_message -type info "GX RF chip fitter paths: ARM9 $n_a9_from/$n_a9_to, sound $n_snd_from/$n_snd_to at $rf_tail_max ns"
+  }
   set t1_ns DS_T1_NS
   if {$t1_ns > 0} {
     set a9 "*|arm9_core:g_a9c.u_core9|"
@@ -493,7 +559,7 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
     # card 3f (#2496 7asR): operand B -> address adder -> the ITCM / DTCM port B address and w_ra
     # RC12c-full #2571 1asR: w_pg -> region match -> d_ok -> stall -> e_live -> mq_acch -0.178 (routes across the chip)
     set t1_to [get_registers -nowarn [list "${a9}q_w\[*" "${a9}q_cls\[*" "${a9}e_bw\[*" "${a9}w_wd\[*" "${a9}m_res\[*" \
-      "${a9}cpsr_s\[*" "${a9}m_wd\[*" "${m9}w_pg\[*" "${m9}w_addr\[*" "${m9}f_tm" "${m9}f_tm~*" \
+      "${a9}cpsr_s\[*" "${a9}m_wd\[*" "${a9}m_da\[*" "${m9}w_pg\[*" "${m9}w_addr\[*" "${m9}f_tm" "${m9}f_tm~*" \
       "${m9}w_ra\[*" "${m9}arm9_ram:u_itcm|*~portb_address_reg*" "${m9}arm9_ram:u_dtcm|*~portb_address_reg*" \
       "${a9}mq_acch\[*" "${a9}q_hpc\[*" "${a9}q_kind\[*" "${a9}q_hw\[*" "*|gpu2d_bg:u_bg|s4.kb\[*"]]
     # RC12f #2580 1asR: w_pg -> region match -> stall -> pop -> the queue's load enable -> q_hpc / q_kind (-0.272,
@@ -516,8 +582,12 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
   # the pump clock): RC12c-full #2572 1asR -0.047 / #2573 7asR -0.025 ns at the fast 0C corner (#2570 +0.011, #2571
   # +0.053 before). The RAM's clock tap is later than the flop's; asking the router for 0.2 ns makes it pad the hop.
   # quartus_sta keeps the plain hold check (receipt unchanged)
-  set h1_fr [get_registers -nowarn "*|nds_g3d_cache2:*|*g_pump.g_w*bwd*"]
-  set h1_to [get_registers -nowarn "*|nds_g3d_cache2:*|gpu3d_tdp2c:g_pump.g_w*|*~portb_datain_reg*"]
+  set h1_fr [get_registers -nowarn [list \
+      "*|nds_g3d_cache2:*|*g_pump.g_w*bwd*" \
+      "*|nds_g3d_cache2:*|*g_pump.g_pack2.write_data*"]]
+  set h1_to [get_registers -nowarn [list \
+      "*|nds_g3d_cache2:*|gpu3d_tdp2c:g_pump.g_w*|*~portb_datain_reg*" \
+      "*|nds_g3d_cache2:*|gpu3d_tdp2c_be2:g_pump.g_pack2.u_m|*~portb_datain_reg*"]]
   if {[get_collection_size $h1_fr] > 0 && [get_collection_size $h1_to] > 0} {
     set_min_delay -from $h1_fr -to $h1_to 0.2
   }
@@ -536,15 +606,39 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
     set_min_delay -from $h2_fr -to $h2_to 0.2
   }
   post_message -type info "H2 fitter hold margin: [get_collection_size $h2_fr] -> [get_collection_size $h2_to] sound run RAM write registers at 0.2 ns"
+  # H3: the raster's next-span flag sd_nx.zlt -> its multiplier's input (Mult24) hold -0.032 ns at #3785 9asR (v45j-famt)
+  set h3_fr [get_registers -nowarn "*|gpu3d_raster:u_raster|sd_nx.zlt*"]
+  set h3_to [get_keepers -nowarn "*|gpu3d_raster:u_raster|Mult24*"]
+  if {[get_collection_size $h3_fr] > 0 && [get_collection_size $h3_to] > 0} {
+    set_min_delay -from $h3_fr -to $h3_to 0.2
+  }
+  post_message -type info "H3 fitter hold margin: [get_collection_size $h3_fr] -> [get_collection_size $h3_to] raster zlt -> Mult24 at 0.2 ns"
   # T5: nds_psram's request toggle, one register pair only: req_t (clk_sys) -> req_seen (clk_mem), a timed one-clk_mem
   # path between the related clocks (no synchroniser: the mem side compares req_t at once), at 4.5 ns for the fitter
-  # against the 4.973 ns relation (rel15-lspill #2778 7asR -0.037 ns; the chronic crossing #639 / #1368)
+  # against the 4.973 ns relation (rel15-lspill #2778 7asR -0.037 ns; the chronic crossing #639 / #1368);
+  # 4.3 ns since #3414 1asR (card v10) missed by 0.071 ns at 4.5
   set t5_fr [get_registers -nowarn "*|nds_psram:psram|req_t"]
   set t5_to [get_registers -nowarn "*|nds_psram:psram|req_seen"]
   if {[get_collection_size $t5_fr] > 0 && [get_collection_size $t5_to] > 0} {
-    set_max_delay -from $t5_fr -to $t5_to 4.5
+    set_max_delay -from $t5_fr -to $t5_to 4.3
   }
-  post_message -type info "T5 fitter overconstraint: [get_collection_size $t5_fr] -> [get_collection_size $t5_to] psram request toggle at 4.5 ns"
+  post_message -type info "T5 fitter overconstraint: [get_collection_size $t5_fr] -> [get_collection_size $t5_to] psram request toggle at 4.3 ns"
+  # T6: the SDRAM xports' request toggles, the same kind of pair as T5: req_t (clk_sys) -> req_s (clk_mem), sampled by
+  # one flop, a timed one-clk_mem path between the related clocks; card v24 #3493 13asR missed x_sr's by 0.082 ns
+  set t6_fr [get_registers -nowarn "*|nds_sdram_xport:*|req_t"]
+  set t6_to [get_registers -nowarn "*|nds_sdram_xport:*|req_s"]
+  if {[get_collection_size $t6_fr] > 0 && [get_collection_size $t6_to] > 0} {
+    set_max_delay -from $t6_fr -to $t6_to 4.3
+  }
+  post_message -type info "T6 fitter overconstraint: [get_collection_size $t6_fr] -> [get_collection_size $t6_to] sdram xport request toggles at 4.3 ns"
+  # #3265: the return toggle misses fast cold hold at busy and its fitter duplicate.
+  # Keep the related-clock check in quartus_sta and give these endpoints routing margin.
+  set psram_done [get_registers -nowarn {*|nds_psram:psram|done_t}]
+  set psram_busy [get_registers -nowarn {*|nds_psram:psram|busy*}]
+  if {[get_collection_size $psram_done] > 0 && [get_collection_size $psram_busy] > 0} {
+    set_min_delay -from $psram_done -to $psram_busy 0.2
+  }
+  post_message -type info "Fitter PSRAM return hold margin: [get_collection_size $psram_done] -> [get_collection_size $psram_busy] at 0.2 ns"
   # T6: the palette cache's pump half-buffer (clk_2x) -> its read address r_a (clk_sys), a half-cycle path at 7.459 ns,
   # at 7.1 ns for the fitter (rel15f #2779 7asR -0.045 ns, 6 endpoints); point to point only
   set t6_fr [get_registers -nowarn "*|nds_g3d_cache2:g_c2.u_pc|nds_lcache:*|g_pump.hb\[*"]
@@ -560,6 +654,275 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
     set_min_delay -from $h3_fr -to $h3_to 0.2
   }
   post_message -type info "H3 fitter hold margin: [get_collection_size $h3_fr] -> [get_collection_size $h3_to] raster tg -> p1_ix at 0.2 ns"
+  # 16e134e79, #3007: the cartridge's synchronous address crossing has one hold miss.
+  set cart_fr [get_registers -nowarn "*|nds_cart:u_cart|raddr\[*"]
+  set cart_to [get_registers -nowarn "*|nds_x2b:x_cart|c_addr\[*"]
+  # #3384 3asR (the 055i cut card v4): the duplicated launches of bits 27, 26 and 15 miss hold by up to -0.631 ns at
+  # 0.8 ns; give every bit the 1.45 ns that bit 13 already has.
+  if {[get_collection_size $cart_fr] > 0 && [get_collection_size $cart_to] > 0} {
+    set_min_delay -from $cart_fr -to $cart_to 1.45
+  }
+  post_message -type info "Fitter cart hold margin: [get_collection_size $cart_fr] -> [get_collection_size $cart_to] at 1.45 ns"
+  # #3278: the duplicated bit-13 launch still reaches the cart bus too early.
+  # Keep the existing bus margin and target both copies of this bit in the fitter.
+  set cart_a13_fr [get_registers -nowarn {*|nds_cart:u_cart|raddr[13]*}]
+  set cart_a13_to [get_registers -nowarn {*|nds_x2b:x_cart|c_addr[13]*}]
+  if {[get_collection_size $cart_a13_fr] > 0 && [get_collection_size $cart_a13_to] > 0} {
+    set_min_delay -from $cart_a13_fr -to $cart_a13_to 1.45
+  }
+  post_message -type info "Fitter cart address bit 13 hold margin: [get_collection_size $cart_a13_fr] -> [get_collection_size $cart_a13_to] at 1.45 ns"
+  # #3006: P17 stalls drive the early-depth collision register.
+  set ed_to [get_registers -nowarn "*|gpu3d_raster:u_raster|g_ed.ed_col*"]
+  if {[get_collection_size $ed_to] > 0} {
+    set ed_max [expr {[get_clock_info -period [get_clocks $clk_sys]] - 0.4}]
+    set_max_delay -from [get_clocks $clk_sys] -to $ed_to $ed_max
+  }
+  post_message -type info "Fitter early-depth collision margin: [get_collection_size $ed_to] registers"
+  # #3014 has one remaining VRAM read-line collision endpoint.
+  set rb_to [get_registers -nowarn "*|nds_vram:u_vram|rb_col*"]
+  if {[get_collection_size $rb_to] > 0} {
+    set rb_max [expr {[get_clock_info -period [get_clocks $clk_sys]] - 0.45}]
+    set_max_delay -from [get_clocks $clk_sys] -to $rb_to $rb_max
+  }
+  post_message -type info "Fitter VRAM collision margin: [get_collection_size $rb_to] registers"
+  # #3026: timer-select through visit arithmetic to the MLAB's write data.
+  # Sign-off keeps the complete same-clock path.
+  set timer_fr [get_registers -nowarn "*|nds_fabric:u_fab|io_tmr*"]
+  set timer_to [get_registers -nowarn "*|sys_timers:u_tmr|*~OBSERVABLEPORTADATAINREGOUT*"]
+  if {[get_collection_size $timer_fr] > 0 && [get_collection_size $timer_to] > 0} {
+    set timer_max [expr {[get_clock_info -period [get_clocks $clk_sys]] - 0.8}]
+    set_max_delay -from $timer_fr -to $timer_to $timer_max
+  }
+  post_message -type info "Fitter timer visit margin: [get_collection_size $timer_fr] -> [get_collection_size $timer_to] registers"
+
+  # #3276: the raster and SDRAM paths pass. Guide the displaced setup paths
+  # by their actual launch and latch families, using the unchanged STA checks.
+  set period_sys [get_clock_info -period [get_clocks $clk_sys]]
+  # #3322: the registered ARM7 register-file selectors reach sho[11] late.
+  # Guide that whole same-clock shifter capture family during place/route.
+  set a7_src [get_registers -nowarn {*|arm7_ds:g_a7ds.u_a7|rd_q* *|arm7_ds:g_a7ds.u_a7|rs_q* *|arm7_ds:g_a7ds.u_a7|br_q* *|arm7_ds:g_a7ds.u_a7|ra_rm[*] *|arm7_ds:g_a7ds.u_a7|ra_rs[*] *|arm7_ds:g_a7ds.u_a7|ra_rd[*] *|arm7_ds:g_a7ds.u_a7|ra_br[*]}]
+  set a7_dst [get_registers -nowarn {*|arm7_ds:g_a7ds.u_a7|sho[*]*}]
+  if {[get_collection_size $a7_src] > 0 && [get_collection_size $a7_dst] > 0} {
+    set_max_delay -from $a7_src -to $a7_dst [expr {$period_sys - 0.45}]
+  }
+  post_message -type info "G-B area ARM7 shifter fitter guide: [get_collection_size $a7_src] -> [get_collection_size $a7_dst] at 0.45 ns margin"
+  foreach {label launch latch margin} {
+    fetch  {*|arm9_itag3:g_dense_itag.u_itag|*~portb*}
+           {*|arm9_core:g_a9c.u_core9|q_w*} 2.15
+    issue  {*|arm9_mem:u_mem9|w_pg*}
+           {*|arm9_core:g_a9c.u_core9|*pcv* *|arm9_core:g_a9c.u_core9|*spsr_m*~OBSERVABLEPORTADATAINREGOUT*} 0.65
+    front  {*|gpu3d_gxfront:u_front|st_a*}
+           {*|gpu3d_gxfront:u_front|busy* *|gpu3d_gxfront:u_front|st_a*} 0.90
+    fifo   {*|gpu3d_gxfront:u_front|gpu3d_ram:g_spill.u_ent|*~PORT_B_WRITE_ENABLE_REG}
+           {*|gpu3d_gxrom_up2d:g_romdp.g_p2.u_rom|*~porta_address_reg*} 0.65
+    fabric {*|nds_fabric:u_fab|addr*}
+           {*|nds_fabric:u_fab|rdata*} 0.45
+    store  {*|nds_g3d_ring:g_ring.u_ringx|wdone*}
+           {*|nds_g3d_store:g_ext.u_store|fst.F_*} 0.45
+  } {
+    set src [get_registers -nowarn $launch]
+    set dst [get_registers -nowarn $latch]
+    set from_n [get_collection_size $src]
+    set to_n [get_collection_size $dst]
+    if {$from_n > 0 && $to_n > 0} {
+      set_max_delay -from $src -to $dst [expr {$period_sys - $margin}]
+    }
+    post_message -type info "Raster/SDRAM card fitter setup $label: $from_n -> $to_n, margin $margin ns"
+  }
+  set a7_tag_in [get_registers -nowarn {*|nds_arm7_port:g_a7c.u_p7|cki_a*}]
+  set a7_tag_hit [get_registers -nowarn {*|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_itag|g_pump.hm*}]
+  if {[get_collection_size $a7_tag_in] > 0 && [get_collection_size $a7_tag_hit] > 0} {
+    set_min_delay -from $a7_tag_in -to $a7_tag_hit 0.60
+  }
+  post_message -type info "Raster/SDRAM card fitter ARM7 I-tag hold: [get_collection_size $a7_tag_in] -> [get_collection_size $a7_tag_hit] at 0.60 ns"
+  # (#3432's D-tag hold margin, ckd_a -> u_dtag hm 0.60 ns, was dropped after #3436 / #3441 / #3446: with it the fitter
+  # slowed hm's inputs and the D-tag RAM -> hm setup missed at three seeds; the setup guide below stays.)
+  # #3436 9asR (card v13): with the hold margins above, the D-tag's pumped RAM -> its hit match missed setup by 0.246 ns
+  # (one clk_2x period, an M10K launch with ~-1.3 ns skew). Give both tags' RAM -> hm a fitter-only setup margin too.
+  set a7_pm_ram [get_keepers -nowarn {*|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_dtag|gpu3d_tdp2c:g_pump.u_m|* *|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_itag|gpu3d_tdp2c:g_pump.u_m|*}]
+  set a7_pm_hm [get_registers -nowarn {*|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_dtag|g_pump.hm* *|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_itag|g_pump.hm*}]
+  if {[get_collection_size $a7_pm_ram] > 0 && [get_collection_size $a7_pm_hm] > 0} {
+    set_max_delay -from $a7_pm_ram -to $a7_pm_hm [expr {[get_clock_info -period [get_clocks $clk_2x]] - 0.40}]
+  }
+  post_message -type info "Card v14 fitter ARM7 tag RAM -> hm setup: [get_collection_size $a7_pm_ram] -> [get_collection_size $a7_pm_hm], margin 0.40 ns"
+  # #3517 1asR (card v29 + SD_RLAT): the GX register file pump's phase toggle, sys_phase (clk_sys) -> phase_q (clk_2x),
+  # missed its next-2x-edge setup by 0.209 ns (one LUT; the cells were placed apart). Same fitter-only margin as the
+  # ARM7 tags' pumped RAM -> hm above. #3571 13asR (card v41) missed it by 0.464 ns at that 0.40 ns margin: 0.80.
+  set gx_ph_fr [get_registers -nowarn {*|gpu3d_gxrf:g_rf_pump.u_rf|sys_phase*}]
+  set gx_ph_to [get_registers -nowarn {*|gpu3d_gxrf:g_rf_pump.u_rf|phase_q*}]
+  if {[get_collection_size $gx_ph_fr] > 0 && [get_collection_size $gx_ph_to] > 0} {
+    set_max_delay -from $gx_ph_fr -to $gx_ph_to [expr {[get_clock_info -period [get_clocks $clk_2x]] - 0.80}]
+  }
+  post_message -type info "GX RF pump phase fitter setup: [get_collection_size $gx_ph_fr] -> [get_collection_size $gx_ph_to], margin 0.80 ns"
+
+
+  # #3339 moved the hold miss to other inputs on the same P3 DSP bank.
+  # Keep the bank packed and guide the whole direct P2 numerator slice.
+  set r3_num [get_registers -nowarn {*|gpu3d_raster:u_raster|p2_num[*]*}]
+  set r3_dsp [get_registers -nowarn {*|gpu3d_raster:u_raster|g_drec.r3_m1[*]*}]
+  set r3_from_n [get_collection_size $r3_num]
+  set r3_to_n [get_collection_size $r3_dsp]
+  if {$r3_from_n && $r3_to_n} {
+    set_min_delay -from $r3_num -to $r3_dsp 0.65
+  }
+  post_message -type info "Raster P3 bank fitter hold: $r3_from_n -> $r3_to_n at 0.65 ns"
+
+  # #3346 seed 3asR: the edge slope/base snapshot to the P12 left/right
+  # bounds misses same-clock hold at two fast-cold endpoints. Guide the
+  # full family in the fitter; sign-off uses the original hold requirement.
+  set p12_bounds_from [get_registers -nowarn {*|gpu3d_raster:u_raster|sd_nx.abase* *|gpu3d_raster:u_raster|sd_nx.ad*}]
+  set p12_bounds_to [get_registers -nowarn {*|gpu3d_raster:u_raster|p12_left* *|gpu3d_raster:u_raster|p12_right*}]
+  set p12_bounds_from_n [get_collection_size $p12_bounds_from]
+  set p12_bounds_to_n [get_collection_size $p12_bounds_to]
+  if {$p12_bounds_from_n && $p12_bounds_to_n} {
+    set_min_delay -from $p12_bounds_from -to $p12_bounds_to 0.20
+  }
+  post_message -type info "Raster P12 bounds fitter hold: $p12_bounds_from_n -> $p12_bounds_to_n at 0.20 ns"
+
+  # #3347 seed 3asR: the ARM9 memory state to the queue access field
+  # leaves one setup endpoint. Apply extra fitter margin to this family.
+  set a9_mq_state [get_registers -nowarn "*|arm9_mem:u_mem9|st\[*\]*"]
+  set a9_mq_access [get_registers -nowarn "*|arm9_core:g_a9c.u_core9|mq_acc\[*\]*"]
+  set a9_mq_state_n [get_collection_size $a9_mq_state]
+  set a9_mq_access_n [get_collection_size $a9_mq_access]
+  set a9_mq_max [expr {[get_clock_info -period [get_clocks $clk_sys]] - 0.35}]
+  if {$a9_mq_state_n && $a9_mq_access_n} {
+    set_max_delay -from $a9_mq_state -to $a9_mq_access $a9_mq_max
+  }
+  post_message -type info "ARM9 queue access fitter setup: $a9_mq_state_n -> $a9_mq_access_n at $a9_mq_max ns"
+
+  # #3357 5asR / #3364 3asR (055i on 71cdf4e0f): CPSR to the shifter's flag select (cpsr_s -> e_shc.fasr,
+  # -0.096 ns) and the DTCM mask to the Thumb BL state (dtcm_mask -> bl_v, -0.467 ns); #3356 9asR (diag055b) adds the
+  # write address to the coprocessor field (w_addr -> m_cop, -0.072 ns) and the memory state loop (st -> st, -0.078 ns).
+  # Fitter-only margin; sign-off unchanged. (A q_cls / mcl -> oh_b guide was dropped after #3374 3asR: with it the
+  # I-tag -> q_cls fetch cone failed at -1.270 ns, q_cls being pulled out of the bound ARM9 fetch region.)
+  foreach {label launch latch margin} {
+    a9_fasr {*|arm9_core:g_a9c.u_core9|cpsr_s[*]*}
+            {*|arm9_core:g_a9c.u_core9|e_shc.fasr*} 0.45
+    a9_blv  {*|arm9_mem:u_mem9|dtcm_mask[*]*}
+            {*|arm9_core:g_a9c.u_core9|bl_v*} 0.45
+    a9_mcop {*|arm9_mem:u_mem9|w_addr[*]*}
+            {*|arm9_core:g_a9c.u_core9|m_cop[*]*} 0.45
+    a9_st   {*|arm9_mem:u_mem9|st[*]*}
+            {*|arm9_mem:u_mem9|st[*]*} 0.35
+  } {
+    set src [get_registers -nowarn $launch]
+    set dst [get_registers -nowarn $latch]
+    set from_n [get_collection_size $src]
+    set to_n [get_collection_size $dst]
+    if {$from_n > 0 && $to_n > 0} {
+      set_max_delay -from $src -to $dst [expr {$period_sys - $margin}]
+    }
+    post_message -type info "ARM9 card fitter setup $label: $from_n -> $to_n, margin $margin ns"
+  }
+  # #3374 3asR (the 055i cut card): the PSRAM chip sequencer's latency counter to its idle state and read-data
+  # capture on clk_mem (latency_counter -> g_chip[].st_none / r_data, -0.571 ns, 8 paths). Fitter-only margin.
+  set pq_lat [get_registers -nowarn {*|nds_pq_psram2:chips|latency_counter[*]*}]
+  set pq_st [get_registers -nowarn {*|nds_pq_psram2:chips|g_chip[*].st_none* *|nds_pq_psram2:chips|g_chip[*].r_data*}]
+  set pq_lat_n [get_collection_size $pq_lat]
+  set pq_st_n [get_collection_size $pq_st]
+  if {$pq_lat_n && $pq_st_n} {
+    set_max_delay -from $pq_lat -to $pq_st [expr {[get_clock_info -period [get_clocks $clk_mem]] - 0.45}]
+  }
+  post_message -type info "PSRAM latency fitter setup: $pq_lat_n -> $pq_st_n, margin 0.45 ns"
+  # #3483 9asR (card v22): the raster's linear-weight zero test, dword RAM q / dt_ix10 -> p11_lf0 (-0.060 ns): r_lf0.
+  # #3495 1asR (card v24): sd_nx.alt -> p12_left (-0.015 ns): r_nxl; #3493 13asR: p21_sh -> p22_sh (-0.070 ns): r_p22.
+  # #3503 1asR (card v26): sd_late2.texparam -> p21_sh missed by 0.376 ns at r_txsh's 0.45 ns margin: 0.70.
+  # #3687 13asR (v44b + RHW): the raster's p17_ntex -> pp_pal_addr (-0.570 ns, 15 paths): r_p17.
+  # #3785 9asR (v45j-famt): the edge unit's ho_valid -> the front's vertex-y RAM u_vys port-B address (-0.241 ns): r_vys.
+  # #3780 9asR (v45i): rfm1 -> the ITCM RAM's inputs (-0.147 ns): a9_wa latches u_itcm too.
+  # #3778 9asR (v45h): the ARM9 register file RAM rfm1 -> cpsr_s (-0.168 ns): a9_wa latches cpsr_s too.
+  # gx_fifo / gx_pcd / gx_pf: the dev line's GX entry RAM, control store rd1 and FIFO-model guides (#3759, #3762, #3765;
+  # the old 'fifo' guide matched 0 -> 0). #3777 9asR (v45g): the ARM9 cpsr_s -> mcl (-0.614 ns): a9_mcl.
+  # #3845 5asR (NDSPlay057t batch 1): the ARM9 fetch PC q_hpc -> its adder -> kconst (-0.540 ns, 13 ns of routing): a9_kc.
+  # #3712 13asR / #3731 5asR (NDSPlay057c): the polygon unit's pl / pi -> MS's control store rd0 address and pcq (-0.534 /
+  # -0.470 ns): gx_pu. #3733 11asR: the ARM7 fetch cache's data RAM u_ic -> arm7_ds d_ins (-0.557 ns, an M10K launch): a7_ic.
+  # #3740 9asR (v45e) / #3724 13asR (v45d): arm9_mem's D-tag RAM and mr_cut -> arm9_core's mq_a / mq_b (-0.122 / -0.882 ns): a9_mq.
+  # #3741 3asR (v45e): sd_late2.attr -> p21_sh's alpha (-1.122 ns); r_txsh's launch was sd_late2.texparam, now the one flag
+  # sd_late2_tx: r_txsh launches from sd_late2_tx, sd_late2.attr and p20_sv too (#3743 NDSDevToon: p20_sv -> p21_sh -1.582 ns).
+  # #3739 13asR (v45e): the ARM9 register file's RAM rfm1 -> arm9_mem w_addr (-0.982 ns, an M10K launch): a9_wa.
+  # #3509 1asR (card v27): the fabric's write data -> the GX register write's pre-stage, wdata -> g_wpre (-0.145 ns): f_wpre.
+  # #3532 13asR (card v32): the OAM RAM -> the OBJ entry's end x, e_end -> o_xend (-0.086 ns, an M10K launch): o_xend.
+  # #3535 13asR (card v33): the GX spill's used count -> the light unit's count, g_spill.ul -> cnt (-0.284 ns): gx_spl.
+  # #3569 9asR (card v40): the fabric's address -> the display register RAM u_pr's write enable (-0.680 ns): f_prwe.
+  # #3582 9asR (card v42 no sound): the beat store's pending W2 write pw2 -> the split's job end -> its group ring's
+  # read pointer pqr (-0.695 ns, 15.4 ns data): gx_pqr. #3582 / #3583: MS's control store, rd1 -> rs's address
+  # #3683 1asR (v44b): the engine's accumulator acc -> R (-0.776 ns): gx_acc.
+  # #3674 9asR (v44): the GX front's packer word pk_w -> the NAR RAM's data in (-0.715 ns): gx_pkw.
+  # (-0.666 / -0.206 ns, M10K to M10K): p3m_rs. In the fitter a RAM port's registers are ~porta* / ~portb* (STA's
+  # ~PORT_A_WRITE_ENABLE_REG matched nothing at #3592: 0 -> 18)
+  # #3399 13asR (card v8): the ARM7 2-way fetch hit path, I-tag pumped RAM -> hit way (ihw) -> way select (iq) ->
+  # Thumb expansion -> arm7_ds d_ins (-0.988 ns, 14 paths; an M10K launch, ~-1.24 ns skew). #3403 7asR: the light unit's
+  # count/write strobe -> gxeng rf_wd -> vector lane 1's write data (-0.175 ns, 82 % routing). Fitter-only margin.
+  foreach {label launch latch margin} {
+    a7_ihit {*|nds_arm7_port:g_a7c.u_p7|nds_lcache:u_itag|*}
+            {*|arm7_ds:g_a7ds.u_a7|d_ins[*]*} 1.00
+    gx_lwd  {*|gpu3d_gxlight:g_lu.u_light|cnt[*]*}
+            {*|gpu3d_gxeng:u_eng|gpu3d_lram:g_vx.g_lane[*].u_vm|*} 0.45
+    g2d_mb  {*|gpu2d:u_gpu2d|wst.dispcnt[*]*}
+            {*|gpu2d_bg:u_bg|s6.rgb[*]*} 0.45
+    r_txsh  {*|gpu3d_raster:u_raster|sd_late2.texparam[*]* *|nds_gpu3d:g_3d.u_gpu3d|r_dispcnt[*]* *|gpu3d_raster:u_raster|sd_late2_tx* *|gpu3d_raster:u_raster|sd_late2.attr[*]* *|gpu3d_raster:u_raster|p20_sv[*]*}
+            {*|gpu3d_raster:u_raster|p21_sh[*]*} 0.70
+    fu_kb   {*|gpu3d_gxfu:g_fu.u_fu|bw[*]*}
+            {*|gpu3d_gxfu:g_fu.u_fu|kb[*]*} 0.45
+    r_lf0   {*|gpu3d_raster:u_raster|gpu3d_dword:g_dram.u_dram|* *|gpu3d_raster:u_raster|dt_ix10[*]*}
+            {*|gpu3d_raster:u_raster|p11_lf0*} 0.45
+    r_p17   {*|gpu3d_raster:u_raster|p17_ntex*}
+            {*|gpu3d_raster:u_raster|pp_pal_addr[*]*} 0.70
+    r_nxl   {*|gpu3d_raster:u_raster|sd_nx.alt[*]*}
+            {*|gpu3d_raster:u_raster|p12_left[*]*} 0.45
+    r_p22   {*|gpu3d_raster:u_raster|p21_sh[*]*}
+            {*|gpu3d_raster:u_raster|p22_sh[*]*} 0.45
+    f_wpre  {*|nds_fabric:u_fab|wdata[*]*}
+            {*|nds_gpu3d:g_3d.u_gpu3d|g_wpre[*]*} 0.45
+    o_xend  {*|gpu2d:u_gpu2d|gpu2d_ram_be:u_oam_lo|* *|gpu2d:u_gpu2d|gpu2d_ram_be:u_oam_hi|*}
+            {*|gpu2d_obj:u_obj|o_xend[*]*} 0.45
+    gx_spl  {*|gpu3d_gxfront:u_front|g_spill.ul[*]*}
+            {*|gpu3d_gxlight:g_lu.u_light|cnt[*]*} 0.45
+    f_prwe  {*|nds_fabric:u_fab|addr[*]*}
+            {*|nds_disp:u_disp|nds_disp_ram:u_pr|*} 0.45
+    gx_lfu  {*|gpu3d_gxlight:g_lu.u_light|wn[*]* *|gpu3d_gxlight:g_lu.u_light|cnt[*]*}
+            {*|gpu3d_gxfu:g_fu.u_fu|vp0[*]* *|gpu3d_gxfu:g_fu.u_fu|la[*]*} 0.45
+    gx_pqr  {*|gpu3d_gxfu:g_fu.u_fu|pw*}
+            {*|gpu3d_gxeng:u_eng|g_pu.pqr[*]* *|gpu3d_gxeng:u_eng|g_pu.rn[*]*} 0.70
+    gx_acc  {*|gpu3d_gxeng:u_eng|acc[*]*}
+            {*|gpu3d_gxeng:u_eng|R[*]*} 0.70
+    gx_pkw  {*|gpu3d_gxfront:u_front|pk_w[*]*}
+            {*|gpu3d_gxfront:u_front|gpu3d_ram:g_narc.u_nar|*~porta_datain_reg*} 0.70
+    p3m_rs  {*|gpu3d_gxrom_up3md:g_romdp.g_p3m.u_rom|*rd1*~porta*}
+            {*|gpu3d_gxrom_up3md:g_romdp.g_p3m.u_rom|*rs*~porta_address_reg*} 0.80
+    r_vys   {*|gpu3d_edge:u_edge|ho_valid*}
+            {*|gpu3d_front:u_front|gpu3d_ram:g_vysm.u_vys|*~portb_address_reg*} 0.70
+    gx_fifo {*|gpu3d_gxfront:u_front|gpu3d_ram*:g_*.u_ent|*~portb*}
+            {*|gpu3d_gxrom_up*d:g_romdp.*|*~porta_address_reg*} 0.80
+    gx_pcd  {*|gpu3d_gxrom_up3m*d:g_romdp.*|*rd1*~porta*}
+            {*|gpu3d_gxeng:u_eng|g_sp.pc_d*} 0.70
+    gx_pf   {*|gpu3d_gxfront:u_front|p[*]* *|gpu3d_gxfront:u_front|f[*]*}
+            {*|gpu3d_gxfront:u_front|f[*]* *|gpu3d_gxfront:u_front|p[*]*} 0.70
+    a9_mcl  {*|arm9_core:g_a9c.u_core9|cpsr_s[*]*}
+            {*|arm9_core:g_a9c.u_core9|mcl[*]*} 0.70
+    a9_kc   {*|arm9_core:g_a9c.u_core9|q_hpc[*]*}
+            {*|arm9_core:g_a9c.u_core9|kconst[*]*} 0.70
+    gx_pu   {*|gpu3d_gxeng:u_eng|g_pu.pl[*]* *|gpu3d_gxeng:u_eng|pi[*]*}
+            {*|gpu3d_gxrom_up3md:g_romdp.g_p3m.u_rom|*rd0*~porta_address_reg* *|gpu3d_gxeng:u_eng|g_pu.pcq*} 0.70
+    a7_ic   {*|nds_arm7_port:g_a7c.u_p7|nds_tdp40:g_ic4.g_w[*].u_ic|*}
+            {*|arm7_ds:g_a7ds.u_a7|d_ins[*]*} 1.00
+    a9_mq   {*|arm9_mem:u_mem9|arm9_ram:u_dtag|* *|arm9_mem:u_mem9|mr_cut*}
+            {*|arm9_core:g_a9c.u_core9|mq_a[*]* *|arm9_core:g_a9c.u_core9|mq_b[*]*} 0.70
+    a9_wa   {*|arm9_core:g_a9c.u_core9|*g_rfk.rfm*}
+            {*|arm9_mem:u_mem9|w_addr[*]* *|arm9_core:g_a9c.u_core9|cpsr_s[*]* *|arm9_mem:u_mem9|arm9_ram:u_itcm|*} 0.70
+  } {
+    set src [get_keepers -nowarn $launch]
+    set dst [get_keepers -nowarn $latch]
+    set from_n [get_collection_size $src]
+    set to_n [get_collection_size $dst]
+    if {$from_n > 0 && $to_n > 0} {
+      set_max_delay -from $src -to $dst [expr {$period_sys - $margin}]
+    }
+    post_message -type info "Card v9 fitter setup $label: $from_n -> $to_n, margin $margin ns"
+  }
+
+
 }
 
 SDC

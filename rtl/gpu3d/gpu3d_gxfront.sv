@@ -119,8 +119,10 @@ module gpu3d_gxfront #(
 
     // GX cheap timing (CHEAP): cycles per entry by key = command * 2 + (ExecParamCount is 0 after the entry),
     // tools/melonds-census/gx-cheap-table-full.txt (gx-cheap-table.txt, the census average, every other key 1),
-    // plus the DS's costs of commands the census never saw (hwref run 3, ds-rules "GX command costs"):
-    // POS_TEST 1 + 6 (DS 7.1), VEC_TEST 5 (DS 5.3), MTX_MULT_4x4 by matrix mode and the NORMAL pipeline (below).
+    // plus the NORMAL pipeline (below). MTX_MULT_4x4, POS_TEST and VEC_TEST, which the census never saw, cost 1 an
+    // entry (16, 2 and 1): R206's DS costs (hwref run 3: 34.5 / 35.0 / 65.4 / 33.0 by matrix mode, 7.1, 5.3) were
+    // dropped in the playability-first relax (docs/plan-next.md section 18; no game evidence, and the traced games
+    // send no tests). DS-visible: GX busy after these commands ends 16-49, 5 and 4 system cycles early.
     // The entry RAM keeps an index into the 16 distinct costs (cheap_idx) and a +7 bit, and the head reads the
     // cost back (cheap_val)
     function automatic [3:0] cheap_idx(input [8:0] key);
@@ -153,9 +155,9 @@ module gpu3d_gxfront #(
             9'd131: cheap_idx = 4'd4;
             9'd161: cheap_idx = 4'd15;
             9'd225: cheap_idx = 4'd14;
-            9'd49:  cheap_idx = 4'd8;      // MTX_MULT_4x4 (modes 0/1; 2 and 3 at the write)
-            9'd227: cheap_idx = 4'd5;      // POS_TEST
-            9'd229: cheap_idx = 4'd4;      // VEC_TEST
+`ifdef GXFRONT_R206_MUT
+            9'd229: cheap_idx = 4'd4;      // (mutant: VEC_TEST's DS cost back)
+`endif
             default: cheap_idx = 4'd0;
         endcase
     endfunction
@@ -222,11 +224,11 @@ module gpu3d_gxfront #(
     // ------------------------------------------------------------------
     // staging: one bus write -> up to four entries (WriteToGXFIFO)
     // ------------------------------------------------------------------
-    logic [2:0]  pk_nc;                // NumCommands
     // CurCommand as a byte pointer into the word as accepted (docs/gx-area-map.md a2): pk_w the packed word, pk_p
     // its current command's byte (0..3; 4 past the word). melonDS's CurCommand is pk_w >> 8 pk_p; nothing shifts
     logic [31:0] pk_w;
     logic [2:0]  pk_p;
+    wire         pk_empty = pk_p[2];
     // a word's byte k (0 past the word), and the first non-zero byte after byte p (4: none)
     function automatic [7:0] byt(input [31:0] w, input [2:0] k);
         byt = k[2] ? 8'h00 : w[8 * k[1:0] +: 8];
@@ -237,7 +239,14 @@ module gpu3d_gxfront #(
     endfunction
     logic [5:0]  pk_pc, pk_tp;         // ParamCount, TotalParams
     logic [2:0]  st_n, st_w, st_a;     // staged, written to RAM, counted
-    logic [7:0]  st_cmd [4];
+    logic [2:0]  st_byte;
+    logic        st_direct;
+    logic [6:0]  st_direct_cmd;
+    logic        st_first_test;
+    wire  [7:0]  st_opcode = st_direct ? {1'b0, st_direct_cmd} : byt(pk_w, st_byte);
+    function automatic logic test_opcode(input [7:0] c);
+        test_opcode = c == 8'h70 || c == 8'h71 || c == 8'h72;
+    endfunction
     // all entries of one write carry its word: wr_data, held by the writer until the write completes (st_done;
     // nds_gpu3d's g_wdata, tb_geom) — sim check below
     wire  [31:0] st_param = wr_data;
@@ -262,34 +271,37 @@ module gpu3d_gxfront #(
     wire  [5:0]  w_tp   = PRE ? wr_pre[9:4] : nparams(w_c);
     wire         w_zero = PRE ? wr_pre[3] : wr_data == 32'd0;   // emits one NOP
     // a packed word whose first command takes parameters stages nothing
-    wire         w_none = w_pack && pk_nc == 3'd0 && (PRE ? wr_pre[19] : !w_zero && w_tp != 6'd0);
+    wire         w_none = w_pack && pk_empty && (PRE ? wr_pre[19] : !w_zero && w_tp != 6'd0);
     // the step: emit the current command, then (its parameters in) move past
     // it and the zero bytes after it; the step ends where parameters are due
     logic [31:0] s_w;                  // the step's word and command byte (s_cur = s_w >> 8 s_p)
     logic [2:0]  s_p;
-    logic [2:0]  s_nc;
     logic [5:0]  s_pc, s_tp;
     always_comb begin
         if (!act) begin                // the accepted word itself
-            s_w   = pk_nc == 3'd0 ? wr_data : pk_w;
-            s_p   = pk_nc == 3'd0 ? w_z : pk_p;
-            s_nc  = pk_nc == 3'd0 ? 3'd4 - w_z : pk_nc;
-            s_pc  = pk_nc == 3'd0 ? 6'd0 : pk_pc + 6'd1;
-            s_tp  = pk_nc == 3'd0 ? w_tp : pk_tp;
+            s_w   = pk_empty ? wr_data : pk_w;
+            s_p   = pk_empty ? w_z : pk_p;
+            s_pc  = pk_empty ? 6'd0 : pk_pc + 6'd1;
+            s_tp  = pk_empty ? w_tp : pk_tp;
         end else begin
-            s_w = pk_w; s_p = pk_p; s_nc = pk_nc; s_pc = pk_pc; s_tp = pk_tp;
+            s_w = pk_w; s_p = pk_p; s_pc = pk_pc; s_tp = pk_tp;
         end
     end
-    wire         i_next = s_pc >= s_tp;
+    // i_next (s_pc >= s_tp) from the two compares the step has anyway: a write's unpacking step (act) has s_* = pk_*,
+    // !(pk_pc < pk_tp) (up_end's); a parameter word's (!act, a command left) s_pc = pk_pc + 1, pk_upb's
+    // pk_pc_next >= pk_tp; a new word's s_pc = 0, so w_tp == 0. No compare on the selected operands
+    wire  [5:0]  pk_pc_next = pk_pc + 6'd1;
+    wire         pk_lt   = pk_pc < pk_tp;
+    wire         pk_nxge = pk_pc_next >= pk_tp;
+`ifdef GXFRONT_INEXT_MUT
+    wire         i_next = act ? !pk_lt : pk_empty ? w_tp <= 6'd1 : pk_nxge;   // (mutant: a new word's one-parameter command a step)
+`else
+    wire         i_next = act ? !pk_lt : pk_empty ? w_tp == 6'd0 : pk_nxge;
+`endif
     // a new word's first step comes from wr_pre with PRE
-    wire         i_new  = PRE && !act && pk_nc == 3'd0;
-    // the command after pk_cur's, shared with pk_upb's step below: with PRE, s_* are pk_* except for a new
-    // word (i_new), whose step comes from wr_pre
-    // (the pointer form: pk_nc is 4 - pk_p while commands are left, so the next non-zero byte within pk_nc - 1
-    // bytes is the next non-zero byte of the word, and none means all pk_nc - 1 are zero, as lzb counts)
+    wire         i_new  = PRE && !act && pk_empty;
+    // The same word stays live until the cursor reaches byte 4.
     wire  [2:0]  sh_nx  = nxt(pk_w, pk_p);
-    // (no commands left, pk_nc 0: CurCommand was 0 and lzb's count pk_nc - 1 wraps to 7, which pk_upb's step reads)
-    wire  [2:0]  sh_z   = pk_nc == 3'd0 ? 3'd7 : sh_nx - pk_p - 3'd1;
     wire  [7:0]  sh_c   = byt(pk_w, sh_nx);
     wire  [5:0]  sh_tp  = nparams(sh_c);
 `ifdef GXFRONT_A2_MUT
@@ -297,36 +309,17 @@ module gpu3d_gxfront #(
 `else
     wire  [2:0]  i_nx   = i_new ? w_z + wr_pre[12:10] + 3'd1 : PRE ? sh_nx : nxt(s_w, s_p);
 `endif
-    wire  [2:0]  i_z    = i_nx - s_p - 3'd1;
     wire  [2:0]  i_p    = i_next ? i_nx : s_p;
-    wire  [2:0]  i_nc   = i_next ? s_nc - 3'd1 - i_z : s_nc;
     wire  [5:0]  i_tp   = i_next ? (i_new ? wr_pre[18:13] : PRE ? sh_tp : nparams(byt(s_w, i_nx))) : s_tp;
     wire  [5:0]  i_pc   = i_next ? 6'd0 : s_pc;
     // PRE: up after a parameter word continues the packed word in pk_* (the step of !act with pk_nc != 0),
     // from pk_* a clock earlier: they are written at least two clocks before a following word is taken
     // (the write that wrote them completes first; the next is registered in nds_gpu3d)
     logic        pk_upb, pk_wr;
-    always_ff @(posedge clk) begin
-        logic [5:0] bpc;
-        logic       bnx, bend;
-        logic [2:0] bz, bnc;
-        logic [5:0] btp, bipc;
-        bpc  = pk_pc + 6'd1;
-        bnx  = bpc >= pk_tp;
-        bz   = sh_z;
-        bnc  = bnx ? pk_nc - 3'd1 - bz : pk_nc;
-        btp  = bnx ? sh_tp : pk_tp;
-        bipc = bnx ? 6'd0 : bpc;
-        bend = bnc == 3'd0 || bipc < btp;
-        pk_upb <= !bend;
-    end
-    wire         i_end  = i_nc == 3'd0 || i_pc < i_tp;
-    // i_end of an unpacking step (act: s_* = pk_*), with pk_nc only in the last compare (#626: pk_nc -> up
-    // -0.736 ns through lzb's count). up is set only with commands left, so pk_nc is 1..4 here: the next
-    // command is the first non-zero byte after byte 0 (bz_f; 3: none) if it lies within pk_nc - 1 bytes
-    wire  [2:0]  bz_f   = sh_nx == 3'd4 ? 3'd3 : sh_z;
-    wire  [7:0]  b_nx   = sh_c;
-    wire         up_end = pk_pc < pk_tp || bz_f >= pk_nc - 3'd1 || nparams(b_nx) != 6'd0;
+    always_ff @(posedge clk)
+        pk_upb <= pk_nxge && !pk_empty && sh_nx != 3'd4 && sh_tp == 6'd0;
+    wire         i_end  = i_p == 3'd4 || i_pc < i_tp;
+    wire         up_end = pk_lt || sh_nx == 3'd4 || sh_tp != 6'd0;
     // a FIFO write completes once its entries are counted (as melonDS's
     // synchronous Write32), so a following GXSTAT read sees it
     wire   st_done = act && !up && st_a == st_n && st_w == st_n;
@@ -336,13 +329,16 @@ module gpu3d_gxfront #(
     always_ff @(posedge clk)
         if (!rst && act && up && up_end != i_end) $error("gpu3d_gxfront: up_end %0d != i_end %0d", up_end, i_end);
     always_ff @(posedge clk)
-        if (!rst && PRE && !i_new && (s_w != pk_w || s_p != pk_p || s_nc != pk_nc || s_tp != pk_tp))
+        if (!rst && PRE && !i_new && (s_w != pk_w || s_p != pk_p || s_tp != pk_tp))
             $error("gpu3d_gxfront: the shared next-command step sees s_* != pk_*");
     // a2: CurCommand as the shifted register it was (o_pk), stepped beside the pointer form by the old step's
     // expressions; the pointer form must name the same word and the same step at every clock
     logic [31:0] o_pk;
+    wire  [2:0]  pk_nc = 3'd4 - pk_p;
+    wire  [2:0]  s_nc  = 3'd4 - s_p;
+    wire  [2:0]  i_nc  = 3'd4 - i_p;
     wire  [31:0] o_wc   = wr_data >> {w_z, 3'b000};
-    wire  [31:0] o_sc   = !act ? (pk_nc == 3'd0 ? o_wc : o_pk) : o_pk;
+    wire  [31:0] o_sc   = !act ? (pk_empty ? o_wc : o_pk) : o_pk;
     wire  [2:0]  o_shz  = lzb(o_pk >> 8, pk_nc - 3'd1);
     wire  [31:0] o_shc  = o_pk >> {o_shz + 3'd1, 3'b000};
     wire  [2:0]  o_iz   = i_new ? wr_pre[12:10] : PRE ? o_shz : lzb(o_sc >> 8, s_nc - 3'd1);
@@ -359,18 +355,18 @@ module gpu3d_gxfront #(
         bnc = (pk_pc + 6'd1 >= pk_tp) ? pk_nc - 3'd1 - o_shz : pk_nc;
         o_upb <= !(bnc == 3'd0 || ((pk_pc + 6'd1 >= pk_tp) ? 6'd0 : pk_pc + 6'd1) < ((pk_pc + 6'd1 >= pk_tp) ? nparams(o_shc[7:0]) : pk_tp));
     end
-    wire         o_step = (!act && w_fifo && w_pack && !(pk_nc == 3'd0 && w_zero) && !w_none) || (!(!act && w_fifo) && up);
+    wire         o_step = (!act && w_fifo && w_pack && !(pk_empty && w_zero) && !w_none) || (!(!act && w_fifo) && up);
     always_ff @(posedge clk) begin
         if (rst) o_pk <= 32'd0;
-        else if (!act && w_fifo && w_pack && pk_nc == 3'd0 && w_zero) o_pk <= 32'd0;
+        else if (!act && w_fifo && w_pack && pk_empty && w_zero) o_pk <= 32'd0;
         else if (!act && w_fifo && w_pack && w_none) o_pk <= o_wc;
         else if (o_step) o_pk <= o_ic;
-        if (!rst && pk_nc != 3'd0 && o_pk != pk_w >> {pk_p, 3'b000})
+        if (!rst && !pk_empty && o_pk != pk_w >> {pk_p, 3'b000})
             $error("gpu3d_gxfront a2: CurCommand %08x, pointer form %08x byte %0d", o_pk, pk_w, pk_p);
         if (!rst && o_step && (i_nc != o_inc || i_tp != o_itp || (i_nc != 3'd0 && o_ic != s_w >> {i_p, 3'b000}) ||
                                byt(s_w, s_p) != o_sc[7:0]))
             $error("gpu3d_gxfront a2: step i_nc %0d/%0d i_tp %0d/%0d cmd %02x/%02x", i_nc, o_inc, i_tp, o_itp, byt(s_w, s_p), o_sc[7:0]);
-        if (!rst && act && pk_nc != 3'd0 && up_end != o_upe) $error("gpu3d_gxfront a2: up_end %0d, old %0d", up_end, o_upe);
+        if (!rst && act && !pk_empty && up_end != o_upe) $error("gpu3d_gxfront a2: up_end %0d, old %0d", up_end, o_upe);
         if (!rst && pk_upb != o_upb) $error("gpu3d_gxfront a2: pk_upb %0d, old %0d", pk_upb, o_upb);
     end
     logic [31:0] st_word;              // the word as the write was accepted
@@ -391,7 +387,7 @@ module gpu3d_gxfront #(
     logic [12:0] sp_used;              // SPILL: occ + sq, for the diagnostics (used = wr - dp wraps at 512 once entries spill)
     wire         ram_we = st_busy && st_w != st_n && (SPILL ? !sp_full : used != 9'd511);
     // the command byte as the engine dispatches on it (gpu3d_gxu_pkg gx_ecode: {multi-parameter, 0, handler entry})
-    wire  [39:0] ram_wd = {gpu3d_gxu_pkg::gx_ecode(st_cmd[st_w[1:0]]), st_param};
+    wire  [39:0] ram_wd = {gpu3d_gxu_pkg::gx_ecode(st_opcode), st_param};
 `ifndef ALTERA_RESERVED_QIS   // (Quartus rejects $value$plusargs)
     // synthesis translate_off
     // +gxlog=FILE: every entry as it enters the entry RAM, in the census GX trace's record ('C' u8 cmd u32 param,
@@ -402,7 +398,7 @@ module gpu3d_gxfront #(
         if ($value$plusargs("gxlog=%s", gxl_f)) gxl_fd = $fopen(gxl_f, "wb");
     end
     always_ff @(posedge clk) if (gxl_fd != 0 && !rst && ram_we)
-        $fwrite(gxl_fd, "C%c%c%c%c%c", st_cmd[st_w[1:0]], st_param[7:0], st_param[15:8], st_param[23:16], st_param[31:24]);
+        $fwrite(gxl_fd, "C%c%c%c%c%c", st_opcode, st_param[7:0], st_param[15:8], st_param[23:16], st_param[31:24]);
     final if (gxl_fd != 0) $fclose(gxl_fd);
     // synthesis translate_on
 `endif
@@ -453,7 +449,13 @@ module gpu3d_gxfront #(
         wire inA_p  = srb < SP_AW'(GATH16 ? 32 : 16);   // (behind swb: srb >= 64, sq <= SPN - 64)
         // SP_LEAN: sr - swb = g - sq, which is in [0, g] while sr is in the gather and wraps far above 2^GA behind it
         wire sq_lo  = sq[SP_AW:GA+1] == '0;            // SP_LEAN: sq <= 2^(GA+1) - 1
-        wire inA    = SP_LEAN ? sq_lo && sq[GA:0] <= gq : inA_p;
+        // SP_LEAN: g - sq's low bits once (GA+2 bits): its borrow is inA's sq[GA:0] > g, its low bits wskip's g - sq
+        wire [GA+1:0] gsq = {1'b0, gq} - {1'b0, sq[GA:0]};
+`ifdef GXFRONT_GSQ_MUT
+        wire inA    = SP_LEAN ? sq_lo && !gsq[GA] : inA_p;             // (mutant: the borrow one bit low)
+`else
+        wire inA    = SP_LEAN ? sq_lo && !gsq[GA+1] : inA_p;
+`endif
         wire gfill  = sq != '0 && inA && !ract && !wact && occ < 10'd512;   // (the gather's read port: the block writer's first)
         wire rvw    = ract && sp_rvalid && rw[0] && 2'(rw[2:1]) >= rj0;     // a block word completing a wanted entry
         wire ent_we = direct || gfill || rvw;
@@ -469,7 +471,7 @@ module gpu3d_gxfront #(
         assign e_avail  = ul != '0 && occ > 10'(w1) + 10'(w2);
         assign e_more   = ul != '0;
         // the block writer: swb's block once its 4 entries are in the gather (skipped if the refill took it already)
-        wire wskip = !wact && nb != 3'd7 && inA && (SP_LEAN ? gq - sq[GA:0] >= (GA+1)'(4) : srb >= SP_AW'(4));
+        wire wskip = !wact && nb != 3'd7 && inA && (SP_LEAN ? gsq[GA:0] >= (GA+1)'(4) : srb >= SP_AW'(4));
         wire wneed = !wact && nb != 3'd7 && !wskip && (SP_LEAN ? gq >= (GA+1)'(4) : (sw - swb) >= SP_AW'(4));
         wire adv   = wskip || wact && sp_wack && wwd && wsec == 2'd3;
         assign sp_wreq  = wact;
@@ -638,7 +640,7 @@ module gpu3d_gxfront #(
         logic [5:0] np_, hp;
         logic [3:0] lights;
         logic       submit;
-        c = st_cmd[st_w[1:0]];
+        c = st_opcode;
         hp = st_param[5:0];
         np_ = nparams(c);
         lights = 4'(ws_cattr[0]) + 4'(ws_cattr[1]) + 4'(ws_cattr[2]) + 4'(ws_cattr[3]);
@@ -718,10 +720,6 @@ module gpu3d_gxfront #(
             // the cost of the entry by its key (melonDS: ExecParamCount == 0 after it; a single-parameter
             // command leaves a partial command's count as it was); nothing else of the pipelines' timing
             wd.k = 9'(cheap_idx({c, wn_xpc == 6'd0}));     // an index, cheap_val at the head
-            // MTX_MULT_4x4 by matrix mode (DS run 3: 34.5 / 35.0 / 65.4 / 33.0 for modes 0-3): 15 entries of 1 and
-            // 21 / 21 / 50 / 17 (the nearest of the 16 costs; melonDS's exact 20 / 20 / 50 / 18)
-            if (c == 8'h18 && np_ > 6'd1 && wn_xpc == 6'd0 && ws_mmode[1])
-                wd.k = (ws_mmode == 2'd2) ? 9'd11 : 9'd7;
             // the NORMAL pipeline (melonDS NormalPipeline 7, which a vertex hides and any other command pays): a
             // NORMAL straight after a NORMAL costs 1 + max(1, lights) + 7 (DS run 3: 9.0 / 9.0 / 10.1 / 11.1 / 12.1
             // for 0-4 lights), anything else but a vertex after a NORMAL + 7; a NORMAL before a vertex stays 2
@@ -752,23 +750,25 @@ module gpu3d_gxfront #(
     logic [8:0]  f;                    // CmdFIFO level
     logic [2:0]  p;                    // CmdPIPE level
     logic        flush;
-    logic        busy, b14, b0, b15;
+    logic        busy, b0, b15;
     // GXSTAT bit 0 is b0 | b0s: b0s is "a test command entered the FIFO in the last clock", b0 the rest
     // (held, cleared), so the count's result reaches a flop without the clear logic (#621: p -> b0
-    // -0.086 ns); the same bit every clock. Bit 14 likewise: b14 | b14s (pushes)
-    logic        b0s, b14s;
-    // NumPushPopCommands and NumTestCommands, each one counter of counted-in minus executed (mod 512):
-    // only their zero tests matter, and in + d == ex is (in - ex) + d == 0 mod 512, so one difference
-    // counter a count replaces the in and ex halves exactly
-    logic [8:0]  npush, ntest;         // npush_s = npush + npush_d - npush_x is the count (ntest likewise)
-    logic        npush_x;
+    // -0.086 ns); the same bit every clock.
+    // GXSTAT bit 14 (matrix stack push/pop busy: NumPushPopCommands != 0) reads 0, never busy, since the
+    // playability-first relax (docs/plan-next.md section 18, 2026-11-27: no game, trace or fault cites it; its
+    // counter and window were ~15 ALMs). DS-visible: a read of the stack level while a push or pop waits in the
+    // FIFO sees no busy bit (and the level before it); polling the bit cannot hang. The SDK's per-frame stack
+    // reset (G3X_Reset) waits for GXSTAT busy (bit 27) first, so it reads a settled level as before
+    logic        b0s;
+    // NumTestCommands, one counter of counted-in minus executed (mod 512): only its zero test matters, and
+    // in + d == ex is (in - ex) + d == 0 mod 512, so one difference counter a count replaces the in and ex halves
+    logic [8:0]  ntest;                // ntest_s = ntest + ntest_d - ntest_x is the count
     logic [1:0]  ntest_x;
-    // the pushes and tests counted in the last clock, added to npush/ntest a clock later: the
-    // counts are npush_s (ntest_s) at every clock (#483: f -> npush_in). They are
-    // the staged entries [st_aq, st_a): st_aq is st_a before the last clock's count, so the window
-    // comes from registers, not through the count (#689: st_a -> ntest_d -1.714 ns). Entries below
-    // st_w do not change while staged; a new write (st_cmd[0]) restarts both at 0
-    logic [2:0]  npush_d, ntest_d;
+    // the tests counted in the last clock, added to ntest a clock later: the count is ntest_s at every clock
+    // (#483: f -> npush_in). They are the staged entries [st_aq, st_a): st_aq is st_a before the last clock's
+    // count, so the window comes from registers, not through the count (#689: st_a -> ntest_d -1.714 ns).
+    // The counted window restarts at slot 0 for each bus write
+    logic [2:0]  ntest_d;
     logic [2:0]  st_aq;
     logic [5:0]  psp;                  // PosMatrixStackPointer
     logic        jsp, tsp;             // Proj/Tex stack pointers
@@ -910,6 +910,7 @@ module gpu3d_gxfront #(
     tm_t  s_fin, s_next;
     always_comb begin
         tm_t t;
+        logic dec;
         t = tm;
         // the outcome arrives: its shadow pipeline
         if (oc_valid && t.pend && oc_skip == 2'd0) begin
@@ -920,12 +921,15 @@ module gpu3d_gxfront #(
         end
         // melonDS's Run checks FlushRequest once, at its start: step B sees the flush as the tick did
         run_skip = !geom_en || (phase ? flush_t : flush) || (p == 3'd0 && !busy);
-        // time stands still while the head waits for an outcome (no debt)
-        if (tick && !run_skip && !(t.cyc <= 16'sd1 && p != 3'd0 && h_needpp && t.pend)) begin
-            t.cyc = t.cyc - 16'sd1;
-            s0_le0 = tm.cyc <= 16'sd1;
-        end else
-            s0_le0 = tm.cyc <= 16'sd0;
+        // time stands still while the head waits for an outcome (no debt). The decrement is an add of the condition
+        // (all ones, -1): no select after a subtract in front of the step's adder
+        dec = tick && !run_skip && !(t.cyc <= 16'sd1 && p != 3'd0 && h_needpp && t.pend);
+        s0_le0 = dec ? tm.cyc <= 16'sd1 : tm.cyc <= 16'sd0;
+`ifdef GXFRONT_DEC_MUT
+        t.cyc = t.cyc + {{(CW-1){1'b0}}, dec};                    // (mutant: the tick adds a cycle)
+`else
+        t.cyc = t.cyc + {CW{dec}};
+`endif
         s0 = t;
     end
     tm_t s_pre, s_add;
@@ -960,6 +964,14 @@ module gpu3d_gxfront #(
         s_fin.np = (s0.np > c[2:0]) ? s0.np - c[2:0] : 3'd0;
         s_fin.cyc = 16'sd0;
         s_next = do_exec ? s_ex : do_fin ? s_fin : s0;
+        // CHEAP (the pre-step, the formula and the pipelines are empty): CycleCount after an execution is s0.cyc + k,
+        // a flush's too; after FinishWork 0; else s0.cyc. One adder with k gated by do_exec: no negate in front of
+        // s_add's, no second sum for the flush and no select after them
+`ifdef GXFRONT_CYC_MUT
+        if (CHEAP) s_next.cyc = s0.cyc + $signed({6'd0, do_exec ? x_num : 10'd0});   // (mutant: FinishWork's zero dropped)
+`else
+        if (CHEAP) s_next.cyc = do_fin ? '0 : s0.cyc + $signed({6'd0, do_exec ? x_num : 10'd0});
+`endif
     end
 `ifndef ALTERA_RESERVED_QIS
     // synthesis translate_off
@@ -1023,27 +1035,26 @@ module gpu3d_gxfront #(
     // cycle's execution leaves (one count, below)
     typedef struct packed {
         logic [8:0] f;
-        logic [2:0] p, cnt, pushes, tests;
+        logic [2:0] p, cnt, tests;
     } cnt_t;
     function automatic cnt_t fifo_count(input [8:0] fv, input [2:0] pv, input en, input [2:0] sa, input [2:0] sw,
-                                        input [3:0] ispush, input [3:0] istest);
+                                        input [3:0] istest);
         cnt_t r;
         logic [2:0] kk, tpp, tff, rest;
-        logic [8:0] room;
+        logic [2:0] room;
         kk   = en ? sw - sa : 3'd0;
         tpp  = (fv == 9'd0) ? ((kk < 3'd4 - pv) ? kk : 3'd4 - pv) : 3'd0;
         rest = kk - tpp;
-        room = 9'd256 - fv;
-        tff  = ({6'd0, rest} > room) ? room[2:0] : rest;
+        // No single write can leave more than four entries for the FIFO.
+        room = fv[8] ? 3'd0 : (&fv[7:2]) ? 3'd4 - {1'b0, fv[1:0]} : 3'd4;
+        tff  = (rest > room) ? room : rest;
         r.cnt = tpp + tff;
         r.p = pv + tpp;
         r.f = fv + {6'd0, tff};
-        r.pushes = 3'd0; r.tests = 3'd0;
+        r.tests = 3'd0;
         for (int k = 0; k < 4; k++)
-            if (3'(k) >= sa && 3'(k) < sa + r.cnt) begin
-                r.pushes = r.pushes + 3'(ispush[k]);
+            if (3'(k) >= sa && 3'(k) < sa + r.cnt)
                 r.tests = r.tests + 3'(istest[k]);
-            end
         fifo_count = r;
     endfunction
     // CmdFIFORead: pop, refill to 4 when 2 or fewer are left
@@ -1056,24 +1067,15 @@ module gpu3d_gxfront #(
             else begin p_pop = p_pop + 3'd2; f_pop = f - 9'd2; end
         end
     end
-    logic [3:0] st_push, st_test;
-    always_comb for (int k = 0; k < 4; k++) begin
-        st_push[k] = st_cmd[k] == 8'h11 || st_cmd[k] == 8'h12;
-        st_test[k] = st_cmd[k] == 8'h70 || st_cmd[k] == 8'h71 || st_cmd[k] == 8'h72;
-    end
+    // Later slots come only from the unpack pass, which emits parameterless
+    // commands. BOX/POS/VEC_TEST all consume parameters.
+    wire [3:0] st_test = {3'd0, st_first_test};
     always_comb begin
-        npush_d = 3'd0; ntest_d = 3'd0;
-        for (int k = 0; k < 4; k++)
-            if (3'(k) >= st_aq && 3'(k) < st_a) begin
-                npush_d = npush_d + 3'(st_push[k]);
-                ntest_d = ntest_d + 3'(st_test[k]);
-            end
-        b0s = ntest_d != 3'd0;
-        b14s = npush_d != 3'd0;
+        b0s = st_first_test && st_aq == 3'd0 && st_a != 3'd0;
+        ntest_d = {2'd0, b0s};
     end
-    // the counts: the last clock's pushes and tests added, its executed command's (npush_x, ntest_x,
-    // registered from do_exec and hd) taken off a clock late, so do_exec and hd reach only those flops
-    wire [8:0] npush_s = npush + 9'(npush_d) - 9'(npush_x);
+    // the count: the last clock's tests added, its executed command's (ntest_x, registered from do_exec and
+    // hd) taken off a clock late, so do_exec and hd reach only those flops
     wire [8:0] ntest_s = ntest + 9'(ntest_d) - 9'(ntest_x);
     wire  cnt_en = st_busy && st_a != st_w;
     // one count, of the FIFO and PIPE levels after this cycle's execution or without it (two counts chosen
@@ -1081,33 +1083,32 @@ module gpu3d_gxfront #(
     // this path)
     cnt_t cn_1;
     assign cn_1 = fifo_count(do_exec ? f_pop : f, do_exec ? p_pop : p, do_exec ? cnt_en && (phase || f == 9'd256) : cnt_en && phase,
-                             st_a, st_w, st_push, st_test);
+                             st_a, st_w, st_test);
     logic count_now;
     always_comb count_now = do_exec ? cnt_en && (phase || f == 9'd256) : cnt_en && phase;
     assign dbg_apply = count_now;
 `ifndef ALTERA_RESERVED_QIS
     // synthesis translate_off
-    // the window [st_aq, st_a) against the count's own pushes and tests of the last clock
-    logic [2:0] chk_np, chk_nt;
+    // the window [st_aq, st_a) against the count's own tests of the last clock
+    logic [2:0] chk_nt;
     logic       chk_v = 1'b0;
     always_ff @(posedge clk) begin
-        chk_np <= cn_1.pushes; chk_nt <= cn_1.tests; chk_v <= !rst;
-        if (chk_v && !rst && (npush_d != chk_np || ntest_d != chk_nt))
-            $error("gpu3d_gxfront: window pushes %0d tests %0d, counted %0d %0d", npush_d, ntest_d, chk_np, chk_nt);
+        chk_nt <= cn_1.tests; chk_v <= !rst;
+        if (chk_v && !rst && ntest_d != chk_nt)
+            $error("gpu3d_gxfront: window tests %0d, counted %0d", ntest_d, chk_nt);
     end
-    // the in and ex halves the difference counters replaced, kept beside them: npush == in - ex (ntest likewise)
-    logic [8:0] chk_pin = 9'd0, chk_pex = 9'd0, chk_tin = 9'd0, chk_tex = 9'd0;
+    // the in and ex halves the difference counter replaced, kept beside it: ntest == in - ex
+    logic [8:0] chk_tin = 9'd0, chk_tex = 9'd0;
     always_ff @(posedge clk) begin
         if (rst) begin
-            chk_pin <= 9'd0; chk_pex <= 9'd0; chk_tin <= 9'd0; chk_tex <= 9'd0;
+            chk_tin <= 9'd0; chk_tex <= 9'd0;
         end else begin
-            chk_pin <= chk_pin + 9'(npush_d); chk_tin <= chk_tin + 9'(ntest_d);
-            if (do_exec && hd.pushpop) chk_pex <= chk_pex + 9'd1;
+            chk_tin <= chk_tin + 9'(ntest_d);
             if (do_exec) chk_tex <= chk_tex + {7'd0, hd.ntest};
-            if (npush - 9'(npush_x) != chk_pin - chk_pex || ntest - 9'(ntest_x) != chk_tin - chk_tex)
-                $error("gpu3d_gxfront: difference counters %0d %0d, in - ex %0d %0d", npush - 9'(npush_x), ntest - 9'(ntest_x), chk_pin - chk_pex, chk_tin - chk_tex);
-            if ((npush_s == 9'd0) != (chk_pin + 9'(npush_d) == chk_pex) || (ntest_s == 9'd0) != (chk_tin + 9'(ntest_d) == chk_tex))
-                $error("gpu3d_gxfront: zero tests differ from in + d == ex");
+            if (ntest - 9'(ntest_x) != chk_tin - chk_tex)
+                $error("gpu3d_gxfront: difference counter %0d, in - ex %0d", ntest - 9'(ntest_x), chk_tin - chk_tex);
+            if ((ntest_s == 9'd0) != (chk_tin + 9'(ntest_d) == chk_tex))
+                $error("gpu3d_gxfront: zero test differs from in + d == ex");
         end
     end
     // synthesis translate_on
@@ -1119,15 +1120,15 @@ module gpu3d_gxfront #(
             pend_strip <= 1'b0; oc_skip <= 2'd0; f <= 9'd0; p <= 3'd0;
             ws_mmode <= 2'd0; ws_pattr <= 4'd0; ws_cattr <= 4'd0; ws_pmode <= 2'd0; ws_vnip <= 3'd0;
             ws_ncons <= 1'b0; ws_xpc <= 6'd0; ws_nrm <= 1'b0; flush <= 1'b0;
-            busy <= 1'b0; b14 <= 1'b0; b0 <= 1'b0; b15 <= 1'b0; npush <= 9'd0; ntest <= 9'd0; npush_x <= 1'b0; ntest_x <= 2'd0; st_aq <= 3'd0;
+            busy <= 1'b0; b0 <= 1'b0; b15 <= 1'b0; ntest <= 9'd0; ntest_x <= 2'd0; st_aq <= 3'd0;
             psp <= 6'd0; jsp <= 1'b0; tsp <= 1'b0; irqm <= 2'd0; zdot <= 24'hFFFFFF;
             phase <= 1'b0; flush_t <= 1'b0; mx <= 9'd0; wr <= 9'd0;
-            pk_nc <= 3'd0; pk_w <= 32'd0; pk_p <= 3'd0; pk_pc <= 6'd0; pk_tp <= 6'd0;
+            pk_w <= 32'd0; pk_p <= 3'd4; pk_pc <= 6'd0; pk_tp <= 6'd0;
             st_n <= 3'd0; st_w <= 3'd0; st_a <= 3'd0; act <= 1'b0; up <= 1'b0;
-            for (int k = 0; k < 4; k++) st_cmd[k] <= 8'h00;
+            st_byte <= 3'd4; st_direct <= 1'b0; st_direct_cmd <= 7'd0; st_first_test <= 1'b0;
         end else begin
             cnt_t cn;
-            logic bz, c14, c0;
+            logic bz, c0;
             phase <= tick;
             if (tick) flush_t <= flush;
             tm <= s_next;
@@ -1139,12 +1140,9 @@ module gpu3d_gxfront #(
             else if (do_exec && x_sub && s0.pend) oc_skip <= oc_skip + 2'd1 - ((oc_valid && oc_skip != 2'd0) ? 2'd1 : 2'd0);
             else if (oc_valid && oc_skip != 2'd0) oc_skip <= oc_skip - 2'd1;
             cn = cn_1;
-            bz = busy; c14 = b14 || b14s; c0 = b0 || b0s;
-            // melonDS clears bits 14/0 before each ExecuteCommand and at the end of Run
-            if (do_exec || do_fin) begin
-                if (npush_s == 9'd0) c14 = 1'b0;
-                if (ntest_s == 9'd0) c0 = 1'b0;
-            end
+            bz = busy; c0 = b0 || b0s;
+            // melonDS clears bit 0 before each ExecuteCommand and at the end of Run
+            if ((do_exec || do_fin) && ntest_s == 9'd0) c0 = 1'b0;
             // a VBlank takes the flush it finds (gpu3d_geom swap_in_v: the old flush) and clears it; a SWAP_BUFFERS
             // executed in that VBlank's clock waits for the next one (the clear first, then the set). The clear used
             // to come last and won: such a SWAP was never taken, the model ran on without its halt and the engine
@@ -1161,8 +1159,7 @@ module gpu3d_gxfront #(
             if (do_fin && s_fin.vp == 3'd0 && s_fin.np == 3'd0 && s_fin.pp == 6'd0 && !s_fin.pend)
                 bz = 1'b0;
             if (cn.cnt != 3'd0) bz = 1'b1;
-            f <= cn.f; p <= cn.p; busy <= bz; b14 <= c14; b0 <= c0;
-            npush <= npush_s; npush_x <= do_exec && hd.pushpop;
+            f <= cn.f; p <= cn.p; busy <= bz; b0 <= c0;
             ntest <= ntest_s; ntest_x <= do_exec ? hd.ntest : 2'd0;
             st_a <= st_a + cn.cnt; st_aq <= st_a;
 
@@ -1170,25 +1167,31 @@ module gpu3d_gxfront #(
             if (!act && w_fifo) begin
                 st_n <= 3'd0; st_w <= 3'd0; st_a <= 3'd0; st_aq <= 3'd0;
                 if (!w_pack) begin
-                    act <= 1'b1; st_n <= 3'd1; st_cmd[0] <= {1'b0, wr_addr[8:2]};
-                end else if (pk_nc == 3'd0 && w_zero) begin
+                    act <= 1'b1; st_n <= 3'd1;
+                    st_direct <= 1'b1; st_direct_cmd <= wr_addr[8:2];
+                    st_first_test <= test_opcode({1'b0, wr_addr[8:2]});
+                end else if (pk_empty && w_zero) begin
                     // an all-zero word: one NOP entry, the word done
-                    act <= 1'b1; st_n <= 3'd1; st_cmd[0] <= 8'h00;
-                    pk_nc <= 3'd0; pk_w <= 32'd0; pk_p <= 3'd0; pk_pc <= 6'd0; pk_tp <= 6'd0;
+                    act <= 1'b1; st_n <= 3'd1;
+                    st_direct <= 1'b0; st_byte <= 3'd4; st_first_test <= 1'b0;
+                    pk_w <= 32'd0; pk_p <= 3'd4; pk_pc <= 6'd0; pk_tp <= 6'd0;
                 end else if (w_none) begin
-                    pk_nc <= 3'd4 - w_z; pk_w <= wr_data; pk_p <= w_z; pk_pc <= 6'd0; pk_tp <= w_tp;
+                    pk_w <= wr_data; pk_p <= w_z; pk_pc <= 6'd0; pk_tp <= w_tp;
                 end else begin
-                    act <= 1'b1; st_n <= 3'd1; st_cmd[0] <= byt(s_w, s_p);
-                    pk_w <= s_w; pk_p <= i_p; pk_nc <= i_nc; pk_tp <= i_tp; pk_pc <= i_pc;
+                    act <= 1'b1; st_n <= 3'd1;
+                    st_direct <= 1'b0; st_byte <= s_p;
+                    st_first_test <= test_opcode(byt(s_w, s_p));
+                    pk_w <= s_w; pk_p <= i_p; pk_tp <= i_tp; pk_pc <= i_pc;
                     // PRE: a new word's from gxpre, a parameter word's from pk_upb (both registered)
-                    up <= PRE ? (pk_nc == 3'd0 ? wr_pre[20] : pk_upb) : !i_end;
+                    up <= PRE ? (pk_empty ? wr_pre[20] : pk_upb) : !i_end;
                 end
             end else if (up) begin
-                st_cmd[st_n[1:0]] <= byt(pk_w, pk_p); st_n <= st_n + 3'd1;
-                pk_p <= i_p; pk_nc <= i_nc; pk_tp <= i_tp; pk_pc <= i_pc;
+                st_n <= st_n + 3'd1;
+                pk_p <= i_p; pk_tp <= i_tp; pk_pc <= i_pc;
                 if (up_end) up <= 1'b0;
             end else if (st_done) act <= 1'b0;
             if (ram_we) begin
+                st_byte <= nxt(pk_w, st_byte);
                 st_w <= st_w + 3'd1; wr <= wr + 9'd1;
                 ws_mmode <= wn_mmode; ws_pmode <= wn_pmode; ws_pattr <= wn_pattr; ws_cattr <= wn_cattr;
                 ws_vnip <= wn_vnip; ws_ncons <= wn_ncons; ws_xpc <= wn_xpc; ws_nrm <= wn_nrm;
@@ -1209,7 +1212,11 @@ module gpu3d_gxfront #(
         end
     end
 
-    assign gxstat = {irqm, 2'b00, busy, f == 9'd0, f < 9'd128, f, b15, b14 || b14s, jsp, psp[4:0], 6'd0, 1'b0, b0 || b0s};
+`ifndef GXFRONT_B14_MUT
+    assign gxstat = {irqm, 2'b00, busy, f == 9'd0, f < 9'd128, f, b15, 1'b0, jsp, psp[4:0], 6'd0, 1'b0, b0 || b0s};
+`else
+    assign gxstat = {irqm, 2'b00, busy, f == 9'd0, f < 9'd128, f, b15, p != 3'd0, jsp, psp[4:0], 6'd0, 1'b0, b0 || b0s};   // (mutant: bit 14 a PIPE entry)
+`endif
     assign irq = (irqm == 2'd1 && f < 9'd128) || (irqm == 2'd2 && f == 9'd0);
     assign dma_low = f < 9'd128;
     assign dg_full = f == 9'd256;
@@ -1239,47 +1246,26 @@ module gpu3d_gxpre (
             default: nparams = 6'd0;
         endcase
     endfunction
-    // Every byte's parameter count and zero flag in parallel, then the
-    // choices: z is the lowest non-zero byte (4: none), tp its count; iz the
-    // zero bytes between it and the next non-zero one (none after it: up to
-    // the top; 7 for a zero word, the serial form's wrap), itp that byte's
-    // count (0: none). The same values as shifting the word by z and iz + 1
-    // and decoding the low byte, without the shifts in the path (#500).
-    always_comb begin
-        logic [2:0] z, iz;
-        logic [5:0] np [4];
-        logic [3:0] nz;
-        logic [5:0] tp, itp;
-        logic [2:0] inc;
-        logic       inx;
-        for (int k = 0; k < 4; k++) begin
-            np[k] = nparams(d[8 * k +: 8]);
-            nz[k] = d[8 * k +: 8] != 8'h00;
-        end
-        if (nz[0]) begin
-            z = 3'd0; tp = np[0];
-            if (nz[1])      begin iz = 3'd0; itp = np[1]; end
-            else if (nz[2]) begin iz = 3'd1; itp = np[2]; end
-            else if (nz[3]) begin iz = 3'd2; itp = np[3]; end
-            else            begin iz = 3'd3; itp = 6'd0; end
-        end else if (nz[1]) begin
-            z = 3'd1; tp = np[1];
-            if (nz[2])      begin iz = 3'd0; itp = np[2]; end
-            else if (nz[3]) begin iz = 3'd1; itp = np[3]; end
-            else            begin iz = 3'd2; itp = 6'd0; end
-        end else if (nz[2]) begin
-            z = 3'd2; tp = np[2];
-            if (nz[3])      begin iz = 3'd0; itp = np[3]; end
-            else            begin iz = 3'd1; itp = 6'd0; end
-        end else if (nz[3]) begin
-            z = 3'd3; tp = np[3]; iz = 3'd0; itp = 6'd0;
-        end else begin
-            z = 3'd4; tp = 6'd0; iz = 3'd7; itp = 6'd0;
-        end
-        // the front's first step of the word (s_pc 0, s_tp tp, s_nc 4 - z): up = !i_end
-        inx  = tp == 6'd0;
-        inc  = inx ? 3'd4 - z - 3'd1 - iz : 3'd4 - z;
-        pre  = {!(inc == 3'd0 || 6'd0 < (inx ? itp : tp)), d != 32'd0 && tp != 6'd0, itp, iz, tp, d == 32'd0, z};
-    end
+    wire [3:0] nz = {d[31:24] != 0, d[23:16] != 0, d[15:8] != 0, d[7:0] != 0};
+    wire [3:0] first_sel = {
+        nz[3] && !(|nz[2:0]), nz[2] && !(|nz[1:0]), nz[1] && !nz[0], nz[0]
+    };
+    wire [2:0] second_sel = {
+        nz[3] && ((nz[2] && !(|nz[1:0])) || (!nz[2] && (nz[1] ^ nz[0]))),
+        nz[2] && (nz[1] ^ nz[0]),
+        nz[1] && nz[0]
+    };
+    wire [7:0] first_cmd = ({8{first_sel[0]}} & d[7:0]) |
+                           ({8{first_sel[1]}} & d[15:8]) |
+                           ({8{first_sel[2]}} & d[23:16]) |
+                           ({8{first_sel[3]}} & d[31:24]);
+    wire [7:0] second_cmd = ({8{second_sel[0]}} & d[15:8]) |
+                            ({8{second_sel[1]}} & d[23:16]) |
+                            ({8{second_sel[2]}} & d[31:24]);
+    wire [2:0] z = {!(|nz), |first_sel[3:2], first_sel[3] || first_sel[1]};
+    wire [2:0] second_ix = {!(|second_sel), |second_sel[2:1], second_sel[2] || second_sel[0]};
+    wire [2:0] iz = second_ix - z - 3'd1;
+    wire [5:0] tp = nparams(first_cmd);
+    wire [5:0] itp = nparams(second_cmd);
+    assign pre = {tp == 0 && itp == 0 && (|second_sel), tp != 0, itp, iz, tp, !(|nz), z};
 endmodule
-

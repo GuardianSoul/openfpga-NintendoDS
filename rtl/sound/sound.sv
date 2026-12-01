@@ -153,29 +153,40 @@ module sound #(
 
     // ADPCM {next index, difference}: the step from the FIFO RAM's upper half,
     // read in the cycle S_ITB completes a decode (the FIFO word is not needed
-    // after it), with the address registered beside it
-    logic [9:0]  rom_ra, rom_ra_q;
+    // after it); in S_ITC its {index, nibble bits 2:0} are w7's index and the
+    // ADPCM byte's low nibble, as S_ITB leaves them (itc_ra)
+    logic [9:0]  itc_ra;
     logic [22:0] rom_q;
 
     logic        ff_we;
     logic [6:0]  ff_wa;
     logic [7:0]  ff_ra;
     logic [31:0] ff_wd, ff_q;
-    sound_ram #(.AW(8), .DW(32), .ADPCM(1)) u_fifo (.clk, .ce, .we(ff_we), .wa({1'b0, ff_wa}), .wd(ff_wd), .ra(ff_ra), .q(ff_q));
-    always_ff @(posedge clk) if (ce) rom_ra_q <= rom_ra;
-    sound_adpcm_step u_adp (.step(ff_q[14:0]), .ra(rom_ra_q), .q(rom_q));
     logic        tg_we;
     logic [6:0]  tg_wa;
     logic [1:0]  tg_wd, tg_q;
-    sound_mlab #(.AW(7), .DW(2), .STYLE("M10K")) u_tag (.clk, .ce, .we(tg_we), .wa(tg_wa), .wd(tg_wd), .ra(ff_ra[6:0]), .q(tg_q));
+    logic [39:0] fifo_row;
+    logic [1:0]  ff_hi_bypass;
+    logic        ff_hi_valid;
+    always_ff @(posedge clk) if (ce) begin
+        ff_hi_valid <= ff_we && ff_ra == {1'b0, ff_wa};
+        ff_hi_bypass <= ff_wd[31:30];
+    end
+    // An incoming word can preempt retag while it is reading the same slot.
+    // The RAM supplies OLD_DATA, so forward the two bits retag must preserve.
+    wire [1:0] saved_hi = ff_hi_valid ? ff_hi_bypass : fifo_row[31:30];
+    sound_fifo_ram u_fifo (.clk, .ce, .we(tg_we), .data_we(ff_we), .wa({1'b0, tg_wa}),
+        .wd({6'd0, tg_wd, ff_we ? ff_wd[31:30] : saved_hi, ff_wd[29:0]}), .ra(ff_ra), .q(fifo_row));
+    assign ff_q = fifo_row[31:0];
+    assign tg_q = fifo_row[33:32];
+    sound_adpcm_step u_adp (.step(ff_q[14:0]), .ra(itc_ra), .q(rom_q));
 
     // Fetch request queue: {capture write, data, channel, word address, zero,
     // words, FIFO word, lap}. Capture words are one-word write entries.
     localparam int QW = (CAPTURE ? 1 + 32 : 0) + 4 + 25 + 1 + 3 + 3 + 2;
     logic          q_we;
     logic [3:0]    q_wa, q_ra;
-    logic [QW-1:0] q_wd, q_q;
-    sound_ram #(.AW(4), .DW(QW)) u_queue (.clk, .ce, .we(q_we), .wa(q_wa), .wd(q_wd), .ra(q_ra), .q(q_q));
+    logic [QW-1:0] q_wd;
     logic [4:0]    q_cnt;
     logic          q_pop;
 
@@ -185,11 +196,16 @@ module sound #(
         S_ITA, S_ITB, S_ITC, S_CAP, S_CAPA, S_CFL, S_STORE, S_MIX, S_OUT
     } state_t;
     state_t      st /*verilator public_flat_rd*/;
-    logic [3:0]  cnt;                   // load/store/mix/output step
-    logic [7:0]  clr;
+    // load/store/mix/output step, and S_CLEAR's count (the register words'
+    // row when clearing): one counter, as S_CLEAR uses no step. S_CLEAR
+    // counts to 0x1F (0x7F) and wraps to 0, the step count a reset leaves
+    localparam int CW = CLEAR_REGS ? 7 : 5;
+    logic [CW-1:0] cnt;
     logic        tick_pend;
-    logic        win;                   // a step is being processed
-    logic        reg_ret;               // register access came from S_BOUND
+    // a step is being processed: set from S_IDLE's start to S_OUT's end, so
+    // it is 0 in S_IDLE and 1 in S_BOUND; a register access returns to the
+    // state it came from by it (S_BOUND if set, else S_IDLE)
+    logic        win;
     logic [2:0]  cfl_k, cfl_n;          // capture flush: next and number of words
     logic        cfl_rdy;               // cb_q holds buffered word cfl_k
     logic        cap_wrap;              // flush ends at the end of the buffer
@@ -253,35 +269,41 @@ module sound #(
     // same shift of the word counts for all of them.
     logic [2:0]  pinc;
     assign pinc = (e_fmt == 2'd0) ? 3'd2 : (e_fmt == 2'd1) ? 3'd4 : 3'd1;
-    // The position adder also sums the loop start and length at the load
-    // (tot, in S_LOAD's last clock, from the w2 and w3 flops: the RAM's
-    // output stays off the adder): the position isn't used there
-    logic        pld;
-    assign pld = (st == S_LOAD);
-    logic [25:0] posn;
-    assign posn = (pld ? {10'b0, w2[31:16]} : f_pos) + (pld ? {5'b0, w3[20:0]} : {23'b0, pinc})
-                + {25'b0, pld && e4 && w3[20:0] == 21'd0};
+    // The loop start and length are summed at the load (tot, in S_LOAD's
+    // last clock, from the w2 and w3 flops: the RAM's output stays off the
+    // adder) on an adder of their own, 22 bits: the position sum below is
+    // used only outside S_LOAD (S_ITA, S_ITB, S_CAPA), so it takes no load
+    // operands (it was one adder with both operands muxed, and past_end had
+    // its own position sum beside it: rel052 #2080 2asR, w3 -> w3 == 0 ->
+    // posn -> past_end -> w5, -0.318 ns)
+    logic [21:0] tsum;
+`ifdef SND_TSUM_MUT
+    assign tsum = {6'b0, w2[31:16]} + {1'b0, w3[20:0]} + {21'b0, w3[20:0] == 21'd0};   // (mutant: a channel's empty length too)
+`else
+    assign tsum = {6'b0, w2[31:16]} + {1'b0, w3[20:0]} + {21'b0, e4 && w3[20:0] == 21'd0};
+`endif
     logic [25:0] lim, lstart;
     assign lim = {1'b0, tot, 3'b0};
     assign lstart = {7'b0, f_pnt, 3'b0};
-    // past_end from its own position sum: every use is in S_ITA or S_CAPA (it_act, ita_go, capa_go), where posn is
-    // this sum; S_LOAD's tot on the shared adder stays off it (rel052 #2080 2asR: w3 -> w3 == 0 -> posn -> past_end -> w5,
-    // -0.318 ns)
-    logic [25:0] posi;
+    logic [25:0] posi;                  // the next position
     assign posi = f_pos + {23'b0, pinc};
     logic past_end;
     assign past_end = !posi[25] && (posi >= lim);
-`ifndef SYNTHESIS
-    always_ff @(posedge clk) if (!rst && !pld && posi !== posn) $error("sound: posi %h differs from posn %h outside S_LOAD", posi, posn);
-`endif
     logic sat;                          // position stops counting near the top
     assign sat = (f_pos[25:24] == 2'b01) && f_pos[23:2] == 22'h3FFFFF;
+    // duty != 7 && pos[2:0] + duty >= 7 as a constant table of the six bits, byte d = duty, bit p = pos[2:0]
+    // (one LUT, no adder or compare chain)
+`ifdef SND_PSG_MUT
+    localparam logic [63:0] PSG_HI = 64'h00FE_FCF8_F0E0_C0C0;
+`else
+    localparam logic [63:0] PSG_HI = 64'h00FE_FCF8_F0E0_C080;
+`endif
     logic psg_hi;
-    assign psg_hi = (f_duty != 3'd7) && ({1'b0, posn[2:0]} + {1'b0, f_duty} >= 4'd7);
+    assign psg_hi = PSG_HI[{f_duty, posi[2:0]}];
 
     // S_ITA decisions for formats 0-2 (melonDS NextSample_*)
     logic        it_pre;                // still in the start delay (ADPCM: or the header)
-    assign it_pre = posn[25] || (f_fmt == 2'd2 && posn < 26'd8);
+    assign it_pre = posi[25] || (f_fmt == 2'd2 && posi < 26'd8);
     logic        it_stop;               // one-shot end
     assign it_stop = past_end && !f_rep[0] && f_rep[1];
     logic        it_loop;
@@ -289,10 +311,10 @@ module sound #(
     logic [2:0]  it_act;
     always_comb begin
         if (f_fmt == 2'd2) begin
-            if (it_pre) it_act = (posn == 26'd0) ? A_HDR : A_NONE;
+            if (it_pre) it_act = (posi == 26'd0) ? A_HDR : A_NONE;
             else if (past_end) it_act = f_rep[0] ? A_LOOP : A_HOLD;   // (a stop leaves S_ITA)
-            else it_act = posn[0] ? A_DECSH : A_DECRD;
-        end else it_act = posn[25] ? A_NONE : f_fmt[0] ? A_READ16 : A_READ8;
+            else it_act = posi[0] ? A_DECSH : A_DECRD;
+        end else it_act = posi[25] ? A_NONE : f_fmt[0] ? A_READ16 : A_READ8;
     end
 
     // Timer: +512 per step (S_CH, S_CAP), reload + timer - 0x10000 per sample
@@ -319,13 +341,20 @@ module sound #(
     logic [6:0]  hdr_idx;
     assign hdr_idx = (ff_q[22:16] > 7'd88) ? 7'd88 : ff_q[22:16];
 
-    // IMA-ADPCM: the nibble is chosen in S_ITB (ROM address), decoded in
-    // S_ITC from the ROM's difference and the stored ADPCM byte's low nibble
-    logic [3:0]  nib_b;
-    assign nib_b = (act == A_DECSH) ? f_byte[7:4] : fbyte[3:0];
-    assign rom_ra = {f_idx, nib_b[2:0]};
+    // IMA-ADPCM: the nibble is chosen in S_ITB (the step's read at the
+    // index; the byte's nibble to the stored byte's low half: w6[32:29] <=
+    // fbyte[3:0] or f_byte[7:4]), decoded in S_ITC from the ROM's difference
+    // and the stored ADPCM byte's low nibble. S_ITC comes only from such an
+    // S_ITB, which writes w6[36:29] and leaves w7's index, so itc_ra equals
+    // the {index, nibble} registered there before (rom_ra_q). w6[31:29] is
+    // read only there: S_LOAD loads 0, not the row's bits (they stay unread)
     logic [3:0]  nib;
     assign nib = f_byte[3:0];
+`ifdef SND_ITCRA_MUT
+    assign itc_ra = {f_idx, f_byte[3:1]};   // (mutant: the nibble's bits shifted)
+`else
+    assign itc_ra = {f_idx, f_byte[2:0]};
+`endif
     // f_val -/+ the ROM's difference as one sum: the difference's step terms
     // (step/8, or the table word's step/4 + step/8 when nibble bit 0 is set;
     // step/2; step) each inverted for a subtraction, plus 3 (the three +1s
@@ -334,9 +363,9 @@ module sound #(
     // u_fifo -> w7[12] -0.684 ns). Indexes over 88 read a 0 word, so every
     // term is 0 there, as u_adp's index check gives.
     logic [17:0] dt0, dt2, dt3;
-    assign dt0 = {18{nib[3]}} ^ (rom_ra_q[0] ? {4'd0, ff_q[28:15]} : {6'd0, ff_q[14:3]});
-    assign dt2 = {18{nib[3]}} ^ (rom_ra_q[1] ? {4'd0, ff_q[14:1]} : 18'd0);
-    assign dt3 = {18{nib[3]}} ^ (rom_ra_q[2] ? {3'd0, ff_q[14:0]} : 18'd0);
+    assign dt0 = {18{nib[3]}} ^ (itc_ra[0] ? {4'd0, ff_q[28:15]} : {6'd0, ff_q[14:3]});
+    assign dt2 = {18{nib[3]}} ^ (itc_ra[1] ? {4'd0, ff_q[14:1]} : 18'd0);
+    assign dt3 = {18{nib[3]}} ^ (itc_ra[2] ? {3'd0, ff_q[14:0]} : 18'd0);
     logic signed [17:0] vsum;
     assign vsum = {{2{f_val[15]}}, f_val} + dt0 + dt2 + dt3 + {16'd0, nib[3], nib[3]};
 `ifndef ALTERA_RESERVED_QIS
@@ -383,17 +412,26 @@ module sound #(
     // address and word offset (loop start 0, one word)
     logic [22:0] rdiff;                 // tot - roff; bit 22 = borrow
     assign rdiff = {1'b0, tot} - {1'b0, f_roff};
+    // the remaining words' high-bits test, once: for the end test and the
+    // burst (tot - roff_e is the difference itself unless the fill loops
+    // back, where it is the length)
+    logic        rd_hi0;
+    assign rd_hi0 = rdiff[21:2] == 20'd0;
     logic        roff_end;
-    assign roff_end = rdiff[22] || rdiff[21:0] == 22'd0;
+    assign roff_end = rdiff[22] || (rd_hi0 && rdiff[1:0] == 2'd0);
+    logic        roff_lp;               // the fill loops back to the loop start
+    assign roff_lp = roff_end && e_rep[0];
     logic [21:0] roff_e;
-    assign roff_e = (roff_end && e_rep[0]) ? {6'b0, f_pnt} : f_roff;
+    assign roff_e = roff_lp ? {6'b0, f_pnt} : f_roff;
     logic        fill_skip;
     assign fill_skip = roff_end && !e_rep[0] && e_rep[1];
-    logic [22:0] remain;                // tot - roff_e: after a loop back, the length
-    assign remain = (roff_end && e_rep[0]) ? {2'b0, f_len} : rdiff;
     logic [2:0]  burst;
-    assign burst = e4 ? 3'd1 : (fill_skip || remain[22]) ? 3'd0 :
-                   (remain[21:2] == 20'd0) ? {1'b0, remain[1:0]} : 3'd4;
+`ifdef SND_BURST_MUT
+    assign burst = e4 ? 3'd1 : roff_lp ? ((f_len[20:3] == 18'd0) ? {1'b0, f_len[1:0]} : 3'd4) :   // (mutant: bit 2 dropped)
+`else
+    assign burst = e4 ? 3'd1 : roff_lp ? ((f_len[20:2] == 19'd0) ? {1'b0, f_len[1:0]} : 3'd4) :
+`endif
+                   (fill_skip || rdiff[22]) ? 3'd0 : rd_hi0 ? {1'b0, rdiff[1:0]} : 3'd4;
     logic [25:0] faddr;
     assign faddr = {1'b0, f_sad} + {4'b0, roff_e};
     logic [3:0]  wp_sum;
@@ -403,40 +441,41 @@ module sound #(
 
     // ---- capture
     logic        acc_r;                 // the right accumulator: mixing step 4, or capture unit 1
-    assign acc_r = (st == S_MIX) ? cnt[2] : (st == S_OUT) ? cnt == 4'd1 : ent[0];
+    assign acc_r = (st == S_MIX) ? cnt[2] : (st == S_OUT) ? cnt == CW'(1) : ent[0];
     logic signed [27:0] cap_acc;        // (also the mixer adder's input)
     assign cap_acc = acc_r ? accr : accl;
     logic signed [27:0] cx;
-    logic signed [27:0] acc_sum;        // one adder for both sides, and the capture's rounding
+    logic signed [27:0] acc_sum;        // one adder for both sides
     assign acc_sum = cap_acc + cx;
-    // DS rule DS_SPU_CAPTURE (docs/hw-reference.md, sndcap v3 DC grid): the
-    // sample is (sum >> 7) / 2, halved toward zero (melonDS: sum >> 8): one
-    // more when the sum is negative and bit 7 is set
+    // The capture's rounding is melonDS's (R258/R260 relaxed, plan-next 18,
+    // playability first): the 16-bit sample is clamp(sum >> 8), floored; the
+    // 8-bit one its top byte. The DS (docs/hw-reference.md: sndcap v3 DC grid,
+    // run 30 sndq S1) halves toward zero instead: (sum >> 7) / 2 and
+    // (sum >> 15) / 2 saturated. No game shows an effect (capture users record
+    // the mixer; a 1-LSB difference). DS-visible difference: a negative sum
+    // with bit 7 (16-bit) or bit 15 (8-bit) set captures one LSB lower than on
+    // the DS, about a quarter of the samples. (Before: the rounding bit on the
+    // mixer's adder, and an 8-bit adder in a DSP block, u_c8.)
     // The capture unit's side by ent[0] alone (cu_acc): the buffer is written
     // only in S_CAPA, where acc_r is ent[0], so cnt stays off the path to
     // u_cb's data (#1015/#1030/#1031 cnt -> u_cb -0.006..-0.561 ns)
     logic signed [27:0] cu_acc;
     assign cu_acc = ent[0] ? accr : accl;
-    // (sum >> 8) + the rounding bit on the mixer's adder: during a capture
-    // entry it adds {round, 8'd0} to cap_acc, which is cu_acc there (acc_r
-    // is ent[0] outside S_MIX and S_OUT, and the mixer runs only for channels)
     logic signed [19:0] cap_sh;
-    assign cap_sh = acc_sum[27:8];
+`ifdef CAP_RND_MUT
+    assign cap_sh = cu_acc[27:8] + {19'd0, cu_acc[27] && cu_acc[7]};   // the DS's rounding toward zero again
+`else
+    assign cap_sh = cu_acc[27:8];
+`endif
     logic [15:0] cap_smp;               // clamp(acc >> 8)
     logic        c_ovf;
     assign c_ovf = cap_sh[19:15] != {5{cap_sh[19]}};
     assign cap_smp = c_ovf ? {cap_sh[19], {15{!cap_sh[19]}}} : cap_sh[15:0];
-    // DS rule DS_SPU_CAP8 (docs/hw-reference.md, run 30 sndq S1): the 8-bit
-    // sample is (sum >> 15) / 2, halved toward zero, saturated (melonDS:
-    // the 16-bit sample's top byte)
-    logic signed [11:0] cap8_sh;
+    // the 8-bit sample: the 16-bit one's top byte (melonDS; R260 relaxed, above)
     logic [7:0]  cap8;
-    logic [12:0] cap8_s;                // in a DSP block (nds_dsp_add): the chip is short of LABs
-    nds_dsp_add #(.W(12)) u_c8 (.clk, .a(cu_acc[27:16]), .b({11'd0, cu_acc[27] && cu_acc[15]}), .s(cap8_s));
-    assign cap8_sh = cap8_s[11:0];
-    assign cap8 = cap8_sh[11:7] != {5{cap8_sh[11]}} ? {cap8_sh[11], {7{!cap8_sh[11]}}} : cap8_sh[7:0];
+    assign cap8 = cap_smp[15:8];
     logic        cword;                 // this sample completes a word
-    assign cword = posn[2:1] == 2'd0;
+    assign cword = posi[2:1] == 2'd0;
     logic [1:0]  cslot;                 // the sample's buffer word
     assign cslot = f_pos[4:3];
     logic [4:0]  cbe;                   // and its byte lanes
@@ -542,7 +581,7 @@ module sound #(
     logic        clearing;
     assign clearing = CLEAR_REGS && st == S_CLEAR;
     assign cr_we = clearing || (st == S_REG2 && reg_we) || (st == S_REG && reg_we && op1_v);
-    assign cr_wa = clearing ? clr[6:0] : {op_a[1:0], op_a[6:2]};
+    assign cr_wa = clearing ? 7'(cnt) : {op_a[1:0], op_a[6:2]};
     assign cr_be = clearing ? 4'hF : op_be;
     assign cr_wd = clearing ? 32'd0 : reg_wdata;   // SAD/DAD kept as written; the engine uses bits 26:2
     assign cb_we = capa_go;
@@ -572,25 +611,32 @@ module sound #(
     // the loop state goes to the RAM a clock later, from registers (#743:
     // the FIFO RAM's output into u_run's write data missed by 0.032 ns at
     // ce = 1); its lanes are its own, and S_STORE comes two clocks later at
-    // the earliest
+    // the earliest. The registers are w7's value and index: both loop-state
+    // writes set them in the same clock to what is saved (the header: the
+    // FIFO word and hdr_idx; S_ITC at the loop point: vnew and inew), and
+    // nothing writes w7 in the clock after (S_ITB -> S_ITA/S_FILL/S_ITC,
+    // S_ITC -> S_ITA/S_FILL)
     logic        lsv_q;
-    logic [15:0] lsv_v;
-    logic [6:0]  lsv_i;
-    always_ff @(posedge clk) if (ce) begin
-        lsv_q <= lsv_we;
-        lsv_v <= lsv_itc ? vnew : ff_q[15:0];
-        lsv_i <= lsv_itc ? inew : hdr_idx;
-    end
+    always_ff @(posedge clk) if (ce) lsv_q <= lsv_we;
     assign rr_we = (st == S_STORE) || lsv_q;
     assign rr_be = ((st == S_STORE) ? 20'h3FFEF : 20'h0) | (lsv_q ? 20'hC0010 : 20'h0);
-    assign rr_wd = {lsv_v, w7[23:0], w6, w5[39:26], w5[25:0], 1'b0, lsv_i, w4[31:0]};
-    assign ff_ra = itb_go && (act == A_DECRD || act == A_DECSH) ? {1'b1, rom_ra[9:3]}
-                                                                : {1'b0, ent[3:0], f_rp[4:2]};
+`ifdef SND_LSV_MUT
+    assign rr_wd = {w7[15:1], 1'b0, w7[23:0], w6, w5[39:26], w5[25:0], 1'b0, w7[22:16], w4[31:0]};   // (mutant: value bit 0)
+`else
+    assign rr_wd = {w7[15:0], w7[23:0], w6, w5[39:26], w5[25:0], 1'b0, w7[22:16], w4[31:0]};
+`endif
+
+    always_comb begin
+        if (ch_start && f_fmt != 2'd3) ff_ra = {1'b0, ent[3:0], 3'd0};
+        else if (st == S_RETAG) ff_ra = {1'b0, ent[3:0], cnt[2:0] + 3'(!ff_we)};
+        else if (itb_go && (act == A_DECRD || act == A_DECSH)) ff_ra = {1'b1, f_idx};
+        else ff_ra = {1'b0, ent[3:0], f_rp[4:2]};
+    end
 
     // ------------------------------------------------------------ working-set field updates
     // Each field: one assignment from an encoded source choice.
     logic        ld;                    // S_LOAD: the rows arrive
-    assign ld = (st == S_LOAD) && cnt == 4'd1;
+    assign ld = (st == S_LOAD) && cnt == CW'(1);
     logic        ch_start;              // S_CH: melonDS SPUChannel::Start
     assign ch_start = (st == S_CH) && !inactive && e_keyon && !selpass;
     logic        ita_go;                // S_ITA takes a sample
@@ -647,10 +693,10 @@ module sound #(
     always_ff @(posedge clk) if (ce) begin
         // register words (load only)
         // words 0, 3, 2 and 1 arrive in S_LOAD's clocks 1-4 (word 1 stays on cr_q)
-        if (st == S_LOAD && cnt == 4'd1) w0 <= cr_q;
-        if (st == S_LOAD && cnt == 4'd2) w3 <= cr_q;
-        if (st == S_LOAD && cnt == 4'd3) w2 <= cr_q;
-        if (st == S_LOAD && cnt == 4'd4) tot <= posn[21:0];   // loop start + length (+1 for an empty capture)
+        if (st == S_LOAD && cnt == CW'(1)) w0 <= cr_q;
+        if (st == S_LOAD && cnt == CW'(2)) w3 <= cr_q;
+        if (st == S_LOAD && cnt == CW'(3)) w2 <= cr_q;
+        if (st == S_LOAD && cnt == CW'(4)) tot <= tsum;   // loop start + length (+1 for an empty capture)
 
         // w4
         if (ld) w4 <= rr_q[39:0];
@@ -669,7 +715,7 @@ module sound #(
         else begin
             case (ps_sel)
                 PS_CONST:  w5[25:0] <= {{22{ch_start}}, ps_const};
-                PS_POSN:   w5[25:0] <= posn;
+                PS_POSN:   w5[25:0] <= posi;
                 PS_LSTART: w5[25:0] <= lstart;
                 default: ;
             endcase
@@ -683,7 +729,9 @@ module sound #(
         end
 
         // w6
-        if (ld) w6 <= rr_q[119:80];
+        // (w6[31:29], the ADPCM byte's nibble bits 2:0, start at 0, not from the
+        // row: S_ITC reads them only after S_ITB has written them)
+        if (ld) w6 <= {rr_q[119:112], 3'd0, rr_q[108:80]};
         else begin
             if (roff_zero) w6[21:0] <= 22'd0;
             else if (roff_sum) w6[21:0] <= roff_e + {19'b0, burst};
@@ -717,7 +765,7 @@ module sound #(
     // again from their stored samples.
     logic signed [25:0] contrib;
     assign contrib = mul_p[35:10];
-    assign cx = e4 ? {19'd0, cap_acc[27] && cap_acc[7], 8'd0} : {{2{contrib[25]}}, contrib};
+    assign cx = {{2{contrib[25]}}, contrib};      // (the capture no longer rounds on this adder)
     logic [1:0]  lsel, rsel;
     // (no capture: the mixer goes straight out. A game's output select plays channels 1 and 3 back
     // from capture buffers that are never written here, so they stay out of the mix as well)
@@ -728,8 +776,8 @@ module sound #(
     logic        mix_ex;                // channel 1/3 left out of the mixer
     assign mix_ex = (ent == 5'd1 && soundcnt[12]) || (ent == 5'd3 && soundcnt[13]);
     logic        mix_l, mix_r, acc_clr;
-    assign mix_l = (st == S_MIX) && cnt == 4'd2 && (selpass ? (ent[1] ? lsel[1] : lsel[0]) : !mix_ex);
-    assign mix_r = (st == S_MIX) && cnt == 4'd4 && (selpass ? (ent[1] ? rsel[1] : rsel[0]) : !mix_ex);
+    assign mix_l = (st == S_MIX) && cnt == CW'(2) && (selpass ? (ent[1] ? lsel[1] : lsel[0]) : !mix_ex);
+    assign mix_r = (st == S_MIX) && cnt == CW'(4) && (selpass ? (ent[1] ? rsel[1] : rsel[0]) : !mix_ex);
     assign acc_clr = (st == S_IDLE) && !(reg_req && !reg_ack) && tick_pend;
     always_ff @(posedge clk) if (ce) begin
         if (acc_clr || (sel_go && lsel != 2'd0)) accl <= '0;
@@ -770,27 +818,31 @@ module sound #(
 
         case (st)
             S_CLEAR: begin
-                clr <= clr + 8'd1;
-                if (clr == (CLEAR_REGS ? 8'h7F : 8'h1F)) st <= S_IDLE;
+                cnt <= cnt + 1'd1;
+`ifdef SND_CLRCNT_MUT
+                if (cnt == CW'(CLEAR_REGS ? 7'h7F : 7'h1E)) st <= S_IDLE;   // (mutant: one clock early)
+`else
+                if (&cnt) st <= S_IDLE;
+`endif
             end
 
             S_IDLE: begin
                 if (reg_req && !reg_ack) begin
-                    st <= S_REG; reg_ret <= 1'b0;
+                    st <= S_REG;
                 end else if (tick_pend) begin
                     tick_pend <= 1'b0;
                     win <= 1'b1;
                     ent <= 5'd0;
                     st <= soundcnt[15] ? S_BOUND : S_OUT;
-                    cnt <= 4'd0;
+                    cnt <= '0;
                 end
             end
 
             // between entries: serve a pending register access first
             S_BOUND: begin
-                cnt <= 4'd0;
+                cnt <= '0;
                 if (reg_req && !reg_ack) begin
-                    st <= S_REG; reg_ret <= 1'b1;
+                    st <= S_REG;
                 end else if (sel_go) begin
                     selpass <= 1'b1;
                     ent <= 5'd1;
@@ -832,26 +884,30 @@ module sound #(
                     if (reg_we && op2_v) st <= S_REG2;
                     else begin
                         reg_ack <= 1'b1;
-                        st <= reg_ret ? S_BOUND : S_IDLE;
+`ifdef SND_WIN_MUT
+                        st <= (win || tick_pend) ? S_BOUND : S_IDLE;   // (mutant: a pending tick taken for a step)
+`else
+                        st <= win ? S_BOUND : S_IDLE;
+`endif
                     end
                 end
             end
 
             S_REG2: begin
                 reg_ack <= 1'b1;
-                st <= reg_ret ? S_BOUND : S_IDLE;
+                st <= win ? S_BOUND : S_IDLE;
             end
 
 
             // two cycles: address, then both rows
             // five cycles: the register words one per clock, the run row with word 0
             S_LOAD: begin
-                cnt <= cnt + 4'd1;
-                if (cnt == 4'd4) st <= e4 ? S_CAP : S_CH;
+                cnt <= cnt + 1'd1;
+                if (cnt == CW'(4)) st <= e4 ? S_CAP : S_CH;
             end
 
             S_CH: begin
-                cnt <= 4'd0;
+                cnt <= '0;
                 fills <= 2'd2;
                 if (inactive || selpass) st <= S_MIX;   // not stored: an inactive channel mixes 0
                 else if (e_keyon) begin
@@ -862,8 +918,8 @@ module sound #(
 
             // the channel's FIFO words become the old lap (tg_we when the fetcher is not writing)
             S_RETAG: if (!ff_we) begin
-                cnt <= cnt + 4'd1;
-                if (cnt == 4'd7) st <= S_FILL;
+                cnt <= cnt + 1'd1;
+                if (cnt == CW'(7)) st <= S_FILL;
             end
 
             S_FILL: if (fill_go) begin
@@ -929,15 +985,15 @@ module sound #(
             end
 
             S_STORE: begin
-                cnt <= 4'd0;
+                cnt <= '0;
                 if (e4) begin ent <= ent + 5'd1; st <= S_BOUND; end
                 else st <= S_MIX;
             end
 
             S_MIX: begin
-                cnt <= cnt + 4'd1;
-                if (cnt == 4'd4) begin
-                    cnt <= 4'd0;
+                cnt <= cnt + 1'd1;
+                if (cnt == CW'(4)) begin
+                    cnt <= '0;
                     ent <= ent + (selpass ? 5'd2 : 5'd1);
                     st <= S_BOUND;
                 end
@@ -945,8 +1001,8 @@ module sound #(
 
             // master volume, bias, clamp (melonDS SPU::Mix)
             S_OUT: begin
-                cnt <= cnt + 4'd1;
-                if (cnt == 4'd2) begin
+                cnt <= cnt + 1'd1;
+                if (cnt == CW'(2)) begin
                     out_valid <= 1'b1;
                     win <= 1'b0;
                     selpass <= 1'b0;
@@ -964,7 +1020,7 @@ module sound #(
         end
 
         if (rst) begin
-            st <= S_CLEAR; clr <= 8'd0; tick_pend <= 1'b0; overrun <= 1'b0; win <= 1'b0;
+            st <= S_CLEAR; tick_pend <= 1'b0; overrun <= 1'b0; win <= 1'b0;
             soundcnt <= '0; bias <= '0; capcnt0 <= '0; capcnt1 <= '0; cap_start <= '0;
             busy <= '0; keyon <= '0; selpass <= 1'b0;
             ent <= '0; cnt <= '0;
@@ -973,10 +1029,10 @@ module sound #(
 
     // (no reset: the outputs matter only with out_valid)
     always_ff @(posedge clk) if (ce) begin
-        if (st == S_OUT && cnt == 4'd1) out_l <= mclamp & {16{power}};
-        if (st == S_OUT && cnt == 4'd2) out_r <= mclamp & {16{power}};
+        if (st == S_OUT && cnt == CW'(1)) out_l <= mclamp & {16{power}};
+        if (st == S_OUT && cnt == CW'(2)) out_r <= mclamp & {16{power}};
     end
-    assign out_pre = st == S_OUT && cnt == 4'd0;
+    assign out_pre = st == S_OUT && cnt == CW'(0);
     assign dac_l = {~out_l[15], out_l[14:6]};
     assign dac_r = {~out_r[15], out_r[14:6]};
 
@@ -986,18 +1042,60 @@ module sound #(
     typedef enum logic [1:0] { F_IDLE, F_HEAD, F_RUN } fstate_t;
     fstate_t     fs;
     logic [3:0]  q_wp, q_rp;
-    logic [2:0]  c_iss, c_rcv;
+    // words received; also the words issued: the parent (nds_top g_snd)
+    // answers a read with its data (mem_rvalid = mem_ack && !mem_we) and acks
+    // only a held request, so a read burst issues and receives in the same
+    // clocks; a capture word's request ends with its pop, so it issues at 0;
+    // a zero burst issues nothing (mem_req is 0, mem_addr unused)
+    logic [2:0]  c_rcv;
     logic        h_we, h_zero;
     logic [31:0] h_data;
     logic [3:0]  h_ch;
     logic [24:0] h_addr;
     logic [2:0]  h_n, h_wp;
     logic [1:0]  h_lap;
+    logic        q_tail;                // a capture's payload row is written (q_wp moves on then)
     generate if (CAPTURE) begin : g_qc
-        assign {h_we, h_data, h_ch, h_addr, h_zero, h_n, h_wp, h_lap} = q_q;
+        logic        cap_tail;
+        logic [24:0] cap_head_addr;
+        logic [38:0] q_word;
+        logic [24:0] play_addr;
+        logic        play_zero;
+        logic [2:0]  play_n;
+
+        // Every enqueue keeps its original 16-slot FIFO position. A capture uses
+        // both rows. S_CFL clears cfl_rdy when it queues a word, so the next
+        // enabled edge has no enqueue and cb_q still holds that capture word;
+        // q_wp steps on in that edge (cap_tail), not at the address row's, so
+        // the payload row takes the slot from q_wp too (the fetcher reads
+        // q_cnt and q_rp, not q_wp)
+        always_ff @(posedge clk) if (ce) begin
+            cap_tail <= cfl_go && !rst;
+            if (fs == F_HEAD) cap_head_addr <= q_word[33:9];
+        end
+        assign q_tail = cap_tail;
+        // F_IDLE reads the address row and F_HEAD reads the payload row. Even
+        // for an empty-queue push, the payload was written before F_HEAD.
+        sound_ram #(.AW(5), .DW(39)) u_queue (
+            .clk, .ce, .we(q_we || cap_tail),
+            .wa({q_wa, cap_tail || !cfl_go}),
+            .wd(cap_tail ? {1'b1, 6'd0, cb_q} : {1'b0, q_wd[37:0]}),
+            .ra({q_ra, fs != F_IDLE}), .q(q_word)
+        );
+        assign h_we = q_word[38];
+        assign h_data = q_word[31:0];
+        assign {h_ch, play_addr, play_zero, play_n, h_wp, h_lap} = q_word[37:0];
+        assign h_addr = h_we ? cap_head_addr : play_addr;
+        assign h_zero = !h_we && play_zero;
+        assign h_n = h_we ? 3'd1 : play_n;
     end else begin : g_qn
+        logic [QW-1:0] q_word;
+        sound_ram #(.AW(4), .DW(QW)) u_queue (
+            .clk, .ce, .we(q_we), .wa(q_wa), .wd(q_wd), .ra(q_ra), .q(q_word)
+        );
         assign h_we = 1'b0, h_data = 32'd0;
-        assign {h_ch, h_addr, h_zero, h_n, h_wp, h_lap} = q_q;
+        assign q_tail = 1'b0;
+        assign {h_ch, h_addr, h_zero, h_n, h_wp, h_lap} = q_word;
     end endgenerate
 
     assign q_wa = q_wp;
@@ -1013,9 +1111,13 @@ module sound #(
     assign tg_wa = ff_we ? ff_wa : {ent[3:0], cnt[2:0]};
     assign tg_wd = ff_we ? h_lap + {1'b0, c_wsum[3]} : f_wlap - 2'd1;
 
-    assign mem_req = (fs == F_RUN) && !h_zero && c_iss != h_n;
+    assign mem_req = (fs == F_RUN) && !h_zero && c_rcv != h_n;
     assign mem_we = h_we;
-    assign mem_addr = h_addr + {22'b0, c_iss};
+    `ifdef SND_CISS_MUT
+    assign mem_addr = h_addr + {22'b0, c_rcv} + {24'b0, h_we};   // (mutant: a capture word one word on)
+`else
+    assign mem_addr = h_addr + {22'b0, c_rcv};
+`endif
     assign mem_wdata = h_data;
     assign q_pop = (fs == F_RUN) && (h_we ? mem_ack : ff_we && (c_rcv + 3'd1 == h_n));
     assign q_we = (fill_go && burst != 3'd0) || cfl_go;
@@ -1024,17 +1126,20 @@ module sound #(
         case (fs)
             F_IDLE: if (q_cnt != 5'd0) fs <= F_HEAD;
             F_HEAD: begin                   // the queue RAM output follows q_rp
-                c_iss <= 3'd0; c_rcv <= 3'd0;
+                c_rcv <= 3'd0;
                 fs <= F_RUN;
             end
             F_RUN: begin
-                if (mem_req && mem_ack) c_iss <= c_iss + 3'd1;
                 if (ff_we) c_rcv <= c_rcv + 3'd1;
                 if (q_pop) fs <= F_IDLE;
             end
             default: fs <= F_IDLE;
         endcase
-        if (q_we) q_wp <= q_wp + 4'd1;
+`ifdef SND_QTAIL_MUT
+        if (q_we) q_wp <= q_wp + 4'd1;   // (mutant: q_wp at the address row, as before, without cap_slot)
+`else
+        if ((fill_go && burst != 3'd0) || q_tail) q_wp <= q_wp + 4'd1;   // (q_we but a capture's address row)
+`endif
         if (q_pop) q_rp <= q_rp + 4'd1;
         q_cnt <= q_cnt + {4'b0, q_we} - {4'b0, q_pop};
         if (rst) begin

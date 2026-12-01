@@ -35,7 +35,7 @@ module tb_bridge_eq;
     end
     initial begin
         u_ref.state = 0; u_ref.spis = 1; u_ref.pmp_wr = 0; u_ref.pmp_rd = 0; u_ref.pmp_addr_valid = 0; u_ref.spis_done = 0; u_ref.spis_tx = 0;
-        u_new.state = 0; u_new.spis = 1; u_new.pmp_wr = 0; u_new.pmp_rd = 0; u_new.pmp_addr_valid = 0; u_new.spis_done = 0; u_new.spis_tx = 0;
+        u_new.state = 0; u_new.spis = 1; u_new.pmp_wr = 0; u_new.pmp_rd = 0; u_new.pmp_addr_valid = 0; u_new.spis_tx = 0;
         repeat (20) @(posedge clk);
         for (n = 0; n < 4000; n++) begin
             x = $random(seed);

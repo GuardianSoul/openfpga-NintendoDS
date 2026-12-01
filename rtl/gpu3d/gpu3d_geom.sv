@@ -18,17 +18,24 @@
 module gpu3d_geom #(
     parameter bit GAT_FE = 1'b0,       // gpu3d_gxfront GAT_FE (core_top_ds RAM_MOVE 4)
     parameter bit SMALL = 1'b1,        // see gpu3d_gxeng
-    parameter bit DS_STRIPCLIP = 1'b1, // see gpu3d_gxeng
-    parameter bit DS_FARREJ = 1'b1,    // see gpu3d_gxeng
-    parameter bit DS_CLIPRED = 1'b1,   // see gpu3d_gxeng
+    parameter bit DS_STRIPCLIP = 1'b0, // see gpu3d_gxeng (0 since the plan-next section 18 relax)
+    parameter bit DS_FARREJ = 1'b0,    // see gpu3d_gxeng
+    parameter bit DS_CLIPRED = 1'b0,   // see gpu3d_gxeng
     parameter bit GX_CHEAP = 1'b1,     // gpu3d_gxfront CHEAP: GX cheap timing (2026-10-25); 0: melonDS's timing
     parameter bit DIV_R4 = 1'b1,       // gpu3d_gxeng: the divider two quotient bits per clock (#576/#577: +22 ALMs)
+    parameter bit RF_PUMP = 1'b0,      // gpu3d_gxeng: one register-file copy, using clk_2x
     parameter bit DIV_P2X = 1'b1,      // gpu3d_gxeng: those two bits from one subtractor on clk_2x (gpu3d_gxdiv P2X; clk_2x must run)
     parameter bit USORT = 1'b1,        // see gpu3d_gxeng: 1 sorts in the engine's microcode, no gpu3d_gxsort
     parameter bit LUNIT = 1'b0,        // see gpu3d_gxeng: 1 adds the lighting unit gpu3d_gxlight (with USORT)
     parameter int VFIN = 0,            // see gpu3d_gxeng: 1 adds the vertex-finish unit gpu3d_gxvfin (with LUNIT), 2 its lite form
     parameter bit FF = 1'b0,           // see gpu3d_gxeng: the geometry redesign (with USORT, without LUNIT and VFIN)
     parameter bit FF_VTX = 1'b0,       // see gpu3d_gxeng (with FF)
+    parameter bit FU_SHDIV = 1'b0,     // see gpu3d_gxeng (GX_PAR 3)
+    parameter bit FU_ZSH = 1'b0,       // see gpu3d_gxeng (GX_PAR 3)
+    parameter bit FU_XY1 = 1'b0,       // see gpu3d_gxeng (with FU_ZSH)
+    parameter bit FU_BG = 1'b0,        // see gpu3d_gxeng (GX_PAR 3): the finish unit's phase 1 in the background
+    parameter bit MS = 1'b0,           // see gpu3d_gxeng (GX_PAR 3): the clip-matrix rebuild on the vector MAC
+    parameter bit SPLIT = 1'b0,        // see gpu3d_gxeng (GX_PAR 3): the hardwired vertex front
     parameter bit FF_TC1 = 1'b0,       // see gpu3d_gxeng (with FF)
     parameter int GX_PAR = 0,          // see gpu3d_gxeng PAR: the number of GX_PAR steps, cumulative (docs/geometry-engine-par.md); with FF
     parameter bit ENG_M10K = 1'b1,     // gpu3d_gxeng VC_M10K, STK_M10K, VOC_M10K: its three MLAB tables in M10K (+3 blocks, -4 MLAB LABs)
@@ -193,7 +200,9 @@ module gpu3d_geom #(
         .dbg_stall(r_ds), .dbg_apply(r_da));
     // the reference front stores the raw command byte; this front stores its dispatch code
     wire  [39:0] r_e_code = {gpu3d_gxu_pkg::gx_ecode(r_e_data[39:32]), r_e_data[31:0]};
-    assign dbg_eq_bad = r_gxstat != gxstat || r_zerodot != zerodot || r_e_code != e_data || r_mx != mx ||
+    // GXSTAT bits the relax (docs/plan-next.md section 18) reads as 0 and the reference front still has
+    localparam logic [31:0] EQ_RELAX = 32'h0000_4000;
+    assign dbg_eq_bad = (r_gxstat & ~EQ_RELAX) != (gxstat & ~EQ_RELAX) || r_zerodot != zerodot || r_e_code != e_data || r_mx != mx ||
                         r_wait != io_wait || r_flush != flush_req || r_irq != irq_gxfifo || r_dlow != dma_gx_low ||
                         r_stall != gx_stall || r_te != test_exec || r_ds != dbg_stall;
 `else
@@ -236,8 +245,11 @@ module gpu3d_geom #(
         if (rst) swap_n <= '0;
 `ifdef GEOM_SWAPN_MUT
         else swap_n <= swap_n + ((swap_in && swap_n != 4'd15) ? 4'd1 : 4'd0) - (swap_ack ? 4'd1 : 4'd0);
+`elsif GEOM_SWCNT_MUT
+        else swap_n <= swap_n + {{(SNW - 1){swap_ack}}, swap_in ^ swap_ack};             // (mutant: a take and an ack at once count -2)
 `else
-        else swap_n <= swap_n + SNW'(swap_in) - SNW'(swap_ack);
+        // (+1, 0 or -1 as one addend: {-1 when only acked, the parity}, so one carry chain, not an add then a subtract)
+        else swap_n <= swap_n + {{(SNW - 1){swap_ack && !swap_in}}, swap_in ^ swap_ack};
 `endif
     end
     assign swap_go = swap_n != '0;
@@ -270,7 +282,7 @@ module gpu3d_geom #(
     logic [11:0] sort_n;
     logic        e_so_we, e_so_done;
     logic [10:0] e_so_pos, e_so_idx;
-    gpu3d_gxeng #(.SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .PAR(GX_PAR),
+    gpu3d_gxeng #(.SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .RF_PUMP(RF_PUMP), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .SPLIT(SPLIT), .PAR(GX_PAR),
                   .VC_M10K(ENG_TM10K), .STK_M10K(ENG_M10K), .VOC_M10K(ENG_TM10K)) u_eng (
         .clk, .clk_2x, .rst, .e_addr, .e_data, .mx, .e_avail, .e_pop, .e_more, .dp, .zerodot,
         .swap_go, .swap_ack, .oc_valid, .oc_rej, .oc_quad,
@@ -301,7 +313,7 @@ module gpu3d_geom #(
     // ---- tests in flight: from the model's execution to the engine's result
     always_ff @(posedge clk) begin
         if (rst) tpend <= 4'd0;
-        else tpend <= tpend + (test_exec ? 4'd1 : 4'd0) - (test_done ? 4'd1 : 4'd0);
+        else tpend <= tpend + {{3{test_done && !test_exec}}, test_exec ^ test_done};   // (+1, 0 or -1 as one addend)
     end
 
 `ifndef ALTERA_RESERVED_QIS   // (Quartus rejects $test$plusargs)

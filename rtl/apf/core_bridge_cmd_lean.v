@@ -221,6 +221,37 @@ initial begin
     target_dataslot_err <= 0;
 end
 
+    // the read word (room): picked by the address bits that tell the loading addresses apart (bit 13: the data
+    // table at 0x2xxx; bit 12: target 0x10xx or host 0x00xx; bits 6, 5, 3, 2 within those), with the full address
+    // decode (rd_hit) only enabling the load, so other addresses keep the word as before
+    wire [1:0]  rd_a32 = bridge_addr[3:2];
+    wire        rd_hit = bridge_addr[31:24] == 8'hF8 && (bridge_addr[15:12] == 4'h2 ||
+                    bridge_addr[15:8] == 8'h00 && bridge_addr[7] == 1'b0 && bridge_addr[5:4] == 2'd0 && bridge_addr[1:0] == 2'd0 &&
+                        (bridge_addr[6] || rd_a32 != 2'd3) ||       // 0x00, 04, 08, 40, 44, 48, 4C
+                    bridge_addr[15:8] == 8'h10 && bridge_addr[7:6] == 2'd0 && bridge_addr[4] == 1'b0 && bridge_addr[1:0] == 2'd0 &&
+                        (bridge_addr[5] || rd_a32 != 2'd3));        // 0x00, 04, 08, 20, 24, 28, 2C
+    wire        rd_wide = bridge_addr[13] || bridge_addr[5] && rd_a32 != 2'd0;              // 0x2xxx, 0x1024/28/2C
+`ifdef CMD_RDMUX_MUT
+    wire        rd_st = !bridge_addr[13] && !bridge_addr[5] && rd_a32 == 2'd0;     // (mutant: 0x0040 reads host_0)
+`else
+    wire        rd_st = !bridge_addr[13] && !bridge_addr[6] && !bridge_addr[5] && rd_a32 == 2'd0;    // 0x0000, 0x1000
+`endif
+    reg  [31:0] rd_w, rd_val;
+always @(*) begin
+    case (bridge_addr[13] ? 2'd0 : rd_a32)
+    2'd0: rd_w = b_datatable_q;
+    2'd1: rd_w = !t_kind[1] ? target_dataslot_slotoffset : t_kind[0] ? target_buffer_param_struct : target_buffer_resp_struct;
+    2'd2: rd_w = target_dataslot_bridgeaddr;
+    default: rd_w = target_dataslot_length;
+    endcase
+    if (rd_wide) rd_val = rd_w;
+    else if (rd_st) rd_val = bridge_addr[12] ? target_0 : host_0;
+    else if (bridge_addr[5]) rd_val = {16'h0, target_dataslot_id};     // 0x1020: parameter data, the held inputs
+    else if (bridge_addr[6]) rd_val = rd_a32 == 2'd0 ? host_40 : rd_a32 == 2'd1 ? host_44 : rd_a32 == 2'd2 ? host_48 : host_4C;
+    else if (bridge_addr[3]) rd_val = bridge_addr[12] ? target_8 : host_8;
+    else rd_val = bridge_addr[12] ? target_4 : host_4;
+end
+
 always @(posedge clk) begin
 
     // detect a rising edge on the input signal
@@ -287,40 +318,7 @@ always @(posedge clk) begin
         end
         endcase
     end
-    if(bridge_rd) begin
-        casex(bridge_addr)
-        32'hF8xx00xx: begin
-            case(bridge_addr[7:0])
-            8'h0: bridge_rd_data_out <= host_0; // command/status
-            8'h4: bridge_rd_data_out <= host_4; // parameter data pointer
-            8'h8: bridge_rd_data_out <= host_8; // response data pointer
-            8'h40: bridge_rd_data_out <= host_40; // response data regs
-            8'h44: bridge_rd_data_out <= host_44;
-            8'h48: bridge_rd_data_out <= host_48;
-            8'h4C: bridge_rd_data_out <= host_4C;
-            endcase
-        end
-        32'hF8xx10xx: begin
-            case(bridge_addr[7:0])
-            8'h0: bridge_rd_data_out <= target_0;
-            8'h4: bridge_rd_data_out <= target_4;
-            8'h8: bridge_rd_data_out <= target_8;
-            8'h20: bridge_rd_data_out <= {16'h0, target_dataslot_id}; // parameter data: the held inputs (--bridge-cmd-lean)
-            8'h24: bridge_rd_data_out <= !t_kind[1] ? target_dataslot_slotoffset : t_kind[0] ? target_buffer_param_struct : target_buffer_resp_struct;
-            8'h28: bridge_rd_data_out <= target_dataslot_bridgeaddr;
-            8'h2C: bridge_rd_data_out <= target_dataslot_length;
-            endcase
-        end
-        32'hF8xx2xxx: begin
-            bridge_rd_data_out <= b_datatable_q;
-
-        end
-        endcase
-    end
-
-
-
-
+    if(bridge_rd && rd_hit) bridge_rd_data_out <= rd_val;
 
     // host > target command executer
     case(hstate)

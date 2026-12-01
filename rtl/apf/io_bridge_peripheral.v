@@ -112,7 +112,8 @@ synch_3 s03(rx_byte_done, rx_byte_done_s, clk, rx_byte_done_r);
     reg         spis_tx;
     reg [31:0]  spis_word;
     reg [4:0]   spis_count;
-    reg         spis_done;
+    // (room: no spis_done flop, which rose the clock after ST_SEND_2; ST_READ_2 reads spis == ST_SEND_3 instead,
+    // the state only ST_SEND_2 leads to; when a select cut ST_SEND_2 short, state was reset in the same clock)
 
     reg         rx_byte_done_r_1, rx_byte_done_r_2;
 
@@ -212,7 +213,11 @@ always @(posedge clk) begin
     end
     ST_READ_2: begin
         pmp_rd <= 0;
-        if(spis_done) begin
+`ifdef IBS_SPISDONE_MUT
+        if(spis == ST_SEND_2) begin
+`else
+        if(spis == ST_SEND_3) begin
+`endif
             spis_tx <= 0;
             state <= ST_READ_3;
         end
@@ -228,7 +233,6 @@ always @(posedge clk) begin
     //
     // word transmit
     //
-    spis_done <= 0;
     case(spis)
     ST_SIDLE: begin
         spis_count <= 0;
@@ -267,7 +271,6 @@ always @(posedge clk) begin
         phy_spimosi <= 1'b1;
         phy_spimiso <= 1'b1;
         spis <= ST_SEND_3;
-        spis_done <= 1;
     end
     ST_SEND_3: begin
         spis <= ST_SIDLE;

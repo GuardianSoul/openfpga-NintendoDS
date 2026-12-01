@@ -23,4 +23,4 @@ sound.sv	s/assign q_wd = {ent\[4\], cb_q,/assign q_wd = {1'b0, cb_q,/
 sound.sv	s/20'hC0010;/20'hC0000;/
 sound.sv	s/else if (st == S_ITA \&\& adp_upd) cs_sel = CS_ADP;/else if (1'b0) cs_sel = CS_ADP;/
 sound.sv	s/2'd1: begin op1_v = r_off\[3:2\] != 2'd1;/2'd1: begin op1_v = 1'b1;/
-sound.sv	s/assign cap_sh = cap_acc\[27:8\] + {19'd0, cap_acc\[27\] \&\& cap_acc\[7\]};/assign cap_sh = cap_acc[27:8] + {19'd0, cap_acc[27] \&\& cap_acc[7:0] != 8'd0};/
+sound.sv	1i \`define CAP_RND_MUT

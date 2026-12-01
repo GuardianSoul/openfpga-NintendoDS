@@ -14,8 +14,7 @@ task automatic import_sound_storage(
            `RUNTIME_SOUND.event_count==0) else $fatal(1,"sound import storage not quiescent");
     for(int a=0;a<128;a++) begin
         `RUNTIME_SOUND.u_cpu.mem[a]=config_words[a];
-        `RUNTIME_SOUND.u_fifo.mem[a]=fifo_words[a];
-        `RUNTIME_SOUND.u_tag.mem[a]=fifo_tags[a];
+        `RUNTIME_SOUND.u_fifo.mem[a]={6'd0,fifo_tags[a],fifo_words[a]};
     end
     for(int a=0;a<32;a++)`RUNTIME_SOUND.u_run.mem[a]=runtime_rows[a];
     for(int a=0;a<8;a++)`RUNTIME_SOUND.u_cb.mem[a]=capture_words[a];

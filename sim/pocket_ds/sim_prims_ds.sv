@@ -8,6 +8,7 @@ module nds_pll_ds (
     input wire refclk, rst,
     output reg clk_bus = 0, clk_mem = 0, clk_vid = 0,
     output reg clk_cram = 0, clk_vid90 = 0, clk_sys = 0, clk_cpu = 0, clk_2x = 0,
+    output wire clk_sys_e,   // clk_sys 998 ps early on the Pocket: the same edges in simulation (the I-tag fetch port)
     output reg locked = 0
 );
     // 100.541946 MHz: 9,946 ps; bus = 3 x that period, sys = 1.5 x, video = 6 x
@@ -22,5 +23,6 @@ module nds_pll_ds (
     // clk_cpu 89.370619 MHz = 8/9 of clk_mem (11,189 ps), as the PLL's counter 6
     initial begin #3000; forever begin clk_cpu = 1; #5595; clk_cpu = 0; #5594; end end
     always @(posedge rst or negedge rst) if (rst) locked <= 0; else locked <= #2000000 1;
+    assign clk_sys_e = clk_sys;
 endmodule
 `default_nettype wire

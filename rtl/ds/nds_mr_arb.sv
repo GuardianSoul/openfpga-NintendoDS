@@ -4,7 +4,12 @@
 // wait. A request is held until ack;
 // a read then returns four words (rvalid), and the port stays with its
 // client until the fourth.
-module nds_mr_arb (
+// B_BLK (core_top_ds STORE_BW): the store's requests may be blocks too (b_n8): an 8-word read (two records), or with
+// b_we a block write of 8 words or, with b_w4, 4 (one record), its words handed over on b_wnext (nds_psram BW). The
+// kind is taken when b is granted, so the store may change it after its ack while a read's words still come.
+module nds_mr_arb #(
+    parameter bit B_BLK = 1'b0
+) (
     input  logic        clk,
     input  logic        rst,
     input  logic        a_req,
@@ -20,8 +25,12 @@ module nds_mr_arb (
     input  logic        b_we,
     input  logic [22:2] b_addr,
     input  logic [31:0] b_wdata,
+    input  logic        b_urg,              // the store's write queue is nearly full: b takes every other turn (plan-next §24 B)
+    input  logic        b_n8,               // B_BLK: a block (8 read words; a block write with b_we)
+    input  logic        b_w4,               // B_BLK: the block write is 4 words
     output logic        b_ack,
     output logic        b_rvalid,
+    output logic        b_wnext,            // B_BLK: the block write's word on b_wdata is taken
     output logic        mr_req,
     output logic        mr_we,
     output logic [22:2] mr_addr,
@@ -30,6 +39,7 @@ module nds_mr_arb (
     input  logic        mr_ack,
     input  logic        mr_rvalid,
     output logic        mr_n8,
+    output logic        mr_w4,              // B_BLK: a 4-word block write (nds_psram s_w4)
     input  logic        mr_wnext
 );
     typedef enum logic [1:0] { O_NONE, O_A, O_B } own_t;
@@ -37,12 +47,17 @@ module nds_mr_arb (
     logic [2:0] beat;
     logic       rd;                       // waiting for the read's words
     logic       last_a;
-    wire sel_n8 = own == O_A && a_n8;
+    logic       b_n8_l, b_w4_l;           // B_BLK: b's request kind, from its grant
+`ifdef MRARB_BN8_MUT
+    wire sel_n8 = own == O_A && a_n8 || own == O_B && b_n8;          // deliberate bug: b's kind live, not from its grant
+`else
+    wire sel_n8 = own == O_A && a_n8 || own == O_B && b_n8_l;
+`endif
     always_ff @(posedge clk) begin
-        if (rst) begin own <= O_NONE; rd <= 1'b0; beat <= 3'd0; last_a <= 1'b0; end
+        if (rst) begin own <= O_NONE; rd <= 1'b0; beat <= 3'd0; last_a <= 1'b0; b_n8_l <= 1'b0; b_w4_l <= 1'b0; end
         else if (own == O_NONE) begin
-            if (a_req && !(b_req && last_a && !b_we)) begin own <= O_A; last_a <= 1'b1; end     // the store's writes wait in its queue behind the CPUs and DMA
-            else if (b_req) begin own <= O_B; last_a <= 1'b0; end
+            if (a_req && !(b_req && last_a && (!b_we || b_urg))) begin own <= O_A; last_a <= 1'b1; end     // the store's writes wait in its queue behind the CPUs and DMA, unless it is nearly full
+            else if (b_req) begin own <= O_B; last_a <= 1'b0; b_n8_l <= B_BLK && b_n8; b_w4_l <= B_BLK && b_w4; end
         end else if (!rd) begin
             if (mr_ack) begin
                 if (mr_we) own <= O_NONE;
@@ -55,7 +70,9 @@ module nds_mr_arb (
     end
     wire sel_b = own == O_B;
     assign mr_n8   = sel_n8;
+    assign mr_w4   = sel_b && b_w4_l;
     assign a_wnext = own == O_A && !rd && mr_wnext;
+    assign b_wnext = B_BLK && sel_b && !rd && mr_wnext;
     assign mr_req   = own != O_NONE && !rd;
     assign mr_we    = sel_b ? b_we : a_we;
     assign mr_addr  = sel_b ? b_addr : {1'b0, a_addr};

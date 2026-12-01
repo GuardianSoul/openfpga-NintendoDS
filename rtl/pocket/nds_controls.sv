@@ -10,7 +10,9 @@
 // through. The DS has its own L, R and SELECT, which reach the game outside
 // combos.
 // Core Settings (tools/ds/settings.py) choose:
-//   SELECT + L/R      On: SELECT+L previous layout, SELECT+R next layout
+//   Screen Toggle     (toggle; combo_sel[0] = toggle != 0) 0: SELECT+L previous layout, SELECT+R next
+//                     layout; 1: Off; 2: L3 (2026-11-27): a docked controller's left stick button, next
+//                     layout (R3 stays the pen)
 //   SELECT + A/B/X/Y  On: SELECT + A/B/X/Y touch mode (2026-10-28: two
 //                     switches since #746; Off, those buttons reach the game
 //                     with SELECT)
@@ -55,8 +57,9 @@
 // within a few thousand clocks. Registers (nds_cart_scpu; one read word, as a second costs twice the first):
 //   read 4  io_r0: at the frame [7:0] keys[7:0] (the D-pad, A, B, X, Y), [8] touch, [9] analog && !top only;
 //           the sticks now (value / 8, and for the left stick whether value % 8 != 0): [15:10] {LX / 8, LX % 8 != 0},
-//           [21:16] the same for LY, [26:22] RX / 8, [31:27] RY / 8 (the firmware keeps the last frame's sample for
-//           the cursor's rate); the read takes the frame (io_pend, read 0 bit 21)
+//           [21:16] the same for LY, [26:22] cursor stick X, [31:27] cursor stick Y. The D-pad and right stick in
+//           this word are mapped to DS screen axes. The firmware uses the previous right-stick sample for the
+//           cursor's rate. The read takes the frame (io_pend, read 0 bit 21).
 //   read 0  [20:18] io_st, at the frame: {pen, touch was off on a clock since the last frame, touch mode was
 //           switched on since then}
 //   read 2  [31:18] io_set once the cache is ready (SLOTS before): {speed, gest}
@@ -74,9 +77,11 @@ module nds_controls #(
     input wire [31:0] apf_joy,              // cont1_joy {RY, RX, LY, LX}, any clock
     input wire frame,                       // one pulse per DS frame
     input wire [1:0] combo_sel,             // off: [0] SELECT + L/R, [1] SELECT + A/B/X/Y
+    input wire [1:0] toggle,                // Screen Toggle: 0 SELECT + L/R, 1 Off, 2 L3
     input wire [11:0] gest,                 // {Y, X, B, A} in touch mode: 0 Button, 1 Touch, 2 Circle,
                                             // 3 Big Circle, 4-7 Swipe Up, Left, Down, Right
     input wire [1:0] speed,                 // 0 slow, 1 normal, 2 fast
+    input wire [1:0] rotation,              // Screen Rotation: 0 off, 1 left, 2 right
     input wire [1:0] layout_set,            // Screen Layout
     input wire set_new,                     // pulse: the settings above changed
     output reg [1:0] layout = 0,            // 0 stacked, 1 top only, 2 bottom only
@@ -100,9 +105,10 @@ module nds_controls #(
     wire top_only = layout == 2'd1;
     wire [15:0] buttons;
     wire [5:0] combos;
+    wire [3:0] docked;
     psx_pocket_pad pad (.clk1x(clk), .reset_n(!reset), .apf_keys(apf_keys), .tick(frame),
         .combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}}),
-        .dpad_combo_enable(1'b0), .buttons(buttons), .combos(combos), .dpad_combos(), .docked());
+        .dpad_combo_enable(1'b0), .buttons(buttons), .combos(combos), .dpad_combos(), .docked(docked));
     // combos: [0] SELECT + L, [1] SELECT + R, [2] Y, [3] A, [4] X, [5] B
     wire c_prev  = combos[0];
     wire c_next  = combos[1];
@@ -115,10 +121,22 @@ module nds_controls #(
     always @(posedge clk) begin ana1 <= apf_type == 4'h3; ana <= ana1; end
     reg [3:0] sdir = 0;                     // the left stick as the D-pad (up, down, left, right)
     wire [15:0] keys = buttons | {12'd0, sdir};
+    // Undo the scaler's rotation for cursor movement. Positions and gestures
+    // are in DS coordinates. Inverting a quantized stick sample negates its rate.
+    wire rotate_left = rotation == 2'd1, rotate_right = rotation == 2'd2;
+    wire [3:0] cursor_dirs = rotate_left  ? {keys[UP], keys[DOWN], keys[RIGHT], keys[LEFT]} :
+                             rotate_right ? {keys[DOWN], keys[UP], keys[LEFT], keys[RIGHT]} : keys[3:0];
+    wire [4:0] rx_in = apf_joy[23:19], ry_in = apf_joy[31:27];
+    wire [9:0] cursor_stick = rotate_left  ? {rx_in, ~ry_in} :
+                              rotate_right ? {~rx_in, ry_in} : {ry_in, rx_in};
     wire pen_ana = ana && !top_only && buttons[R3];
     reg touch_on = 0;                       // touch mode as toggled (kept through top only)
     assign touch = touch_on && !top_only;
     reg [2:0] combo_d = 0;
+    // Screen Toggle L3: its rising edge (docked[2]: the pad's synchronised L3, nothing held back)
+    reg l3_d = 0;
+    wire l3_up = toggle == 2'd2 && docked[2] && !l3_d;
+    always @(posedge clk) l3_d <= docked[2];
     reg [1:0] layout_q = 0;                 // the menu's layout last applied
     wire touch_up = c_touch && !combo_d[0] && !touch_on;    // touch mode switched on (the cursor's idle count resets)
     always @(posedge clk) begin
@@ -128,7 +146,7 @@ module nds_controls #(
         end else begin
             if (set_new) layout_q <= layout_set;
             if (set_new && layout_set != layout_q) layout <= layout_set == 2'd3 ? 2'd0 : layout_set;
-            else if (c_next && !combo_d[1]) layout <= layout == 2'd2 ? 2'd0 : layout + 1'b1;
+            else if ((c_next && !combo_d[1]) || l3_up) layout <= layout == 2'd2 ? 2'd0 : layout + 1'b1;
             else if (c_prev && !combo_d[2]) layout <= layout == 2'd0 ? 2'd2 : layout - 1'b1;
             if (c_touch && !combo_d[0]) touch_on <= !touch_on;
         end
@@ -144,6 +162,17 @@ module nds_controls #(
             assign g_on[gi] = gest[3 * gi +: 3] != 3'd0;
             assign g_pen[gi] = gest[3 * gi +: 3] == 3'd1;
             assign g_gest[gi] = gest[3 * gi + 1] || gest[3 * gi + 2];
+        end
+    endgenerate
+    // Screen Rotation: a swipe goes the way it reads on the turned screen. Its kind {1, k} with k Up 0, Left 1,
+    // Down 2, Right 3 turns to the DS direction a quarter turn on: Left (the screen turned anticlockwise) k - 1,
+    // Right k + 1 (screen Up is DS Right, resp. Left, as cursor_dirs). Circles need nothing: a turn keeps them
+    // clockwise. gest_r feeds the gesture here and the firmware's settings word (io_set)
+    wire [11:0] gest_r;
+    generate
+        for (gi = 0; gi < 4; gi = gi + 1) begin : gr
+            wire [2:0] k = gest[3 * gi +: 3];
+            assign gest_r[3 * gi +: 3] = {k[2], k[2] ? k[1:0] + (rotate_right ? 2'd1 : rotate_left ? 2'd3 : 2'd0) : k[1:0]};
         end
     endgenerate
     // the point through a register here: pen_x/pen_y reach the DS on clk_sys, so the adds stay off that
@@ -181,7 +210,7 @@ module nds_controls #(
     generate if (FW == 0) begin : g_hw
     reg [21:0] joy = {2'b00, {4{5'h10}}};
     always @(posedge clk)
-        if (frame) joy <= {|apf_joy[10:8], |apf_joy[2:0], apf_joy[31:27], apf_joy[23:19], apf_joy[15:11], apf_joy[7:3]};
+        if (frame) joy <= {|apf_joy[10:8], |apf_joy[2:0], cursor_stick, apf_joy[15:11], apf_joy[7:3]};
     wire [4:0] lx = joy[4:0], ly = joy[9:5], rx = joy[14:10], ry = joy[19:15];   // value / 8
     wire lx_f = joy[20], ly_f = joy[21];                                            // value % 8 != 0
     // pressed below 0x40 / above 0xC0, released from 0x58 / at 0xA8 and below (v > 8k: v/8 > k, or v/8 = k
@@ -201,10 +230,10 @@ module nds_controls #(
     wire moving = touch && |keys[3:0];
     // the cursor's step a frame and its direction: the D-pad's (touch mode) or the right stick's; one add and
     // clamp per axis serves both (they never move it in the same frame), a zero step leaves it
-    wire [7:0] sy = touch ? (keys[UP] || keys[DOWN] ? step : 8'd0) : {4'd0, rsy};
-    wire [7:0] sx = touch ? (keys[LEFT] || keys[RIGHT] ? step : 8'd0) : {4'd0, rsx};
-    wire sy_neg = touch ? keys[UP] : !ry[4];
-    wire sx_neg = touch ? keys[LEFT] : !rx[4];
+    wire [7:0] sy = touch ? (cursor_dirs[UP] || cursor_dirs[DOWN] ? step : 8'd0) : {4'd0, rsy};
+    wire [7:0] sx = touch ? (cursor_dirs[LEFT] || cursor_dirs[RIGHT] ? step : 8'd0) : {4'd0, rsx};
+    wire sy_neg = touch ? cursor_dirs[UP] : !ry[4];
+    wire sx_neg = touch ? cursor_dirs[LEFT] : !rx[4];
     wire mv = !reset && frame && (touch || stick_move);    // the cursor moves (by q_x/q_y, below)
     wire [7:0] q_x, q_y;
     always @(posedge clk)
@@ -234,7 +263,7 @@ module nds_controls #(
                 g_step <= g_end ? 4'd0 : g_step + 1'b1;    // (a circle's repeat starts at its first point)
                 if (g_end) g_act <= g_circle && fb[g_btn];
             end else if (|g_new) begin
-                g_act <= 1; g_kind <= gest[3 * g_sel +: 3]; g_btn <= g_sel; g_step <= 0;
+                g_act <= 1; g_kind <= gest_r[3 * g_sel +: 3]; g_btn <= g_sel; g_step <= 0;
             end
         end
     wire signed [5:0] s_x = {sin12(g_step), 1'b0}, s_y = {sin12(g_step + 4'd4), 1'b0};
@@ -268,7 +297,7 @@ module nds_controls #(
     always @(posedge clk) begin
         t_off <= !frame && (t_off || !touch);
         t_up <= frame ? touch_up : t_up || touch_up;
-        if (frame) snap <= {pen, t_off, t_up, ana && !top_only, touch, keys[7:0]};
+        if (frame) snap <= {pen, t_off, t_up, ana && !top_only, touch, fb, cursor_dirs};
         if (frame) pend <= 1; else if (io_take) pend <= 0;
         // the firmware's results. The left stick's D-pad: for each direction whether this frame's sample presses
         // it and whether it holds a press, applied on every clock as above. A gesture ends at once when touch
@@ -285,9 +314,9 @@ module nds_controls #(
     end
     assign shown = shown_q;
     assign io_pend = pend;
-    assign io_r0 = {apf_joy[31:27], apf_joy[23:19], apf_joy[15:11], |apf_joy[10:8], apf_joy[7:3], |apf_joy[2:0], snap[9:0]};
+    assign io_r0 = {cursor_stick, apf_joy[15:11], |apf_joy[10:8], apf_joy[7:3], |apf_joy[2:0], snap[9:0]};
     assign io_st = snap[12:10];
-    assign io_set = {speed, gest};
+    assign io_set = {speed, gest_r};
     end endgenerate
     assign pen_x = g_vis ? g_x : cur_x;
     assign pen_y = g_vis ? g_y : cur_y;

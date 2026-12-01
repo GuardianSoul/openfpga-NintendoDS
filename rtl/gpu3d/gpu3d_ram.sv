@@ -244,7 +244,8 @@ module gpu3d_dring2 #(
     parameter int W1 = 8,
     parameter int D1 = 2,
     parameter int C  = 1,
-    parameter int AW = 5
+    parameter int AW = 5,
+    parameter STYLE = "M10K"
 ) (
     input  logic           clk,
     input  logic           we,
@@ -256,9 +257,15 @@ module gpu3d_dring2 #(
     output logic [W1-1:0]  rdata1
 );
     localparam int K0 = D0 - C, K1 = D1 - C;
+`ifdef GPU3D_DRING2_C0_MUT
+    localparam int CR = 0;                  // (mutant: the read at the write's address)
+`else
+    localparam int CR = C;
+`endif
     logic [W0+W1-1:0] q;
-    gpu3d_sram_en #(.W(W0 + W1), .AW(AW)) u_r (
-        .clk, .we, .waddr(wp), .wdata({wdata1, wdata0}), .en, .raddr(AW'(wp - AW'(C))), .rdata(q));
+    wire  [AW-1:0]    ra = AW'(wp - AW'(CR));
+    gpu3d_sram_en #(.W(W0 + W1), .AW(AW), .STYLE(STYLE)) u_r (
+        .clk, .we, .waddr(wp), .wdata({wdata1, wdata0}), .en, .raddr(ra), .rdata(q));
     generate
         if (K0 == 1) begin : g_k0
             assign rdata0 = q[W0-1:0];
@@ -284,6 +291,10 @@ module gpu3d_dring2 #(
 `ifndef SYNTHESIS
     initial if (C < 1 || K0 < 1 || K1 < 1 || D0 - C >= (1 << AW) || D1 - C >= (1 << AW) || W0 + W1 > 40)
         $error("gpu3d_dring2: C %0d, D %0d/%0d, W %0d+%0d out of range", C, D0, D1, W0, W1);
+    // the read never meets the write: an M10K's same-address read during a write is not the MLAB's (STYLE)
+    // synthesis translate_off
+    always_ff @(posedge clk) if (we && en && ra == wp) $error("gpu3d_dring2: the read meets the write at %0d", wp);
+    // synthesis translate_on
 `endif
 endmodule
 
@@ -364,6 +375,68 @@ module gpu3d_ram_be2 #(
 `ifndef SYNTHESIS
     initial if (W > 20 || (K != 1 && K != 2)) $error("gpu3d_ram_be2: W <= 20, K 1 or 2");
 `endif
+`endif
+endmodule
+// One 40-bit word a line in one M10K, written by 10-bit byte enables and read
+// at a registered address with an unregistered output (raddr a clock before
+// rdata, as a gpu3d_lram FE copy read at a register one clock on gives it:
+// gpu3d_gxfu's beat store, BG8). Single clock: the block's read address is
+// taken at the rising edge, not the falling one. A same-address read and
+// write in one clock returns undefined data (mixed-port DONT_CARE): the
+// simulation inverts the word then, so a design that relied on it fails its
+// checks. Synthesis instantiates altsyncram (byte enables are not inferred
+// for 10-bit bytes).
+module gpu3d_ram_be40 #(
+    parameter int AW = 8
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [3:0]    be,             // bytes [9:0], [19:10], [29:20], [39:30]
+    input  logic [AW-1:0] waddr,
+    input  logic [39:0]   wdata,
+    input  logic [AW-1:0] raddr,          // registered in the block: rdata is its word from the next clock
+    output logic [39:0]   rdata
+);
+`ifdef ALTERA_RESERVED_QIS
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (40),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (40),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .width_byteena_a                    (4),
+        .byte_size                          (10),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .rdcontrol_reg_b                    ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .read_during_write_mode_mixed_ports ("DONT_CARE"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk),
+        .wren_a    (we),
+        .address_a (waddr),
+        .data_a    (wdata),
+        .byteena_a (be),
+        .address_b (raddr),
+        .q_b       (rdata)
+    );
+`else
+    logic [39:0]   m [0:(1<<AW)-1];
+    logic [AW-1:0] ra_q;
+    logic          col;
+    always_ff @(posedge clk) begin
+        for (int k = 0; k < 4; k++) if (we && be[k]) m[waddr][10*k +: 10] <= wdata[10*k +: 10];
+        ra_q <= raddr;
+        col  <= we && be != 4'd0 && waddr == raddr;
+    end
+    assign rdata = col ? ~m[ra_q] : m[ra_q];
 `endif
 endmodule
 // Four W-bit tables (W <= 10) written at one address by separate enables and
@@ -510,6 +583,180 @@ module gpu3d_ram_w7 #(
 `endif
 endmodule
 
+// Fill a 64-bit cache beat and read one halfword on the same clock edge.
+// Each of the eight sites writes four subwords and reads one pair of bits.
+module gpu3d_ram_w64r16 #(
+    parameter int AW = 10
+) (
+    input  logic clk, we,
+    input  logic [AW-1:0] waddr,
+    input  logic [63:0] wdata,
+    input  logic [AW+1:0] raddr,
+    output logic [15:0] rdata
+);
+    genvar lane;
+    generate for (lane = 0; lane < 8; lane++) begin : g_lane
+        wire [7:0] stripe = {wdata[48+2*lane +: 2], wdata[32+2*lane +: 2],
+                             wdata[16+2*lane +: 2], wdata[2*lane +: 2]};
+`ifdef ALTERA_RESERVED_QIS
+        altsyncram #(
+            .operation_mode("DUAL_PORT"), .ram_block_type("M10K"),
+            .intended_device_family("Cyclone V"),
+            .width_a(8), .widthad_a(AW), .numwords_a(1 << AW),
+            .width_b(2), .widthad_b(AW + 2), .numwords_b(1 << (AW + 2)),
+            .outdata_reg_b("UNREGISTERED"), .address_reg_b("CLOCK0"),
+            .read_during_write_mode_mixed_ports("OLD_DATA"),
+            .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
+        ) u_ram (
+            .clock0(clk), .address_a(waddr), .data_a(stripe), .wren_a(we),
+            .address_b(raddr), .q_b(rdata[2*lane +: 2])
+        );
+`else
+        logic [3:0][1:0] mem [0:(1 << AW)-1];
+        always_ff @(posedge clk) begin
+            if (we) mem[waddr] <= stripe;
+            rdata[2*lane +: 2] <= mem[raddr[AW+1:2]][raddr[1:0]];
+        end
+`endif
+    end endgenerate
+endmodule
+
+// The texture cache writes a whole line in order to one way. Keep each
+// beat's low 60 bits in its original row. Store the four high nibbles
+// in one line word when the final beat arrives. Cache lookups already
+// mask the way being filled, and both data memories take the same read edge.
+// The high words use OLD_DATA for a read and write at the same address,
+// so the other way remains readable during the write.
+module gpu3d_ram_w6line #(
+    parameter int N = 2,
+    parameter int AW = 10,
+    parameter bit HALF_READ = 0
+) (
+    input  logic clk,
+    input  logic [N-1:0] we,
+    input  logic [AW-1:0] waddr,
+    input  logic [63:0] wdata,
+    input  logic [AW-1:0] raddr,
+    input  logic rhalf,
+    output logic [N-1:0][(HALF_READ ? 32 : 64)-1:0] rdata
+);
+    localparam int SW = AW - 2;
+    localparam int GROUPS = (N + 1) / 2;
+    logic [1:0] read_beat;
+    logic [2:0][3:0] high_hold;
+    logic [GROUPS-1:0][3:0][9:0] high_q;
+    logic [GROUPS-1:0][1:0][9:0] high_half_q;
+    wire final_beat = waddr[1:0] == 2'd3;
+    wire [3:0] high_bits = HALF_READ ? {wdata[63], wdata[47], wdata[31], wdata[15]} : wdata[63:60];
+    wire [3:0][9:0] high_d = {2{2'b00, high_bits, high_hold[2], 2'b00, high_hold[1], high_hold[0]}};
+    always_ff @(posedge clk) begin
+        read_beat <= raddr[1:0];
+        if ((|we) && !final_beat) high_hold[waddr[1:0]] <= high_bits;
+    end
+
+    genvar way, group, pair, lane;
+    generate for (way = 0; way < N; way = way + 1) begin : g_words
+        wire [15:0] high_line = {high_q[way / 2][2 * (way % 2) + 1][7:0],
+                                 high_q[way / 2][2 * (way % 2)][7:0]};
+        if (HALF_READ) begin : g_half
+            // Port B selects one halfword from each pair, with the same
+            // six M10Ks and read edge as the full-width low plane.
+            for (pair = 0; pair < 2; pair++) begin : g_pair
+                for (lane = 0; lane < 3; lane++) begin : g_lane
+                    wire [9:0] low_pair = {wdata[32*pair+16+5*lane +: 5], wdata[32*pair+5*lane +: 5]};
+`ifdef G3D_TC_HALF_MUT
+                    wire [AW:0] low_addr = {raddr, !rhalf};
+`else
+                    wire [AW:0] low_addr = {raddr, rhalf};
+`endif
+`ifdef ALTERA_RESERVED_QIS
+                    altsyncram #(
+                        .operation_mode("DUAL_PORT"),
+                        .ram_block_type("M10K"),
+                        .intended_device_family("Cyclone V"),
+                        .width_a(10), .widthad_a(AW), .numwords_a(1 << AW),
+                        .width_b(5), .widthad_b(AW + 1), .numwords_b(1 << (AW + 1)),
+                        .outdata_reg_b("UNREGISTERED"), .address_reg_b("CLOCK0"),
+                        .read_during_write_mode_mixed_ports("OLD_DATA"),
+                        .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
+                    ) u_low (
+                        .clock0(clk), .wren_a(we[way]), .address_a(waddr), .data_a(low_pair),
+                        .address_b(low_addr), .q_b(rdata[way][16*pair+5*lane +: 5])
+                    );
+`else
+                    logic [1:0][4:0] mem [0:(1 << AW)-1];
+                    always_ff @(posedge clk) begin
+                        if (we[way]) mem[waddr] <= low_pair;
+                        rdata[way][16*pair+5*lane +: 5] <= mem[low_addr[AW:1]][low_addr[0]];
+                    end
+`endif
+                end
+                wire [7:0] high_byte = high_half_q[way / 2][way % 2][7:0];
+                assign rdata[way][16*pair+15] = high_byte[{read_beat,1'(pair)}];
+            end
+        end else begin : g_word
+            gpu3d_ram #(.W(60), .AW(AW)) u_low (
+                .clk, .we(we[way]), .waddr, .wdata(wdata[59:0]), .raddr, .rdata(rdata[way][59:0]));
+            assign rdata[way][63:60] = high_line[{read_beat,2'b00} +: 4];
+        end
+    end endgenerate
+    generate for (group = 0; group < GROUPS; group = group + 1) begin : g_high
+        wire we0 = we[2 * group] && final_beat;
+        wire we1;
+        if (2 * group + 1 < N) begin : g_pair
+            assign we1 = we[2 * group + 1] && final_beat;
+        end else begin : g_one
+            assign we1 = 1'b0;
+        end
+        if (HALF_READ) begin : g_half
+            // One 10-bit lane per way and in-pair halfword. The read port
+            // takes both ways' lanes for just the selected halfword.
+            wire [15:0] line_bits = {high_bits, high_hold};
+            wire [1:0][7:0] bytes;
+            for (lane = 0; lane < 8; lane++) begin : g_bits
+                assign bytes[0][lane] = line_bits[2*lane];
+                assign bytes[1][lane] = line_bits[2*lane+1];
+            end
+            wire [3:0][9:0] payload = {{2{2'b00, bytes[1]}}, {2{2'b00, bytes[0]}}};
+            wire [3:0] enables = {2{we1, we0}};
+`ifdef G3D_TC_HIGH_MUT
+            wire [SW:0] half_addr = {raddr[AW-1:2], !rhalf};
+`else
+            wire [SW:0] half_addr = {raddr[AW-1:2], rhalf};
+`endif
+`ifdef ALTERA_RESERVED_QIS
+            altsyncram #(
+                .operation_mode("DUAL_PORT"),
+                .ram_block_type("M10K"),
+                .intended_device_family("Cyclone V"),
+                .width_a(40), .widthad_a(SW), .numwords_a(1 << SW),
+                .width_b(20), .widthad_b(SW + 1), .numwords_b(1 << (SW + 1)),
+                .width_byteena_a(4), .byte_size(10),
+                .outdata_reg_b("UNREGISTERED"), .address_reg_b("CLOCK0"),
+                .read_during_write_mode_mixed_ports("OLD_DATA"),
+                .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
+            ) u_high (
+                .clock0(clk), .wren_a(|enables), .byteena_a(enables),
+                .address_a(waddr[AW-1:2]), .data_a(payload),
+                .address_b(half_addr), .q_b(high_half_q[group])
+            );
+`else
+            logic [3:0][9:0] mem [0:(1 << SW)-1];
+            initial for (int i = 0; i < (1 << SW); i++) mem[i] = '0;
+            always_ff @(posedge clk) begin
+                for (int i = 0; i < 4; i++)
+                    if (enables[i]) mem[waddr[AW-1:2]][i] <= payload[i];
+                high_half_q[group] <= half_addr[0] ? mem[half_addr[SW:1]][3:2] : mem[half_addr[SW:1]][1:0];
+            end
+`endif
+        end else begin : g_word
+            gpu3d_ram_be4 #(.W(10), .AW(SW)) u_high (
+                .clk, .we({we1,we1,we0,we0}), .waddr(waddr[AW-1:2]), .wdata(high_d),
+                .raddr(raddr[AW-1:2]), .rdata(high_q[group]));
+        end
+    end endgenerate
+endmodule
+
 // True dual-port RAM on two clocks (a double-pumped block, docs/phase2-integration.md
 // "Double-pumped RAMs"): port A only reads, on clk_a; port B reads or writes, on clk_b
 // (2 x clk_a, phase 0, in its users). Registered reads, unregistered outputs; power-up 0.
@@ -577,6 +824,77 @@ module gpu3d_tdp2c #(
     always @(posedge clk_b) if (b_we) wt = $realtime;
     always @(posedge clk_a) #0 if (wt == $realtime) $error("gpu3d_tdp2c: a port-B write at a port-A read's edge");
     // synthesis translate_on
+`endif
+`endif
+endmodule
+
+// The two-way texture tag RAM keeps both way lanes at the same address.
+// Port A reads the head. Port B alternates scanner reads and lane writes.
+module gpu3d_tdp2c_be2 #(
+    parameter int AW = 8
+) (
+    input  logic          clk_a,
+    input  logic [AW-1:0] a_addr,
+    output logic [19:0]   a_q,
+    input  logic          clk_b,
+    input  logic [AW-1:0] b_addr,
+    input  logic          b_we,
+    input  logic [1:0]    b_be,
+    input  logic [19:0]   b_d,
+    output logic [19:0]   b_q
+);
+`ifdef ALTERA_RESERVED_QIS
+    altsyncram #(
+        .operation_mode                     ("BIDIR_DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (20),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (20),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .outdata_reg_a                      ("UNREGISTERED"),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK1"),
+        .indata_reg_b                       ("CLOCK1"),
+        .wrcontrol_wraddress_reg_b          ("CLOCK1"),
+        .width_byteena_b                    (2),
+        .byte_size                          (10),
+        .byteena_reg_b                      ("CLOCK1"),
+        .read_during_write_mode_port_a      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_port_b      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_mixed_ports ("DONT_CARE"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk_a),
+        .clock1    (clk_b),
+        .address_a (a_addr),
+        .data_a    (20'd0),
+        .wren_a    (1'b0),
+        .q_a       (a_q),
+        .address_b (b_addr),
+        .data_b    (b_d),
+        .byteena_b (b_be),
+        .wren_b    (b_we),
+        .q_b       (b_q)
+    );
+`else
+    logic [19:0] mem [0:(1 << AW)-1];
+    initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0;
+    always_ff @(posedge clk_a) a_q <= mem[a_addr];
+    always_ff @(posedge clk_b)
+        for (int lane = 0; lane < 2; lane++) begin
+            if (b_we && b_be[lane]) begin
+                mem[b_addr][10*lane +: 10] <= b_d[10*lane +: 10];
+                b_q[10*lane +: 10] <= b_d[10*lane +: 10];
+            end else b_q[10*lane +: 10] <= mem[b_addr][10*lane +: 10];
+        end
+`ifndef SYNTHESIS
+    realtime wt = -1.0;
+    always @(posedge clk_b) if (b_we) wt = $realtime;
+    always @(posedge clk_a) #0 if (wt == $realtime) $error("gpu3d_tdp2c_be2: port B must write on the intervening edge");
 `endif
 `endif
 endmodule
@@ -686,6 +1004,84 @@ module gpu3d_lmac2 #(
     always_ff @(posedge clk) begin
         a0_r <= a0; b0_r <= b0; a1_r <= a1; b1_r <= b1;
         if (en) q <= (ld ? WR'(64'h8000_0000_0000_0000) : q) + WR'(a0_r * b0_r) + WR'(a1_r * b1_r);
+    end
+`endif
+endmodule
+
+// One copy of the GX register file. A and B read on the system edge.
+// The buffered write uses B at the intervening edge, with B read disabled
+// so qb keeps the previous read for the whole operand cycle.
+module gpu3d_gxrf (
+    input  logic        clk, clk_2x,
+    input  logic [10:0] ra,
+    input  logic [9:0]  rb,
+    input  logic        we,
+    input  logic [10:0] wa,
+    input  logic [31:0] wd,
+    output logic [31:0] qa, qb
+);
+    // These clocks also feed pumped caches. Keep the RF phase registers
+    // distinct so its half-cycle constraints remain local to this table.
+    (* preserve, dont_merge *) logic sys_phase = 1'b0;
+    (* preserve, dont_merge *) logic phase_q = 1'b0;
+    logic we_q = 1'b0;
+    logic [10:0] wa_q;
+    logic [31:0] wd_q;
+
+    always_ff @(posedge clk) begin
+        sys_phase <= ~sys_phase;
+        we_q <= we;
+        wa_q <= wa;
+        wd_q <= wd;
+    end
+    always_ff @(posedge clk_2x) phase_q <= sys_phase;
+
+    wire mid = sys_phase != phase_q;
+    wire [10:0] b_addr = mid ? wa_q : {1'b0, rb};
+    wire b_write = mid && we_q;
+`ifdef GX_RF_READ_MUT
+    wire b_read = 1'b1;
+`else
+    wire b_read = !mid;
+`endif
+`ifdef ALTERA_RESERVED_QIS
+    wire [34:0] a_result, b_result;
+    wire [34:0] write_data = {3'd0, wd_q};
+    assign qa = a_result[31:0];
+    assign qb = b_result[31:0];
+
+    genvar lane;
+    generate
+        for (lane = 0; lane < 7; lane = lane + 1) begin : g_lane
+            altsyncram #(
+                .operation_mode("BIDIR_DUAL_PORT"),
+                .ram_block_type("M10K"),
+                .intended_device_family("Cyclone V"),
+                .width_a(5), .widthad_a(11), .numwords_a(2048),
+                .width_b(5), .widthad_b(11), .numwords_b(2048),
+                .outdata_reg_a("UNREGISTERED"), .outdata_reg_b("UNREGISTERED"),
+                .address_reg_b("CLOCK1"), .indata_reg_b("CLOCK1"),
+                .wrcontrol_wraddress_reg_b("CLOCK1"),
+                .read_during_write_mode_port_b("NEW_DATA_NO_NBE_READ"),
+                .read_during_write_mode_mixed_ports("DONT_CARE"),
+                .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
+            ) u_ram (
+                .clock0(clk), .clock1(clk_2x),
+                .rden_a(1'b1), .rden_b(b_read),
+                .address_a(ra), .data_a(5'd0), .wren_a(1'b0),
+                .q_a(a_result[5*lane +: 5]),
+                .address_b(b_addr), .data_b(write_data[5*lane +: 5]),
+                .wren_b(b_write), .q_b(b_result[5*lane +: 5])
+            );
+        end
+    endgenerate
+`else
+    logic [31:0] mem [0:2047];
+    initial for (int k = 0; k < 2048; k++) mem[k] = '0;
+    always_ff @(posedge clk) qa <= mem[ra];
+    always_ff @(posedge clk_2x) begin
+        if (b_write) mem[b_addr] <= wd_q;
+        if (b_read) qb <= b_write ? wd_q : mem[b_addr];
     end
 `endif
 endmodule

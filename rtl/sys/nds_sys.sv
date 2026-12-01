@@ -16,7 +16,8 @@
 //   0x4100000 IPCFIFORECV
 module nds_sys #(
     parameter bit DMA_FAST = 0,
-    parameter bit DMA_FILL1 = 0,        // sys_dma FILL1: a fill-word run reads its word once         // sys_dma FAST: combined main-RAM units (m_unit, m_dst)
+    parameter bit DMA_FILL1 = 0,
+    parameter bit DMA_UALL = 0,         // sys_dma UALL (nds_fabric DMA_UALL): every ARM9 unit with a DS route as one request        // sys_dma FILL1: a fill-word run reads its word once         // sys_dma FAST: combined main-RAM units (m_unit, m_dst)
     parameter bit PUMP     = 0          // sys_math's u_res written on clk2 (sys_ram64w, 2 -> 1 M10K) and its sqrt on clk2
 ) (
     input  logic        clk,
@@ -156,7 +157,7 @@ module nds_sys #(
     // ---- blocks
     logic [7:0]  dma_en;
     logic [3:0]  dirq9, dirq7;
-    sys_dma #(.FAST(DMA_FAST), .FILL1(DMA_FILL1)) u_dma (
+    sys_dma #(.FAST(DMA_FAST), .FILL1(DMA_FILL1), .UALL(DMA_UALL)) u_dma (
         .clk, .rst, .cnt_we(wr && d_dma && dsel == 2'd2 && cnt_ok), .cpu(io_cpu), .ch(dch),
         .be(io_be), .wdata(io_wdata), .en_q(dma_en),
         .reg_gnt(!cpu_rg), .reg_raddr(dma_raddr), .reg_rd,
@@ -203,7 +204,7 @@ module nds_sys #(
     wire d_res = d_math && (w[3:2] == 2'b10 || w[3:0] == 4'd13);   // results, from sys_math's RAM
     // synthesis translate_off
     // +mathmon: every ARM9 access to DIVCNT..SQRT_PARAM with each unit's state
-    // (D/S: busy, with the system cycles left), for timing-dependent readers
+    // (D/S: busy, with the divider's iterations left / the root's next nibble), for timing-dependent readers
     logic [63:0] mm_cyc = 0;
     bit          mm_on;
     initial mm_on = $test$plusargs("mathmon");
@@ -212,7 +213,7 @@ module nds_sys #(
         if (mm_on && io_req && d_math)
             $display("mathmon %0d %s %03x %08x be %x div %s%0d sqrt %s%0d", mm_cyc, io_we ? "W" : "R",
                      12'h280 + {w[3:0], 2'b00}, io_we ? io_wdata : math_rd, io_be,
-                     u_math.dst == 2'd0 ? "idle" : "busy", u_math.dcnt, u_math.sst == 2'd0 ? "idle" : "busy", u_math.scnt);
+                     u_math.dst == 2'd0 ? "idle" : "busy", 7'(u_math.dim) + 7'd1, u_math.sst == 2'd0 ? "idle" : "busy", u_math.sit);
     end
     // synthesis translate_on
 
@@ -226,32 +227,34 @@ module nds_sys #(
     assign wake7 = |(i7_ie & i7_if);
 
     // ---- read data: flops muxed in the request cycle, RAMs the next
-    logic [31:0] ff_rd;
-    logic [3:0]  src_q;             // 0 flops, 2 FIFO, 8 DIV/SQRT results, else rg_kind
-    logic        lane_q, en_q;
+    // Every source is 0 outside the bits it supplies, so the read is an OR: the flop word holds only its own fields
+    // (IF, not IME/IE, whose reads come from the register copy; a DMA CNT read's enable at bit 31), and the RAM words
+    // pass through selects decoded at the request edge (the register copy's per bit group, by kind: 1 lane, 3 IME,
+    // 4 timer, 5 DIVCNT, 6 SQRTCNT, 7 DMA CNT)
+    logic [31:0] ff_or;
+    logic [5:0]  rw_g;              // the register copy's bits read: 31; 30:16; 15; 14 and 1; 13:2; 0
+    logic        lane_q, recv_q, mres_q;
+    wire  [2:0]  k = rg_hit ? rg_kind : 3'd0;
     always_ff @(posedge clk) begin
-        ff_rd <= d_tmr  ? {16'd0, a9 ? t9_rd[15:0] : t7_rd[15:0]} :
+        ff_or <= d_tmr  ? {16'd0, a9 ? t9_rd[15:0] : t7_rd[15:0]} :
                  d_sync ? {16'd0, sync_rd} :
                  d_cnt  ? {16'd0, cnt_rd} :
-                 d_irq  ? (a9 ? i9_if : i7_if) :
-                 d_math ? math_rd : 32'd0;
-        src_q  <= d_recv ? 4'd2 : d_res ? 4'd8 : rg_hit ? {1'b0, rg_kind} : 4'd0;
+                 d_irq && w[0] ? (a9 ? i9_if : i7_if) :
+                 d_math ? math_rd :
+                 d_dma && dsel == 2'd2 ? {dma_en[{io_cpu, dch}], 31'd0} : 32'd0;
+        rw_g   <= {k == 3'd1 || k == 3'd4, k == 3'd1 || k == 3'd4 || k == 3'd7, k == 3'd1 || k == 3'd7,
+                   k == 3'd1 || k == 3'd6 || k == 3'd7, k == 3'd1 || k == 3'd5 || k == 3'd6 || k == 3'd7,
+                   k == 3'd1 || k == 3'd3 || k == 3'd7};
+        recv_q <= d_recv;
+        mres_q <= d_res;
         lane_q <= rg_lane;
-        en_q   <= dma_en[{io_cpu, dch}];
         io_hit <= io_req && (d_dma || d_tmr || d_sync || d_cnt || d_send || d_recv || d_irq || d_math);
     end
     wire [31:0] rw = lane_q ? reg_rd[63:32] : reg_rd[31:0];
-    always_comb begin
-        unique case (src_q)
-            4'd1: io_rdata = rw;
-            4'd2: io_rdata = recv_rd;
-            4'd3: io_rdata = {31'd0, rw[0]};
-            4'd4: io_rdata = {rw[31:16], ff_rd[15:0]};
-            4'd5: io_rdata = {16'd0, ff_rd[15:14], rw[13:2], ff_rd[1:0]};
-            4'd6: io_rdata = {16'd0, ff_rd[15], rw[14:1], ff_rd[0]};
-            4'd7: io_rdata = {en_q, rw[30:0]};
-            4'd8: io_rdata = math_res;
-            default: io_rdata = ff_rd;   // 0
-        endcase
-    end
+`ifdef SYS_RDOR_MUT
+    wire [31:0] rw_m = {rw_g[5], {15{rw_g[4]}}, rw_g[3], rw_g[2], {12{rw_g[1]}}, rw_g[2], rw_g[2]};
+`else
+    wire [31:0] rw_m = {rw_g[5], {15{rw_g[4]}}, rw_g[3], rw_g[2], {12{rw_g[1]}}, rw_g[2], rw_g[0]};
+`endif
+    assign io_rdata = (rw & rw_m) | ff_or | (recv_rd & {32{recv_q}}) | (math_res & {32{mres_q}});
 endmodule

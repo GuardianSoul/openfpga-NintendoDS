@@ -7,12 +7,16 @@ other hardware) was written from scratch for this core, against
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/guardiansoul7)
 
-> **Status (0.5.4, 2026-11-27): experimental.** Many games boot and play,
+> **Status (0.5.5, 2026-12-01): experimental.** Many games boot and play,
 > with sound and saves, but the core has fundamental speed limits: its 3D
-> geometry engine is about 2–3 times slower than a DS's, so 3D-heavy games
+> geometry engine is still about 1.7 times slower than a DS's in busy scenes, so 3D-heavy games
 > can slow down or show missing lines, and some 3D effects are switched
 > off to fit the chip. See [Pocket limitations](#pocket-limitations) and
 > [Known issues](#known-issues) before you try it.
+>
+> See the [game list](https://guardiansoul.github.io/openfpga-NintendoDS/compatibility.html)
+> for how games run, and vote how yours do. If a game doesn't run right,
+> please describe what goes wrong and where in the game, so it can be fixed.
 
 ## What you need
 
@@ -90,8 +94,9 @@ Under **Core Settings** in the Pocket menu. Defaults are in bold.
 | Setting | Choices | What it does |
 | --- | --- | --- |
 | Screen Rotation | **Off**, Left, Right | Turns the picture for games played with the DS held like a book |
-| Screen Toggle | **SELECT + L/R**, Off | The layout combos above; Off sends L and R to the game with Select |
-| Cursor Toggle | **SELECT + A/B/X/Y**, Off | The touch mode combo; Off sends the buttons to the game with Select |
+| Fill Single Screen | Checkbox, **off** | Top-only and bottom-only layouts fill the Pocket's whole screen |
+| Screen Toggle | Off, **SELECT + L/R** | The layout combos above; Off sends L and R to the game with Select |
+| Cursor Toggle | Off, **SELECT + A/B/X/Y** | The touch mode combo; Off sends the buttons to the game with Select |
 | Touch: Cursor Speed | Slow, **Normal**, Fast | How fast the D-pad moves the touch cursor (1, 3 or 6 pixels a frame) |
 | Touch: A Button | None, **Touch**, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right | What A does in touch mode: None sends the button to the game; Touch touches while held; the others run a gesture from the cursor |
 | Touch: B Button, X Button, Y Button | **None**, Touch, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right | The same for B, X and Y |
@@ -110,14 +115,14 @@ The Pocket lacks some of the DS's hardware, so these can't work:
 
 ## Known issues
 
-As of 0.5.4 (2026-11-27):
+As of 0.5.5 (2026-12-01):
 
-- **3D effects are switched off** to fit the chip: shadow polygons, toon and
-  highlight shading, fog, edge marking and anti-aliasing. Games draw without
+- **3D effects are switched off** to fit the chip: shadow polygons,
+  fog, edge marking and anti-aliasing. Games draw without
   them. The 2D mosaic effect is off too. These are temporary: the source
   can build them all, and they come back as room is found.
 - **The heaviest 3D scenes can still run a little below full speed.** The
-  geometry engine is about 2–3 times slower than a DS's there.
+  geometry engine is still about 1.7 times slower than a DS's there.
 - **Line glitches:** the busiest 3D scenes can still draw too slowly, which
   shows as grey, black or missing lines, though far less often than in 0.5.3.
 - **2D flicker:** screens that rewrite their 2D graphics very often can
@@ -135,7 +140,7 @@ As of 0.5.4 (2026-11-27):
 The core's rules come from measurements on a real DS. Where the Pocket's
 memory or chip budget forces a difference, it is recorded. The core's
 timing against a real DS, measured on the Pocket, is listed row by row in
-[TIMING.md](TIMING.md). The main differences as of 0.5.4:
+[TIMING.md](TIMING.md). The main differences as of 0.5.5:
 
 - The ARM9's caches are larger than the DS's: 16 KiB instruction (4-way,
   as on the DS) and 8 KiB data (2-way), instead of 8 KiB and 4 KiB, both

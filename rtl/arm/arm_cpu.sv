@@ -22,9 +22,11 @@ module arm_cpu import arm_pkg::*; #(
   parameter bit          A9_CORE     = 1'b0,   // 1: the ARM9 is arm9_core (stall pipeline, docs/arm9-stall.md; needs A7_DS), 0: arm_core
   parameter              A9_RF       = "M10K", // arm9_core's register file (M10K or MLAB)
   parameter bit          SLOW        = 1'b0,   // the CPUs at clk_sys (67 MHz): smaller forms (arm_core/arm9_mem SLOW)
-  parameter bit          SEP_RST     = 1'b0    // 1: arm9_core takes rst9 and arm7_ds rst7 (copies of rst on the same edge, placed by each core)
+  parameter bit          SEP_RST     = 1'b0,   // 1: arm9_core takes rst9 and arm7_ds rst7 (copies of rst on the same edge, placed by each core)
+  parameter bit          ITAG_ECLK   = 1'b0    // arm9_mem ITAG_ECLK
 ) (
   input  logic        clk,
+  input  logic        clk_it,           // ITAG_ECLK: arm9_mem clk_it
   input  logic        rst,
   input  logic        rst9,
   input  logic        rst7,
@@ -61,6 +63,8 @@ module arm_cpu import arm_pkg::*; #(
   output logic [31:0] a7_i_addr,
   input  logic [31:0] a7_i_rdata,
   input  logic        a7_i_ok,
+  output logic        a7_i_hs,      // A7_DS: arm7_ds's halfword select (pc_f[1]) for the port's a7_i_rhw
+  input  logic [15:0] a7_i_rhw,     // A7_DS: the fetch word's halfword by a7_i_hs, selected in the port (arm7_ds RHW)
   output logic        a7_d_req,
   output logic        a7_d_we,
   output logic [3:0]  a7_d_be,
@@ -143,8 +147,8 @@ module arm_cpu import arm_pkg::*; #(
   assign m9_dreq  = d_req && !d_tid;
   assign m9_cpreq = cp_req && !d_tid;
 
-  arm9_mem #(.RESET_CTRL(RESET_CTRL9), .WAYS(ARM9_WAYS), .IWAYS(ARM9_IWAYS != 0 ? ARM9_IWAYS : ARM9_WAYS), .BURST(ARM9_BURST), .SLOW(SLOW), .A9C_RETURN(A9_CORE), .EVB(ARM9_EVB), .EVBW(ARM9_EVBW), .EARLYD(ARM9_EARLYD), .OPT(A9_OPT), .XD(A9_XD), .XI(A9_XI)) u_mem9 (
-    .clk(clk), .rst(rst),
+  arm9_mem #(.ITAG_ECLK(ITAG_ECLK), .RESET_CTRL(RESET_CTRL9), .WAYS(ARM9_WAYS), .IWAYS(ARM9_IWAYS != 0 ? ARM9_IWAYS : ARM9_WAYS), .BURST(ARM9_BURST), .SLOW(SLOW), .A9C_RETURN(A9_CORE), .EVB(ARM9_EVB), .EVBW(ARM9_EVBW), .EARLYD(ARM9_EARLYD), .OPT(A9_OPT), .XD(A9_XD), .XI(A9_XI)) u_mem9 (
+    .clk(clk), .clk_it(clk_it), .rst(rst),
     .i_req(m9_ireq), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr),
     .i_rdata(m_i_rdata), .i_hsel(i_hsel), .i_rhw(m_i_rhw), .i_rcls(m_i_rcls), .i_rtop(m_i_rtop), .i_ok(m_i_ok), .i_abort(m_i_abort),
     .d_req(m9_dreq), .d_kill(m9_kill), .d_we(d_we), .d_priv(d_priv), .d_be(d_be), .d_addr(d_addr),
@@ -159,10 +163,10 @@ module arm_cpu import arm_pkg::*; #(
     logic        l_wen, l_ret, l_halted;
     logic [4:0]  l_wa;
     logic [31:0] l_wd, l_pc, l_cpsr;
-    arm7_ds u_a7 (
+    arm7_ds #(.RHW(1'b1)) u_a7 (   // DevZelda2: the SPSRs in an MLAB (same cycles), the block to the ARM7 caches
       .clk(clk), .rst(SEP_RST ? rst7 : rst), .run(run[1]), .reset_pc(reset_pc1), .hivecs(hivecs7), .irq(irq[1]), .fiq(fiq[1]),
       .wake(wake7),
-      .i_req(a7_i_req), .i_addr(a7_i_addr), .i_rdata(a7_i_rdata), .i_ok(a7_i_ok),
+      .i_req(a7_i_req), .i_addr(a7_i_addr), .i_rdata(a7_i_rdata), .i_ok(a7_i_ok), .i_hs(a7_i_hs), .i_rhw(a7_i_rhw),
       .d_req(a7_d_req), .d_we(a7_d_we), .d_be(a7_d_be), .d_addr(a7_d_addr), .d_wdata(a7_d_wdata),
       .d_rdata(a7_d_rdata), .d_ok(a7_d_ok),
       .dbg_wen(l_wen), .dbg_wa(l_wa), .dbg_wd(l_wd), .dbg_retire(l_ret), .dbg_pc(l_pc), .dbg_cpsr(l_cpsr),
@@ -179,6 +183,7 @@ module arm_cpu import arm_pkg::*; #(
   end else begin : g_a7core
     assign a7_i_req   = i_req && i_tid;
     assign a7_i_addr  = i_addr;
+    assign a7_i_hs    = 1'b0;
     assign a7_d_req   = d_req && d_tid;
     assign a7_d_we    = d_we;
     assign a7_d_be    = d_be;

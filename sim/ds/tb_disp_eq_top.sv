@@ -51,7 +51,8 @@ module tb_disp_eq_top
     output logic        st_we, st_eng,
     output logic [4:0]  st_addr,
     output logic [31:0] st_data,
-    output logic [3:0]  q_state          // {Q_PRE copy step running, q}
+    output logic [3:0]  q_state,         // {Q_PRE copy step running, q}
+    output logic [31:0] en_chk, en_err   // the layer-enable rule's checks and failures (below)
 );
     blk_t blk;
     assign vr_blk = blk;
@@ -71,4 +72,30 @@ module tb_disp_eq_top
     assign st_addr = u.st_addr;
     assign st_data = u.st_data;
     assign q_state = {u.pc != 4'd0, 3'(u.q)};
+    // the layer-enable rule (DISPCNT 8..12, R168 relaxed, plan-next 18): two
+    // stages from the HBlank sequencer (melonDS): the enables used for a line
+    // are those sampled at this Q_PRE AND those sampled two Q_PREs earlier
+    // (an enable shows two lines later, a disable at once). A spec model on
+    // the engine's own samples (dlatch[x][0][5:1] is DISPCNT[12:8] at Q_PRE);
+    // the version before the relax (three stages) fails it
+    logic       pre_d [2];
+    logic [4:0] eh0 [2], eh1 [2];
+    initial begin en_chk = 32'd0; en_err = 32'd0; end
+    always_ff @(posedge clk) begin
+        logic [31:0] c, e;
+        c = en_chk; e = en_err;
+        for (int x = 0; x < 2; x++) begin
+            pre_d[x] <= !rst && u.q == 3'd2 && u.pc == 4'd0 && (x == 0 ? powcnt1[1] : powcnt1[9]);
+            if (rst) begin
+                eh0[x] <= 5'd0; eh1[x] <= 5'd0;
+            end else if (pre_d[x]) begin
+                logic [4:0] dn;
+                dn = u.dlatch[x][0][5:1];
+                eh1[x] <= eh0[x]; eh0[x] <= dn;
+                c = c + 32'd1;
+                if (u.layer_en[x] != (eh1[x] & dn)) e = e + 32'd1;
+            end
+        end
+        en_chk <= c; en_err <= e;
+    end
 endmodule

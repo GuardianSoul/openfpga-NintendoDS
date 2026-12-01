@@ -93,7 +93,12 @@ module nds_fabric #(
     // DMA_PMM (clk_sys, 0 off, <= 63): a DMA's main->main read is granted no sooner than DMA_PMM clocks after the
     // last one (the DS's 18 system cycles a word, unitmem DMAMM: 36; the core took 7.62). Only that read waits;
     // its write and the other masters are not held, and the DMA's own CPU stays out as in DMA_PACE's gap
-    parameter integer DMA_PMM = 0
+    parameter integer DMA_PMM = 0,
+    // DMA_UALL (with DMA_FAST; plan-next 16.15): every unit sys_dma marks (UALL: 16-bit too, and sources other than
+    // main RAM) is read and written in one grant: a read that ends in S_DONE hands over to the unit's write there
+    // (16-bit: the half read, both lanes; the destination's half enabled) and dm_ack comes once, with the write.
+    // The 32-bit main-RAM units keep their earlier handoffs (a line hit in S_GO, the fill's last beat). 0: as before
+    parameter integer DMA_UALL = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -324,17 +329,22 @@ module nds_fabric #(
     logic [1:0]   g_cls;
     logic [1:0]   g_w;
     logic         ra_fill;       // DMA_RA: a read-ahead's words arriving
-    logic [2:0]   ra_fw;
-    logic         ra_sl;         // its slot (2 + ra_sl)
-    logic [21:4]  ra_q;          // its quad
+    // its slot (2 + ra_sl): the DMA line the unit isn't using. dsl keeps naming the other one while it runs: during a
+    // read-ahead only DMA reads that hit go, and only the other line can hit (the read-ahead's is invalid until it
+    // ends, and no fill can make it valid: a DMA fill writes slot 2 + dsl), so their d3 is dsl again
+`ifdef FAB_RASL_MUT
+    wire          ra_sl = dsl;                                  // (mutant: the unit's own line)
+`else
+    wire          ra_sl = !dsl;
+`endif
     // DMA_B8: the two DMA lines hold 32 bytes each, words {1, slot, word}; the others keep 16 at {0, 0, class, word}
     generate if (DMA_B8 != 0) begin : g_lb8
         gpu2d_mlab #(.W(32), .AW(5), .STYLE("M10K")) u_lb (.clk, .we((st == S_FILL && mr_rvalid && !blk) || (ra_fill && mr_rvalid)),
-            .waddr(ra_fill ? {1'b1, ra_sl, ra_fw} : cls[1] ? {1'b1, cls[0], fw} : {2'b00, cls[0], fw[1:0]}), .wdata(mr_rdata),
+            .waddr({ra_fill || cls[1], ra_fill ? ra_sl : cls[1] && cls[0], ra_fill || cls[1] ? fw[2] : cls[0], fw[1:0]}), .wdata(mr_rdata),
             .raddr(lb_ra), .rdata(lb_q));
     end else begin : g_lb4
-        gpu2d_mlab #(.W(32), .AW(4), .STYLE("M10K")) u_lb (.clk, .we((st == S_FILL && mr_rvalid && !blk) || (ra_fill && mr_rvalid)),
-            .waddr(ra_fill ? {1'b1, ra_sl, ra_fw[1:0]} : {cls, fw[1:0]}), .wdata(mr_rdata),
+        gpu2d_mlab #(.W(32), .AW(4), .STYLE("MLAB")) u_lb (.clk, .we((st == S_FILL && mr_rvalid && !blk) || (ra_fill && mr_rvalid)),
+            .waddr(ra_fill ? {1'b1, ra_sl, fw[1:0]} : {cls, fw[1:0]}), .wdata(mr_rdata),
             .raddr(lb_ra), .rdata(lb_q));
     end endgenerate
 
@@ -381,7 +391,14 @@ module nds_fabric #(
 `else
     wire [21:4] dm_qs = {dm_src[21:5], DMA_B8 == 0 && dm_src[4]};
 `endif
-    wire d3s = DMA_RA != 0 && lb_v[3] && lb_tag[3] == dm_qs;
+    // (DMA_B8: the DMA lines' tag bit 4 is always 0, as dm_qs's and uq's: every write to slots 2/3 gives it 0, the
+    // S_FILL tag's !d_line (cls 2/3 is mst 0) and the read-ahead's ra_q (uq_n's bit 4); so the compares leave it out
+    // and the two flops go)
+`ifdef FAB_TAG4_MUT
+    wire d3s = DMA_RA != 0 && lb_v[3] && lb_tag[3][21:5] == dm_qs[21:5] && (DMA_B8 == 0 || lb_tag[3][4] == dm_src[4]);   // (mutant: bit 4 against the source's)
+`else
+    wire d3s = DMA_RA != 0 && lb_v[3] && lb_tag[3][21:5] == dm_qs[21:5] && (DMA_B8 != 0 || lb_tag[3][4] == dm_qs[4]);
+`endif
     // A DMA write invalidates every matching line and never reads the
     // selected slot. Only a read needs the source comparison for slot 3.
 `ifdef FAB_DMA_SLOT_MUT
@@ -389,13 +406,14 @@ module nds_fabric #(
 `else
     wire d3 = !dm_we && d3s;
 `endif
-    wire dm_hit = !dm_we && dm_src[31:24] == 8'h02 && ((lb_v[2] && lb_tag[2] == dm_qs) || d3s);
+    wire dm_hit = !dm_we && dm_src[31:24] == 8'h02 && ((lb_v[2] && lb_tag[2][21:5] == dm_qs[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == dm_qs[4])) || d3s);
     // synthesis translate_off
     always_ff @(posedge clk)
         if (!rst && dm_req && !dm_we && dm_src !== dm_addr)
             $display("nds_fabric: ERROR: a DMA read's dm_src %h is not dm_addr %h at %0t", dm_src, dm_addr, $time);
     // synthesis translate_on
     logic [1:0] last;
+    localparam bit A9_TURN = SN_FIRST != 0 && A7_IO != 0 && DMA_PACE == 0 && DMA_PMM == 0;
     logic sd_busy;              // the side path below is serving the sound engine
     logic ra_busy;              // DMA_RA: a read-ahead has main RAM
     // DMA_PACE: clocks since the last unit started (saturating), and the
@@ -407,7 +425,6 @@ module nds_fabric #(
     logic [5:0] mg;                 // DMA_PMM: clocks since the last main->main read was granted (saturating)
     wire  mm_rd = !dm_cpu && !dm_we && dm_addr[31:24] == 8'h02 && dm_dst[31:24] == 8'h02;   // (ARM9 DMA: run 35)
     wire  pc_hold = pc_hold0 || (DMA_PMM != 0 && mm_rd && mg < 6'(DMA_PMM));
-    logic [1:0]  sd_fw;
     logic [31:0] sd_rdata;
     // DMA_PACE gap (dm_req held off by the pace): the DMA's own CPU stays out
     wire pc_gap = dm_req && pc_hold;
@@ -434,6 +451,13 @@ module nds_fabric #(
         // on the DS the ARM7 has main RAM first: its back-to-back loads keep the
         // ARM9's line fills out for as long as they last (run 30: 2,887 against
         // 44.9 cycles a fill), and the ARM7 hardly slows (1 %)
+        // (SN_FIRST and A7_IO take sound and the ARM7 above, and without a pace the DMA goes there too: only the ARM9
+        // reaches the turns, so the turn register isn't needed)
+`ifdef FAB_TURN_MUT
+        else if (A9_TURN) grant[1] = a9_req;                // (mutant: the parked ARM9 granted)
+`else
+        else if (A9_TURN) grant[1] = a9_g;
+`endif
         else if (a7_first && a7_g) grant[2] = 1'b1;
         else case (last)
             2'd1:    if (a7_g) grant[2] = 1'b1; else if (sn_req) grant[3] = 1'b1; else if (a9_g) grant[1] = 1'b1;
@@ -450,6 +474,8 @@ module nds_fabric #(
     end
 
     logic done;                 // pulse in S_DONE
+    wire [31:0] hw  = addr[1] ? {16'd0, rdata[31:16]} : {16'd0, rdata[15:0]};
+    wire [15:0] lb_h = addr[1] ? lb_q[31:16] : lb_q[15:0];   // DMA_UALL: a 16-bit unit's half of the line word
     // DMA_FAST: the DMA unit in flight (its read first, then its write to
     // dm_dst: sys_dma holds it until the unit's ack, so it isn't copied)
     logic        u;
@@ -466,14 +492,30 @@ module nds_fabric #(
     logic        io_go2;        // the clock before was S_GO too, with this addr, be and wdata
     // (!u: a DMA_FAST unit's S_GO is its main RAM read, and a line-buffer hit reloads S_GO with the write's addr and
     // wdata; without it io_pre fired a clock after them, inside the SDC's 2-clock fabric multicycle)
-    always_ff @(posedge clk) io_go2 <= st == S_GO && !u;
+    // (DMA_UALL: a unit's read of another target is an ordinary S_GO: only a main-RAM read's S_GO reloads)
+    wire         u_rl = DMA_UALL != 0 ? u && tgt == T_MAIN : u;
+    always_ff @(posedge clk) io_go2 <= st == S_GO && !u_rl;
     // DMA_GX: an ARM9 access to the 3D registers waits while a posted word does
     wire gx_hold = DMA_GX != 0 && !dx_idle && !cpu && !addr[12] && (addr[11:10] != 2'd0 || addr[9:5] >= 5'h19);
     logic [21:4] uq;            // DMA_RA: the quad after the unit's source
+    // DMA_RA: the read-ahead's quad is uq. It took uq at its start and uq doesn't move while it runs: only a DMA read
+    // that hits is granted then, and only the unit's own line (slot 2 + dsl, the line uq follows) can hit, so a unit's
+    // handoff there sets uq to the same quad again (sys_dma: a unit reads main RAM at its source register)
+`ifdef FAB_RAQ_MUT
+    wire  [21:4] ra_q = uq_n;   // (mutant: the quad after the access in flight)
+`else
+    wire  [21:4] ra_q = uq;
+`endif
     // DMA_RA: the read-ahead's state (its machine is below the sound side path)
     typedef enum logic [1:0] { RA_IDLE, RA_MAIN, RA_FILL } ra_t;
     ra_t ra_st;
-    wire ra_has = (lb_v[{1'b1, dsl}] && lb_tag[{1'b1, dsl}] == uq) || (lb_v[{1'b1, !dsl}] && lb_tag[{1'b1, !dsl}] == uq);
+    // (both DMA lines, slots 2 and 3, whichever the unit uses: the test is symmetric in dsl, so no slot muxes)
+`ifdef FAB_RAHAS_MUT
+    wire ra_has = (lb_v[2] && lb_tag[2] == uq) || (lb_v[3] && lb_tag[2] == uq);      // (mutant: slot 3 by slot 2's tag)
+`else
+    wire ra_has = (lb_v[2] && lb_tag[2][21:5] == uq[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == uq[4]))
+               || (lb_v[3] && lb_tag[3][21:5] == uq[21:5] && (DMA_B8 != 0 || lb_tag[3][4] == uq[4]));
+`endif
     wire ra_start = DMA_RA != 0 && ra_st == RA_IDLE && sd_st == SD_IDLE && !(DMA_PW != 0 && pw_v) && !(sn_req && sn_addr[31:24] == 8'h02)
                   && (st == S_WAIT || (st == S_GO && ugw && !dx_ready) || (st == S_IDLE && pc_gap && grant == 4'd0)) && mst == 2'd0 && ura && !ra_has;
     assign ra_busy = ra_st != RA_IDLE;
@@ -580,8 +622,14 @@ module nds_fabric #(
                         end else if (lb_hit) begin
                             rdata <= lb_q;
                             st <= S_DONE;
-                            if (u) begin   // DMA_FAST: the unit's write, with the word just read
-                                uq <= uq_n; addr <= dm_dst; we <= 1'b1; be <= 4'hF; ugw <= ugx; wdata <= lb_q; u <= 1'b0; st <= S_GO;
+                            if (u) begin   // DMA_FAST: the unit's write, with the word just read (DMA_UALL: or its half)
+                                uq <= uq_n; addr <= dm_dst; we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
+                                be <= DMA_UALL == 0 || dm_size32 ? 4'hF : dm_dst[1] ? 4'b1100 : 4'b0011;
+`ifdef FAB_UALL_HALF_MUT
+                                wdata <= DMA_UALL == 0 || dm_size32 ? lb_q : {lb_q[15:0], lb_q[15:0]};   // (mutant: the low half)
+`else
+                                wdata <= DMA_UALL == 0 || dm_size32 ? lb_q : {lb_h, lb_h};
+`endif
                             end
                         end else begin
                             lb_v[cls] <= 1'b0;
@@ -614,20 +662,18 @@ module nds_fabric #(
                 if (blk && we && mr_wnext) bk <= bk + 3'd1;
                 if (mr_ack) begin
                     if (we) st <= S_DONE;
-                    else begin st <= S_FILL; fw <= 3'd0; end
+                    else st <= S_FILL;                 // (fw cleared below)
                 end
             end
             S_FILL: if (mr_rvalid && blk) begin
                 rdata <= mr_rdata;
-                fw <= fw + 3'd1;
                 if (fw == 3'd7) st <= S_DONE;
             end else if (mr_rvalid) begin
                 if (f_this) rdata <= mr_rdata;
-                fw <= fw + 3'd1;
                 if (d_line ? fw == 3'd7 : fw[1:0] == 2'd3) begin
                     lb_v[cls] <= 1'b1; lb_tag[cls] <= {addr[21:5], !d_line && addr[4]};
                     st <= S_DONE;
-                    if (u) begin   // DMA_FAST: the unit's write (its word may be this beat)
+                    if (u && (DMA_UALL == 0 || dm_size32)) begin   // DMA_FAST: the unit's write (its word may be this beat)
                         uq <= uq_n; addr <= dm_dst; we <= 1'b1; be <= 4'hF; ugw <= ugx; u <= 1'b0; st <= S_GO;
                         wdata <= f_this ? mr_rdata : rdata;
                     end
@@ -641,12 +687,23 @@ module nds_fabric #(
             end
             S_FR: if (fx_done) begin rdata <= fx_rdata; st <= S_DONE; end
             default:                         // S_DONE
-                if (bl_more) begin addr[4:2] <= addr[4:2] + 3'd1; st <= S_GO; end
+                if (DMA_UALL != 0 && u) begin
+                    // DMA_UALL: the unit's write, with the word or half just read (no ack for the read)
+                    uq <= uq_n; we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
+                    addr <= dm_dst;
+                    be <= dm_size32 ? 4'hF : dm_dst[1] ? 4'b1100 : 4'b0011;
+`ifdef FAB_UALL_HALF_MUT
+                    wdata <= dm_size32 ? rdata : {rdata[15:0], rdata[15:0]};   // (mutant: the low half)
+`else
+                    wdata <= dm_size32 ? rdata : {hw[15:0], hw[15:0]};
+`endif
+                end
+                else if (bl_more) begin addr[4:2] <= addr[4:2] + 3'd1; st <= S_GO; end
                 else st <= S_IDLE;
         endcase
         // DMA_RA: the read-ahead's line is invalid while it fills, then valid
         if (ra_start) lb_v[{1'b1, !dsl}] <= 1'b0;
-        if (ra_fill && mr_rvalid && ra_fw == (DMA_B8 != 0 ? 3'd7 : 3'd3)) begin lb_v[{1'b1, ra_sl}] <= 1'b1; lb_tag[{1'b1, ra_sl}] <= ra_q; end
+        if (ra_fill && mr_rvalid && fw == (DMA_B8 != 0 ? 3'd7 : 3'd3)) begin lb_v[{1'b1, ra_sl}] <= 1'b1; lb_tag[{1'b1, ra_sl}] <= ra_q; end
         // the sound side path's writes leave no stale line behind: they drop
         // every line (sound writes main RAM only for capture; a dropped line
         // is refilled, so data is unchanged, and four tag compares go)
@@ -680,17 +737,32 @@ module nds_fabric #(
             SD_IDLE: if (sd_start) sd_st <= SD_MAIN;
             SD_MAIN: if (mr_ack) begin
                 if (sn_we) sd_st <= SD_ACK;
-                else begin sd_st <= SD_FILL; sd_fw <= 2'd0; end
+                else sd_st <= SD_FILL;              // (fw cleared below)
             end
             SD_FILL: if (mr_rvalid) begin
-                if (sd_fw == sn_addr[3:2]) sd_rdata <= mr_rdata;
-                sd_fw <= sd_fw + 2'd1;
-                if (sd_fw == 2'd3) sd_st <= SD_ACK;
+                if (fw[1:0] == sn_addr[3:2]) sd_rdata <= mr_rdata;
+                if (fw[1:0] == 2'd3) sd_st <= SD_ACK;
             end
             default: sd_st <= SD_IDLE;      // SD_ACK
         endcase
     end
     wire sd_on = sd_st == SD_MAIN || sd_st == SD_FILL;
+    // fw counts the beats of the machine's fill (S_FILL), of the sound side path's (SD_FILL) and of the DMA
+    // read-ahead's (RA_FILL): never two at once. The side path and the read-ahead start only while the machine waits
+    // in S_WAIT (or S_GO on a posted GX word) and exclude each other; from there the machine reaches S_MAIN only
+    // through a grant: none while the side path is busy, and during a read-ahead only a DMA read that hits a line,
+    // which its S_GO answers from the line (sys_dma's read address is its source register, the hit test's). Each
+    // fill clears it when its read is acked (S_MAIN / SD_MAIN / RA_MAIN); outside a fill nothing reads it (one
+    // counter: sd_fw, ra_fw and their adders go)
+    always_ff @(posedge clk)
+`ifdef FAB_FWSD_MUT
+        if (st == S_MAIN && mr_ack && !we || ra_st == RA_MAIN && mr_ack) fw <= 3'd0;   // (mutant: the side path's fill not cleared)
+`elsif FAB_FWRA_MUT
+        if (st == S_MAIN && mr_ack && !we || sd_st == SD_MAIN && mr_ack && !sn_we) fw <= 3'd0;   // (mutant: the read-ahead's fill not cleared)
+`else
+        if (mr_ack && (st == S_MAIN && !we || sd_st == SD_MAIN && !sn_we || ra_st == RA_MAIN)) fw <= 3'd0;
+`endif
+        else if (mr_rvalid && (st == S_FILL || sd_st == SD_FILL || ra_st == RA_FILL)) fw <= fw + 3'd1;
 
     // ---------------------------------------------------------------- DMA read-ahead (DMA_RA)
     // While a DMA unit's write waits for its target (I/O, the GX FIFO, VRAM),
@@ -702,12 +774,11 @@ module nds_fabric #(
         if (rst) ra_st <= RA_IDLE;
         else case (ra_st)
             RA_IDLE: if (ra_start) begin
-                ra_st <= RA_MAIN; ra_sl <= !dsl; ra_q <= uq;   // (uq can move while it runs: DMA hits go on)
+                ra_st <= RA_MAIN;
             end
-            RA_MAIN: if (mr_ack) begin ra_st <= RA_FILL; ra_fw <= 3'd0; end
+            RA_MAIN: if (mr_ack) ra_st <= RA_FILL;  // (fw cleared above)
             default: if (mr_rvalid) begin           // RA_FILL
-                ra_fw <= ra_fw + 3'd1;
-                if (ra_fw == (DMA_B8 != 0 ? 3'd7 : 3'd3)) ra_st <= RA_IDLE;
+                if (fw == (DMA_B8 != 0 ? 3'd7 : 3'd3)) ra_st <= RA_IDLE;
             end
         endcase
     end
@@ -754,7 +825,7 @@ module nds_fabric #(
     // until it leaves to S_WAIT (!gx_hold && io_go2); u, ugw and the request don't change in S_GO. The register is here,
     // not in nds_sys, so the fabric's 2-clock request multicycle (build_ds.sh) doesn't cover its one-clock path.
     always_ff @(posedge clk)
-        io_tmr <= !rst && st == S_GO && !u && tgt == T_IO && !ugw && !(io_go2 && !gx_hold)
+        io_tmr <= !rst && st == S_GO && !u_rl && tgt == T_IO && !ugw && !(io_go2 && !gx_hold)
                   && addr[20:12] == 9'd0 && addr[11:4] == 8'h10;
     // synthesis translate_off
     always @(posedge clk)
@@ -816,8 +887,11 @@ module nds_fabric #(
 
     // answers
     assign done     = st == S_DONE || iof_io || (iof_gx && dx_ready);
-    wire [31:0] hw  = addr[1] ? {16'd0, rdata[31:16]} : {16'd0, rdata[15:0]};
-    assign dm_ack   = done && mst == 2'd0;
+`ifdef FAB_UALL_ACK_MUT
+    assign dm_ack   = done && mst == 2'd0;                                  // (mutant: the unit's read acks too)
+`else
+    assign dm_ack   = done && mst == 2'd0 && !(DMA_UALL != 0 && u);        // (DMA_UALL: a unit acks with its write)
+`endif
     assign dm_rdata = be == 4'hF ? rdata : hw;
     assign a9_ack   = (done && mst == 2'd1 && !bl_more) || (pk && gxp_done);
     assign a9_rdata = pk && gxp_done ? gxp_rdata : rdata;

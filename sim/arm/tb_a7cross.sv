@@ -75,9 +75,9 @@ module tb_a7cross;
   logic [3:0]  fr_be;
   logic [31:0] fr_wdata;
   nds_fr_arb u_arb (.clk(sclk), .rst(s_rst), .l_req(1'b0), .l_addr(16'd0), .l_wdata(32'd0), .l_done(),
-    .a_req(x7_req), .a_we(x7_we), .a_addr(x7_addr), .a_be(x7_be), .a_wdata(x7_wdata), .a_stores(x7_stores),
+    .a_req(x7_req), .a_we(x7_we), .a_addr(x7_addr), .a_be(x7_be), .a_wdata(x7_wdata), .a_stores(x7_stores), .a_burst(1'b0),
     .a_done(x7_done), .f_req(fs_req), .f_we(fs_we), .f_addr(fs_addr), .f_be(4'hF), .f_wdata(32'd0),
-    .f_done(fs_done), .inv(), .inv_addr(), .fr_req, .fr_we, .fr_addr, .fr_be, .fr_wdata, .fr_done);
+    .f_done(fs_done), .inv(), .inv_addr(), .fr_req, .fr_we, .fr_addr, .fr_be, .fr_wdata, .fr_done, .fr_last(1'b1), .fr_burst());
   assign x7_rdata = 32'h5A5A_0000 | 32'(x7_addr);
   // random draws, one register per cycle (Verilator splits always blocks by
   // variable: a $urandom in a shared condition would be drawn per variable)

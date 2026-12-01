@@ -22,11 +22,13 @@ module nds_sram #(
     input  logic        clk,
     input  logic        rst,
     input  logic        req,
+    input  logic        burst,          // with req, a read: the line's 4 words from addr on, wrapping (critical word first), back to back (6 clocks a word), a done for each
     input  logic        we,
     input  logic [17:2] addr,
     input  logic [3:0]  be,
     input  logic [31:0] wdata,
     output logic        done,
+    output logic        last,           // with done: the request's last word (always, but a burst's first three)
     output logic [31:0] rdata,
     // pins
     output logic [16:0] sram_a,
@@ -46,16 +48,20 @@ module nds_sram #(
     logic [1:0] k;                  // clocks in this read half, or of WE# low
     logic       hi;                 // working on the high half
     logic [15:0] lo_q;
+    logic        bst, pend;             // a burst runs; a word's halves are in (deliver it this clock)
+    logic [1:0]  bcnt;                  // the burst's word
     wire  [1:0] hbe = hi ? be[3:2] : be[1:0];
     wire        hi_needed = be[3:2] != 2'b00;
     always_ff @(posedge clk) begin
         done <= 1'b0;
+        if (pend) begin rdata <= {dq_in, lo_q}; done <= 1'b1; last <= 1'b0; pend <= 1'b0; end
         if (rst) begin
-            st <= S_IDLE; sram_oe_n <= 1'b1; sram_we_n <= 1'b1; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; dq_oe <= 1'b0;
+            st <= S_IDLE; pend <= 1'b0; bst <= 1'b0; sram_oe_n <= 1'b1; sram_we_n <= 1'b1; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; dq_oe <= 1'b0;
         end else case (st)
             S_IDLE: if (req && !done) begin
                 k <= 2'd0;
                 if (!we) begin
+                    bst <= burst; bcnt <= 2'd0;
                     sram_a <= {addr, 1'b0}; sram_oe_n <= 1'b0; sram_ub_n <= 1'b0; sram_lb_n <= 1'b0; st <= S_RL;
                 end else begin
                     hi <= be[1:0] == 2'b00;
@@ -71,10 +77,17 @@ module nds_sram #(
             S_RH: begin
                 if (k == 2'd0) lo_q <= dq_in;
                 k <= k + 2'd1;
-                if (k == 2'(RA - 1)) st <= S_RD;                // hi captured at this edge
+`ifdef SRAM_BURST_MUT
+                if (k == 2'(RA - 1) && bst && bcnt != 2'd3) begin   // (mutant: the next word's address not stepped)
+                    sram_a[0] <= 1'b0; k <= 2'd0; bcnt <= bcnt + 2'd1; pend <= 1'b1; st <= S_RL;
+`else
+                if (k == 2'(RA - 1) && bst && bcnt != 2'd3) begin   // hi captured at this edge; the next word's lo half now
+                    sram_a <= {sram_a[16:3], sram_a[2:1] + 2'd1, 1'b0}; k <= 2'd0; bcnt <= bcnt + 2'd1; pend <= 1'b1; st <= S_RL;   // (wraps in the 16-byte line)
+`endif
+                end else if (k == 2'(RA - 1)) st <= S_RD;        // hi captured at this edge
             end
             S_RD: begin
-                rdata <= {dq_in, lo_q}; done <= 1'b1;
+                rdata <= {dq_in, lo_q}; done <= 1'b1; last <= 1'b1; bst <= 1'b0;
                 sram_oe_n <= 1'b1; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; st <= S_IDLE;
             end
             S_W0: begin
@@ -88,7 +101,7 @@ module nds_sram #(
                 hi <= 1'b1; sram_a[0] <= 1'b1; sram_ub_n <= !be[3]; sram_lb_n <= !be[2];
                 dq_out <= wdata[31:16]; st <= S_WD;             // bus stays driven; WE low next
             end else begin
-                dq_oe <= 1'b0; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; done <= 1'b1; st <= S_IDLE;
+                dq_oe <= 1'b0; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; done <= 1'b1; last <= 1'b1; st <= S_IDLE;
             end
             default: begin sram_we_n <= 1'b0; k <= 2'd0; st <= S_W1; end   // S_WD: second half's WE low
         endcase

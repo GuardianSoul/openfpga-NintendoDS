@@ -15,7 +15,10 @@
 //   both     0xF00-0xF27 core registers for the boot program (BOOTCTL, a
 //            scratch word, touch calibration, ROM size, core ID, memory
 //            state, save types, the APF's date and time)
-module nds_io #(parameter bit CART_EARLY = 0) (
+module nds_io #(
+    parameter bit CART_EARLY = 0,
+    parameter bit DISP_EARLY = 0     // fabric presents the address before io_pre
+) (
     input  logic        clk,
     input  logic        rst,
     // from the fabric
@@ -56,6 +59,7 @@ module nds_io #(parameter bit CART_EARLY = 0) (
     output logic        gxp_done,
     output logic [31:0] gxp_rdata,
     input  logic        gx_ovf,         // DISP3DCNT bit 13: polygon/vertex RAM overflow
+    input  logic        gx_udf,         // DISP3DCNT bit 12: RDLINES underflow (nds_gpu3d udf_set)
     output logic        wf_req,         // the WiFi block (ARM7 0x04800000+): answered with wf_ack
     input  logic        wf_ack,
     input  logic [31:0] wf_rdata,
@@ -87,6 +91,9 @@ module nds_io #(parameter bit CART_EARLY = 0) (
     wire [21:0] wa = io_addr[23:2];
     wire        a9 = !io_cpu;
     wire        wr = io_req && io_we;
+    wire        disp_word = a9 ? (wa[11:0] <= 12'h017 || wa[11:0] == 12'h019 || wa[11:0] == 12'h01B ||
+                                (wa[11:0] >= 12'h400 && wa[11:0] <= 12'h417) || wa[11:0] == 12'h41B)
+                               : wa[11:0] == 12'h001;
 
     // ---------------------------------------------------------------- decode
     typedef enum logic [3:0] { D_NONE, D_SYS, D_DISP, D_CART, D_SPI, D_RTC, D_MISC, D_SND, D_GX, D_WIFI } dev_t;
@@ -101,9 +108,7 @@ module nds_io #(parameter bit CART_EARLY = 0) (
         else if (!CART_EARLY && wa == 22'h04_0004) begin dev = D_CART; creg = 3'd4; end    // 0x4100010 card data
         else if (wa[21:12] == 10'd0) begin
             // 0x04000000-0x04003FFF
-            if (a9 && (wa[11:0] <= 12'h017 || wa[11:0] == 12'h019 || wa[11:0] == 12'h01B ||
-                      (wa[11:0] >= 12'h400 && wa[11:0] <= 12'h417) || wa[11:0] == 12'h41B)) dev = D_DISP;
-            else if (!a9 && wa[11:0] == 12'h001) dev = D_DISP;
+            if (disp_word) dev = D_DISP;
             else if ((wa[11:0] >= 12'h02C && wa[11:0] <= 12'h03B) || (wa[11:0] >= 12'h040 && wa[11:0] <= 12'h043) ||
                      (wa[11:0] >= 12'h060 && wa[11:0] <= 12'h062) || wa[11:0] == 12'h082 || wa[11:0] == 12'h084 ||
                      wa[11:0] == 12'h085 || (a9 && wa[11:0] >= 12'h0A0 && wa[11:0] <= 12'h0AF)) dev = D_SYS;
@@ -116,7 +121,21 @@ module nds_io #(parameter bit CART_EARLY = 0) (
         end
     end
     assign sys_req  = io_req && dev == D_SYS;
-    assign disp_req = io_req && dev == D_DISP;
+    generate if (DISP_EARLY) begin : g_disp_early
+        // A display access cannot hit the posted or parked GX holds.
+        // Decode the address before io_pre, as for the cartridge route.
+        logic disp_hit;
+        always_ff @(posedge clk)
+            disp_hit <= wa[21:12] == 10'd0 && disp_word;
+        assign disp_req = io_pre && disp_hit;
+        // synthesis translate_off
+        always_ff @(posedge clk)
+            if (!rst && disp_req != (io_req && dev == D_DISP))
+                $fatal(1, "nds_io: early display request differs from legacy decode");
+        // synthesis translate_on
+    end else begin : g_disp_direct
+        assign disp_req = io_req && dev == D_DISP;
+    end endgenerate
     // Cartridge addresses cannot hit either of the fabric's GX holds.
     assign cart_req = CART_EARLY ? io_pre && io_cart_hit : io_req && dev == D_CART;
     assign cart_reg = CART_EARLY ? io_cart_reg : creg;
@@ -188,6 +207,7 @@ module nds_io #(parameter bit CART_EARLY = 0) (
             kirq9_q <= key_irq(keycnt9);
             kirq7_q <= key_irq(keycnt7);
             if (gx_ovf) disp3dcnt[13] <= 1'b1;
+            if (gx_udf) disp3dcnt[12] <= 1'b1;
             if (wr && dev == D_MISC) begin
                 if (wa[11:0] == 12'h04C) begin                    // 0x130 KEYCNT (high half)
                     if (a9) begin
@@ -277,20 +297,25 @@ module nds_io #(parameter bit CART_EARLY = 0) (
         else if (wa[11:0] == 12'h081) mr_i = 4'd11;
         else mr_hit = 1'b0;
     end
-    // the write: bytes and masks as the registers take them
+    // the write: bytes and masks as the registers take them. A byte a word never writes keeps its mask bits
+    // at 1 (its write data is not used), so a data bit that every written byte keeps needs no mask
     logic [3:0]  mr_be;
-    logic [31:0] mr_m;
+    logic [31:0] mr_mk;
     always_comb begin
-        mr_be = io_be; mr_m = 32'hFFFF_FFFF;
+        mr_be = io_be; mr_mk = 32'hFFFF_FFFF;
         case (mr_i)
-            4'd0, 4'd1: begin mr_be = io_be & 4'b1100; mr_m = 32'hC3FF_0000; end
-            4'd2:  mr_m = 32'h9F9F_9B9B;
-            4'd3:  mr_m = 32'h039F_9F87;
-            4'd4:  begin mr_be = io_be & 4'b0011; mr_m = 32'h0000_8383; end
-            4'd5:  begin mr_be = io_be & 4'b0011; mr_m = 32'h0000_820F; end
+`ifdef IO_MRMASK_MUT
+            4'd0, 4'd1: begin mr_be = io_be & 4'b1110; mr_mk = 32'hC3FF_FFFF; end   // (mutant: byte 1 written)
+`else
+            4'd0, 4'd1: begin mr_be = io_be & 4'b1100; mr_mk = 32'hC3FF_FFFF; end
+`endif
+            4'd2:  mr_mk = 32'h9F9F_9B9B;
+            4'd3:  mr_mk = 32'h039F_9F87;
+            4'd4:  begin mr_be = io_be & 4'b0011; mr_mk = 32'hFFFF_8383; end
+            4'd5:  begin mr_be = io_be & 4'b0011; mr_mk = 32'hFFFF_820F; end
             4'd6:  mr_be = io_be & 4'b0011;
-            4'd7:  begin mr_be = io_be & 4'b0001; mr_m = 32'h0000_0003; end
-            4'd8:  begin mr_be = io_be[1:0] == 2'b11 ? 4'b0011 : 4'b0000; mr_m = 32'h0000_FFFE; end
+            4'd7:  begin mr_be = io_be & 4'b0001; mr_mk = 32'hFFFF_FF03; end
+            4'd8:  begin mr_be = io_be[1:0] == 2'b11 ? 4'b0011 : 4'b0000; mr_mk = 32'hFFFF_FFFE; end
             4'd11: mr_be = a9 ? io_be & 4'b0011 : 4'b0000;
             default: ;
         endcase
@@ -299,13 +324,13 @@ module nds_io #(parameter bit CART_EARLY = 0) (
     (* ramstyle = "M10K" *) logic [3:0][7:0] mr [0:15];
     initial for (int i = 0; i < 16; i++) mr[i] = 32'd0;
     logic [31:0] mr_q;
-    wire  [31:0] mr_wd = io_wdata & mr_m;
+    wire  [31:0] mr_wdk = io_wdata & mr_mk;
     always_ff @(posedge clk) begin
         if (mr_we) begin
-            if (mr_be[0]) mr[mr_i][0] <= mr_wd[7:0];
-            if (mr_be[1]) mr[mr_i][1] <= mr_wd[15:8];
-            if (mr_be[2]) mr[mr_i][2] <= mr_wd[23:16];
-            if (mr_be[3]) mr[mr_i][3] <= mr_wd[31:24];
+            if (mr_be[0]) mr[mr_i][0] <= mr_wdk[7:0];
+            if (mr_be[1]) mr[mr_i][1] <= mr_wdk[15:8];
+            if (mr_be[2]) mr[mr_i][2] <= mr_wdk[23:16];
+            if (mr_be[3]) mr[mr_i][3] <= mr_wdk[31:24];
         end
         if (io_req) mr_q <= mr[mr_i];
     end
@@ -355,11 +380,20 @@ module nds_io #(parameter bit CART_EARLY = 0) (
             gxp_done <= 1'b0;
             if (gx_wait && gx_ack) begin
                 gx_wait <= 1'b0;
-                if (gx_park) begin gxp_done <= 1'b1; gxp_rdata <= gx_rdata; end
+                if (gx_park) gxp_done <= 1'b1;
                 else io_ack <= 1'b1;
             end
         end
     end
+    // the parked read's answer is the engine's read data itself, in gxp_done's clock: nds_gpu3d's io_rdata holds it
+    // there (its read answer clears g_busy, and the next edge changes io_rdata only for a request to the engine's own
+    // registers, which the fabric doesn't send while a read is parked: pk_hold, and pk_go's clock is S_WAIT), and the
+    // fabric reads gxp_rdata only with gxp_done (a9_rdata). So no copy register
+`ifdef IO_GXP_MUT
+    always_ff @(posedge clk) if (gxp_done) gxp_rdata <= gx_rdata;     // (mutant: the answer taken a clock late)
+`else
+    assign gxp_rdata = gx_rdata;
+`endif
     always_comb begin
         unique case (dev_q)
             D_SYS:  io_rdata = sys_rdata;

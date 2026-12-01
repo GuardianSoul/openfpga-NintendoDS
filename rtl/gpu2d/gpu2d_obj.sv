@@ -74,6 +74,24 @@ module gpu2d_obj
     function automatic logic [6:0] ones_below(input logic [6:0] p);
         for (int i = 0; i < 7; i++) ones_below[i] = |(p >> (i + 1));
     endfunction
+    // the affine tiled row shift wl + bpp8 + 5, as o_ysh holds it (minus 5, below): a 3-input table, no adder
+    function automatic logic [2:0] ysh_tile(input logic [1:0] w, input logic b8);
+        case ({w, b8})
+            3'd0:    ysh_tile = 3'd0;
+            3'd1,
+            3'd2:    ysh_tile = 3'd1;
+            3'd3,
+            3'd4:    ysh_tile = 3'd2;
+`ifdef G2D_OSHA_MUT
+            3'd5:    ysh_tile = 3'd2;
+            3'd6:    ysh_tile = 3'd3;
+`else
+            3'd5,
+            3'd6:    ysh_tile = 3'd3;
+`endif
+            default: ysh_tile = 3'd4;
+        endcase
+    endfunction
     logic [15:0] a0, a1, a2;
     logic [1:0]  e_type;
     logic        e_win;
@@ -82,6 +100,7 @@ module gpu2d_obj
     logic [7:0]  e_bwm, e_bhm;   // bound size - 1 (every size is a power of two: a ones mask)
     logic [7:0]  e_yy, e_ym, e_ypos;
     logic signed [9:0] e_xpos;
+    logic [7:0]  e_xneg;          // -xpos (mod 256): the x offset into an OBJ left of the screen
     logic        e_on, e_skip;
     always_comb begin
         a0 = oam_rdata[15:0]; a1 = oam_rdata[31:16]; a2 = oam_rdata[47:32];
@@ -108,6 +127,7 @@ module gpu2d_obj
         e_bhm = e_type == 2'd3 ? {ones_below(e_h), 1'b1} : {1'b0, ones_below(e_h)};
         e_yy = j_line - a0[7:0];
         e_xpos = {a1[8], a1[8:0]};
+        e_xneg = 8'(-e_xpos[7:0]);
         // (power-of-two sizes: y < bh is a zero test of the bits at and above
         // bh, and xpos + bw > 0 for a negative xpos is xpos >= -bw (the bits
         // at and above bw all ones) and xpos != -bw)
@@ -128,17 +148,54 @@ module gpu2d_obj
     logic        work_limit;
     logic [11:0] work_left;
     logic [8:0]  e_work;
-    logic [7:0]  e_allow, e_end;
+    logic [7:0]  e_end_x, e_end;
     logic [11:0] e_pixels;
+    logic        e_full;
+    logic [7:0]  e_dxn;
+    logic        e_dxk;
+    logic signed [8:0] e_dx;
+    logic        e_dyk;
+    logic signed [8:0] e_dy;
+    // the affine charge's work_left - 10: its borrow is work_left < 10 (at 10
+    // and 11 the halved remainder is 0 either way)
+    wire  [12:0] work_aff = {1'b0, work_left} - 13'd10;
     always_comb begin
-        e_work = e_type[0] ? 9'd10 + {e_bw, 1'b0} : {2'd0, e_w};
-        e_pixels = e_type[0] ? (work_left > 12'd10 ? (work_left - 12'd10) >> 1 : 12'd0) : work_left;
-        e_allow = !work_limit || e_pixels >= {4'd0, e_bw} ? e_bw : e_pixels[7:0];
+        // Doubling the bound leaves four zero low bits for the affine charge.
+        e_work = e_type[0] ? {e_bw[7:3], 4'd10} :
+                 e_type == 2'd2 ? 9'd2 : {2'd0, e_w};
+        e_pixels = e_type[0] ? (work_aff[12] ? 12'd0 : {1'b0, work_aff[11:1]}) : work_left;
+        // the budget covers the bound: e_pixels >= e_bw, a power of two, is a
+        // bit at or above it
+`ifdef G2D_OWB_MUT
+        e_full = !work_limit || (e_pixels & ~{5'd0, e_bwm[7:1]}) != 12'd0;
+`else
+        e_full = !work_limit || (e_pixels & ~{4'd0, e_bwm}) != 12'd0;
+`endif
         // (e_bw is e_w except for double size; xpos + bw > 256: the bits at and
-        // above bw all ones, and some below them set)
-        e_end = e_xpos >= 0 && (e_xpos[7:0] | e_bwm) == 8'hFF && (e_xpos[7:0] & e_bwm) != 8'd0
-              ? 8'(-e_xpos[7:0]) : e_bw;
-        if (e_allow < e_end) e_end = e_allow;
+        // above bw all ones, and some below them set: the end is then below bw)
+        e_end_x = e_xpos >= 0 && (e_xpos[7:0] | e_bwm) == 8'hFF && (e_xpos[7:0] & e_bwm) != 8'd0
+                ? e_xneg : e_bw;
+        // the allowance: e_bw (never below e_end_x) or e_pixels (below e_bw),
+        // so only e_pixels is compared
+        e_end = !e_full && e_pixels[7:0] < e_end_x ? e_pixels[7:0] : e_end_x;
+        // affine: dx = xn - bw/2, xn = -xpos (0 for xpos >= 0). On a drawn line xn < bw, so the bits
+        // below bw/2 are xn's and the bits from bw/2 up all copy ~xn's bw/2 bit: no subtractor
+        e_dxn = e_xpos[9] ? e_xneg : 8'd0;
+`ifdef G2D_ODX_MUT
+        e_dxk = (e_dxn & e_bw) != 8'd0;
+`else
+        e_dxk = (e_dxn & {1'b0, e_bw[7:1]}) != 8'd0;
+`endif
+        e_dx = $signed(({1'b0, e_dxn} & {2'b0, e_bwm[7:1]}) | ({9{!e_dxk}} & ~{2'b0, e_bwm[7:1]}));
+        // affine: dy = y - bh/2. O_AFF reads o_dy as loaded by the scan clock of an OBJ on the line (the last
+        // O_SCAN before O_AFF), where y < bh: as for dx, the bits below bh/2 are y's and the bits from bh/2 up
+        // all copy ~y's bh/2 bit, no subtractor (the scan clocks of other entries load values O_AFF never reads)
+`ifdef G2D_ODY_MUT
+        e_dyk = (e_ypos & e_bh) != 8'd0;
+`else
+        e_dyk = (e_ypos & {1'b0, e_bh[7:1]}) != 8'd0;
+`endif
+        e_dy = $signed(({1'b0, e_ypos} & {2'b0, e_bhm[7:1]}) | ({9{!e_dyk}} & ~{2'b0, e_bhm[7:1]}));
     end
 
     // ---------------------------------------------------------------- per-OBJ registers
@@ -151,8 +208,13 @@ module gpu2d_obj
     logic [7:0]  o_xo, o_xend;      // sprite-local x, end
     logic [7:0]  o_sx;              // screen x
     logic [17:0] o_base;            // OBJ VRAM byte address of the row / sprite
-    logic [3:0]  o_ysh;             // affine: row shift
-    logic signed [26:0] o_rx, o_ry;
+    // affine: the row shift, less the bits the row value below carries: 2 for a bitmap, 5 for tiles (0..7)
+    logic [2:0]  o_ysh;
+    // Affine field displacements are at most 64 per axis. Even
+    // with two signed 16-bit coefficients and the texture centre,
+    // a 23-bit residue cannot alias an out-of-window point into the
+    // texture. The address itself only uses the low bits.
+    logic signed [22:0] o_rx, o_ry;
     logic signed [15:0] o_pa, o_pc;
     logic signed [8:0]  o_dx, o_dy;
     logic [2:0]  o_k;               // affine parameter step
@@ -169,9 +231,15 @@ module gpu2d_obj
     always_comb begin
         bpp8 = a0[13];
         wl = e_w[6] ? 4'd3 : e_w[5] ? 4'd2 : e_w[4] ? 4'd1 : 4'd0;
-        yp = (e_type[0] == 1'b0 && a1[13]) ? 8'({1'b0, e_h} - 8'd1 - e_ypos) : e_ypos;
+        // vertical flip: h - 1 - y. yp is read only for an OBJ on the line (d_yp reaches p_base / o_base only after
+        // a scan clock with e_on and a normal OBJ), so y < h, a power of two: y's bits below h inverted, no subtractor
+`ifdef G2D_OVF_MUT
+        yp = e_ypos ^ ((e_type[0] == 1'b0 && a1[13]) ? {1'b0, ones_below(e_h) >> 1} : 8'd0);
+`else
+        yp = e_ypos ^ ((e_type[0] == 1'b0 && a1[13]) ? {1'b0, ones_below(e_h)} : 8'd0);
+`endif
         tb = st.dispcnt[4] ? ({8'd0, a2[9:0]} << st.dispcnt[21:20]) : {8'd0, a2[9:0]};
-        if (st.dispcnt[6])      bb = {8'd0, a2[9:0]} << (4'd7 + {3'd0, st.dispcnt[22]});
+        if (st.dispcnt[6])      bb = st.dispcnt[22] ? {a2[9:0], 8'd0} : {1'b0, a2[9:0], 7'd0};
         else if (st.dispcnt[5]) bb = {9'd0, a2[4:0], 4'd0} + {1'b0, a2[9:5], 12'd0};
         else                    bb = {10'd0, a2[3:0], 4'd0} + {1'b0, a2[9:4], 11'd0};
     end
@@ -187,21 +255,43 @@ module gpu2d_obj
     logic [17:0] d_b;               // the bitmap base (d_bmp) or the tile-number base
     logic [3:0]  d_wl;
     logic        d_bmp, d_bpp8;
-    logic [6:0]  d_w;
     always_ff @(posedge clk) begin
-        d_yp <= yp; d_b <= e_bmp ? bb : tb; d_wl <= wl; d_bmp <= e_bmp; d_bpp8 <= a0[13]; d_w <= e_w;
+        d_yp <= yp; d_b <= e_bmp ? bb : tb; d_wl <= wl; d_bmp <= e_bmp; d_bpp8 <= a0[13];
     end
+    // the width's one-hot bits 64, 32, 16 decoded from d_wl (wl encodes the one-hot e_w, both registered
+    // every clock): no second register of the same width
+    logic [6:4]  d_wh;
+`ifdef G2D_OWH_MUT
+    assign d_wh = {d_wl[1:0] == 2'd3, d_wl[1:0] == 2'd2, d_wl[1:0] == 2'd0};
+`else
+    assign d_wh = {d_wl[1:0] == 2'd3, d_wl[1:0] == 2'd2, d_wl[1:0] == 2'd1};
+`endif
     logic [17:0] e_base, e_row, e_sum;
-    logic [3:0]  e_nblk;
+    logic [3:0]  e_lastblk;
+    wire [5:0] tile_y = d_bpp8 ? {d_yp[7:3], 1'b0} : {1'b0, d_yp[7:3]};
     always_comb begin
-        // the bitmap and tiled bases share the first adder
-        if (d_bmp) e_row = st.dispcnt[6] ? {10'd0, d_yp} << (d_wl + 4'd4) : {10'd0, d_yp} << (st.dispcnt[5] ? 4'd9 : 4'd8);
-        else       e_row = st.dispcnt[4] ? ({13'd0, d_yp[7:3]} << (d_wl + {3'd0, d_bpp8})) : {8'd0, d_yp[7:3], 5'd0};
+        // (d_wl is 0..3, registered from wl: the 1D shift is 4 plus d_wl's two bits)
+        if (d_bmp) e_row = st.dispcnt[6] ? {6'd0, d_yp, 4'd0} << d_wl[1:0]
+                                         : (st.dispcnt[5] ? {1'b0, d_yp, 9'd0} : {2'd0, d_yp, 8'd0});
+        else begin
+            e_row = st.dispcnt[4] ? ({12'd0, tile_y} << d_wl[1:0]) : {8'd0, d_yp[7:3], 5'd0};
+            // An 8bpp tile row spans two blocks and leaves bit 0 free.
+            e_row[0] |= d_bpp8 && d_yp[2];
+        end
         e_sum = d_b + e_row;
         if (d_bmp) e_base = e_sum;
-        else       e_base = (e_sum << 5) + (d_bpp8 ? {12'd0, d_yp[2:0], 3'd0} : {13'd0, d_yp[2:0], 2'd0});
-        // tiled: one block per 8-pixel tile; bitmap: the blocks of w*2 bytes
-        e_nblk = d_bmp ? 4'(((e_base & 18'h1F) + {10'd0, d_w, 1'b0} - 18'd1) >> 5) + 4'd1 : {1'b0, d_w[6:3]};
+        else       e_base = {e_sum[12:0], d_bpp8 ? {d_yp[1:0], 3'd0} : {d_yp[2:0], 2'd0}};
+        // Last block relative to the base, the width w a power of two (8..64; d_wh its bits 64, 32, 16).
+        // Tiled: one block per 8-pixel tile, w/8 - 1, a ones mask. Bitmap: the row's 2*w bytes start at
+        // byte 0 or 16 of the block (e_base[3:0] is 0: base and row are multiples of 16), so
+        // (e_base[4:0] + 2*w - 1) >> 5 is w/16 from byte 16 and (w/8 - 1) >> 1 from byte 0
+`ifdef G2D_OLB_MUT
+        e_lastblk = !d_bmp ? {1'b0, d_wh[6], |d_wh[6:5], |d_wh[6:4]}
+                  : !e_base[4] ? {1'b0, d_wh[6:4]} : {2'b0, d_wh[6], |d_wh[6:5]};
+`else
+        e_lastblk = !d_bmp ? {1'b0, d_wh[6], |d_wh[6:5], |d_wh[6:4]}
+                  : e_base[4] ? {1'b0, d_wh[6:4]} : {2'b0, d_wh[6], |d_wh[6:5]};
+`endif
     end
 
     // ---------------------------------------------------------------- caches
@@ -231,11 +321,11 @@ module gpu2d_obj
     logic           c_scrub_v;
     gpu2d_cgen #(.SW(CSW)) u_cgen (.clk, .clear(cclear), .sel(1'b0), .idle(os == O_IDLE), .gen(c_gen), .gen_o(), .scrub(c_scrub),
         .scrub_q(c_scrub_q), .scrub_v(c_scrub_v));
-    gpu2d_cache #(.ER(ER), .IDXW(TEX_IDXW), .HASH(OHASH), .HALF(1)) u_tc (.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .inv_v(w_inv), .inv_blk(w_blk), .scrub(c_scrub[TEX_IDXW-1:0]),
+    gpu2d_cache #(.ER(ER), .IDXW(TEX_IDXW), .HASH(OHASH), .HALF(1)) u_tc (.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .lvol(2'b00), .inv_v(w_inv), .inv_blk(w_blk), .scrub(c_scrub[TEX_IDXW-1:0]),
         .scrub_q(c_scrub_q[TEX_IDXW-1:0]), .scrub_v(c_scrub_v), .hold(stall), .a_blk(t_ablk), .a_word(t_aword), .a_half(t_aword_h),
         .q(t_q), .hit(t_hit), .cur_blk(t_cur), .cur_word(t_curw),
         .fill_we(fill_we[0]), .fill_blk(fill_fblk), .fill_beat, .fill_first, .fill_last, .fill_data);
-    gpu2d_cache #(.ER(ER), .IDXW(EXT_IDXW), .TAG_DATA(EXT_TAG_MLAB), .VLO(8)) u_ec (.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .inv_v(1'b0), .inv_blk('0), .scrub(c_scrub[ESW-1:0]),
+    gpu2d_cache #(.ER(ER), .IDXW(EXT_IDXW), .TAG_DATA(EXT_TAG_MLAB), .VLO(8)) u_ec (.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .lvol(2'b00), .inv_v(1'b0), .inv_blk('0), .scrub(c_scrub[ESW-1:0]),
         .scrub_q(c_scrub_q[ESW-1:0]), .scrub_v(c_scrub_v), .hold(stall), .a_blk(e_ablk), .a_word(e_aword), .a_half(2'd0),
         .q(e_q), .hit(e_hit), .cur_blk(e_cur), .cur_word(e_curw),
         .fill_we(fill_we[1]), .fill_blk(fill_fblk), .fill_beat, .fill_first, .fill_last, .fill_data);
@@ -255,8 +345,13 @@ module gpu2d_obj
         logic [12:0] ea;     // ext palette address
     } p2_t;
     p1_t p1; p2_t p2;
-    logic p1_need, p2_need;
-    assign fill_req[0] = p1.v && p1_need && !t_hit;
+    // P1 needs its texel whenever it holds a pixel: p1.v is loaded with p0_v && p0_in, as a p1_need copy was
+    logic p2_need;
+`ifdef G2D_P1V_MUT
+    assign fill_req[0] = (p1.v || p2.v) && !t_hit;          // (mutant: the miss of an empty P1 too)
+`else
+    assign fill_req[0] = p1.v && !t_hit;
+`endif
     assign fill_req[1] = p2.v && p2_need && !e_hit;
     assign fill_blk[0] = t_cur;
     assign fill_blk[1] = e_cur;
@@ -280,9 +375,11 @@ module gpu2d_obj
     // the scan decodes an entry in one clock (O_PSCAN) into p_* and pushes its
     // blocks from there (O_PPUSH): OAM -> decode -> queue RAM in one clock
     // was 3.6 ns too long (nds-fit #225)
-    logic [3:0]       pk, p_n;
+    logic [2:0]       p_lft;      // additional blocks after the current push (e_lastblk is at most 7)
     logic             p_last;     // the entry being pushed is entry 127
-    logic [17:0]      p_base, p_step;
+    logic [17:0]      p_base;
+    logic             p_s64;      // the row step is 64 bytes (an 8bpp tiled row), else 32: one flag, not a value
+    wire  [17:0]      p_step = p_s64 ? 18'd64 : 18'd32;
     logic             pf_ok;
     assign pf_ok   = os == O_PSCAN && e_on && !e_skip && !e_type[0];
     assign pf_push = os == O_PPUSH && !pf_n[PFQW];
@@ -291,13 +388,21 @@ module gpu2d_obj
     // lookup's answer: no hold while the drawing pipeline is empty) and the queue still has room
     logic             pf_cv = 1'b0, pf_push_e;
     blk_t             pf_cblk, pf_in_e;
-    logic [6:0]       pf_cidx, pf_idx_e;
+    logic [6:0]       pf_idx_e;
     always_ff @(posedge clk) begin
-        pf_cv <= OPFT && !rst && pf_push; pf_cblk <= pf_in; pf_cidx <= p_idx;
+        pf_cv <= OPFT && !rst && pf_push; pf_cblk <= pf_in;
     end
     assign pf_push_e = OPFT ? pf_cv && !t_hit && !pf_n[PFQW] : pf_push;
-    assign pf_in_e   = OPFT ? pf_cblk : pf_in;
-    assign pf_idx_e  = OPFT ? pf_cidx : p_idx;
+    // (a candidate's engine bit is j_eng: the job's engine holds from the O_PPUSH lookup to the push, and to
+    // the bypass read a clock later, so neither pf_cblk nor pf_byp keeps it)
+    assign pf_in_e   = OPFT ? {pf_cblk[17:15], j_eng, pf_cblk[13:0]} : pf_in;
+    // the candidate's OAM index needs no copy: p_idx changes only in O_PSCAN, and a candidate pushed a clock late
+    // (pf_cv) was looked up in O_PPUSH, so p_idx still holds its entry
+`ifdef G2D_PFIDX_MUT
+    assign pf_idx_e  = OPFT ? n : p_idx;
+`else
+    assign pf_idx_e  = p_idx;
+`endif
     // (a texel miss stalls in the clock it shows, so t_cur still holds its block)
     always_ff @(posedge clk) tmiss_q <= fill_req[0];
     assign tcur_q = t_cur;
@@ -315,7 +420,11 @@ module gpu2d_obj
     gpu2d_ram #(.W($bits(blk_t) + 7), .AW(PFQW)) u_pfq (
         .clk, .we(pf_push_e), .waddr(pf_wp), .wdata({pf_idx_e, pf_in_e}),
         .raddr(pf_pop ? pf_rp + 1'b1 : pf_rp), .rdata({pf_rdi, pf_rd}));
-    assign pf_head  = pf_bypv ? pf_byp  : pf_rd;
+`ifdef G2D_OPFE_MUT
+    assign pf_head  = pf_bypv ? {pf_byp[17:15], !j_eng, pf_byp[13:0]} : pf_rd;
+`else
+    assign pf_head  = pf_bypv ? {pf_byp[17:15], j_eng, pf_byp[13:0]} : pf_rd;
+`endif
     assign pf_headi = pf_bypv ? pf_bypi : pf_rdi;
     assign fill_req[2] = pfr_v && !pf_stale;
     assign fill_blk[2] = pfr_blk;
@@ -343,8 +452,21 @@ module gpu2d_obj
     logic [17:0] arow, p0_off;
     always_comb begin
         p0_v = os == O_DRAW && o_xo < o_xend;
-        tx = o_xflip ? 8'({1'b0, o_w} - 8'd1 - o_xo) : o_xo;
-        arow = {9'd0, 9'(o_ry >>> (o_bmp ? 8 : 11))} << o_ysh;
+        // horizontal flip: w - 1 - x. Only a normal OBJ flips, and it draws x below its end, at most w (a power
+        // of two): x's bits below w inverted, no subtractor (the clocks with x at the end issue no P1 pixel)
+`ifdef G2D_OTX_MUT
+        tx = o_xo ^ (o_xflip ? {1'b0, ones_below(o_w) >> 1} : 8'd0);   // (mutant: the top bit below w kept)
+`else
+        tx = o_xo ^ (o_xflip ? {1'b0, ones_below(o_w)} : 8'd0);
+`endif
+        // the row: y >> 8 (bitmap) or y >> 11 (tiles), shifted by the row's shift. A drawn pixel has y's bits 22:15
+        // clear (p0_in), so the row is y[14:8] or y[14:11], here as one 7-bit value, the tiles' low bits clear, under
+        // two bits more of shift; the shift less those (o_ysh) takes 3 bits
+`ifdef G2D_OROW_MUT
+        arow = 18'({o_ry[14:11], o_ry[10:8], 2'b00}) << o_ysh;                  // (mutant: a tile row with y's bits 10:8)
+`else
+        arow = 18'({o_ry[14:11], o_bmp ? o_ry[10:8] : 3'd0, 2'b00}) << o_ysh;
+`endif
         p0_in = 1'b1;
         p0_hi = 1'b0;
         // one add path, base + row + offset; each offset's fields are in
@@ -355,13 +477,19 @@ module gpu2d_obj
             else begin       p0_off = {8'd0, tx[7:3], 5'd0} | {16'd0, tx[2:1]}; p0_hi = tx[0]; end
         end else begin
             // 0 <= r < size << 8, size a power of two: the bits at and above it are 0
-            p0_in = o_rx[26:15] == 12'd0 && (o_rx[14:8] & ~ones_below(o_w)) == 7'd0
-                 && o_ry[26:15] == 12'd0 && (o_ry[14:8] & ~ones_below(o_h)) == 7'd0;
+            p0_in = o_rx[22:15] == 8'd0 && (o_rx[14:8] & ~ones_below(o_w)) == 7'd0
+                 && o_ry[22:15] == 8'd0 && (o_ry[14:8] & ~ones_below(o_h)) == 7'd0;
             if (o_bmp)       p0_off = {9'd0, o_rx[15:8], 1'b0};
             else if (o_bpp8) p0_off = {12'd0, o_ry[10:8], 3'd0} | {7'd0, o_rx[15:11], 6'd0} | {15'd0, o_rx[10:8]};
             else begin       p0_off = {13'd0, o_ry[10:8], 2'd0} | {8'd0, o_rx[15:11], 5'd0} | {16'd0, o_rx[10:9]}; p0_hi = o_rx[8]; end
         end
-        p0_a = o_base + (o_aff ? arow : 18'd0) + p0_off;
+        // (a drawn affine pixel's row and its offset in the row are in disjoint bits too: the row's shift is the row's
+        // bytes, a power of two, and x < w keeps the offset below it (tiles: the tile column < w / 8). One adder)
+`ifdef G2D_OADD_MUT
+        p0_a = o_base + ((o_aff ? arow >> 1 : 18'd0) | p0_off);                 // (mutant: the row half its stride)
+`else
+        p0_a = o_base + ((o_aff ? arow : 18'd0) | p0_off);
+`endif
         t_ablk  = {SP_OBJ, j_eng, 1'b0, 13'((p0_a & o_mask) >> 5)};
         if (OPFT && os == O_PPUSH) t_ablk = pf_in;          // OPFT: the scan's candidate, answered next clock
         t_aword = p0_a[4:3];
@@ -384,12 +512,19 @@ module gpu2d_obj
         e_aword = ea1[4:3];
     end
     // OBJ palette: halfword 0x100 of the engine's 512 (melonDS Palette[0x200 / 0x600])
-    logic [8:0] pal_a_q, olb_a_q;
+    logic [8:0] pal_a_q;
+    logic       olb_e_q;      // the held line-buffer read's engine bit
     logic [7:0] palidx;
     assign palidx = o_bpp8 ? ci : {o_pal, ci[3:0]};
     always_comb begin
         pal_raddr = stall ? pal_a_q : {j_eng, 1'b1, palidx[7:1]};
-        olb_raddr = stall ? olb_a_q : {j_eng, p1.x};
+        // a stall holds the line-buffer read of P2's own pixel: P2 took p1.x on the clock that read was issued
+        // (or holds it, stalled), so p2.x is its x and only the engine bit needs a copy (after a reset nothing stalls)
+`ifdef G2D_OLBH_MUT
+        olb_raddr = stall ? {olb_e_q, p1.x} : {j_eng, p1.x};
+`else
+        olb_raddr = stall ? {olb_e_q, p2.x} : {j_eng, p1.x};
+`endif
     end
 
     // ---------------------------------------------------------------- P2: DrawSpritePixel
@@ -413,7 +548,8 @@ module gpu2d_obj
     logic [7:0] clr_x;
     assign olb_we    = os == O_CLR || (p2.v && !stall);
     assign olb_waddr = os == O_CLR ? {j_eng, clr_x} : {j_eng, p2.x};
-    assign olb_wdata = os == O_CLR ? 29'd0 : nw;
+    // (O_CLR, without MOSAIC: the window and opaque bits only, as the BG side's clear: gpu2d.sv)
+    assign olb_wdata = os == O_CLR ? {2'b00, MOSAIC ? 27'd0 : nw[26:0]} : nw;
 
     // ---------------------------------------------------------------- affine multiply
     logic signed [15:0] m_b, mb_q;   // parameter read last clock (OAM -> multiplier was the critical path)
@@ -428,6 +564,7 @@ module gpu2d_obj
 
     // ---------------------------------------------------------------- sequencing
     logic [4:0] o_dx_g;   // affine group
+    wire [12:0] work_after_obj = {1'b0, work_left} - {4'd0, e_work};
     always_comb begin
         oam_raddr = {j_eng, n};
         // prefetch scan: the next entry is read while this one is decoded
@@ -445,7 +582,7 @@ module gpu2d_obj
     logic pipe_empty;
     assign pipe_empty = !p1.v && !p2.v;
     always_ff @(posedge clk) begin
-        pal_a_q <= pal_raddr; olb_a_q <= olb_raddr;
+        pal_a_q <= pal_raddr; olb_e_q <= olb_raddr[8];
         done <= 1'b0;
         if (rst) begin
             os <= O_IDLE; p1.v <= 1'b0; p2.v <= 1'b0;
@@ -467,25 +604,33 @@ module gpu2d_obj
                     end
                 end
                 O_INIT: if (!w_on) begin
-                    n <= 7'd0; pk <= 4'd0; os <= O_PREQ;
+                    n <= 7'd0; os <= O_PREQ;
                     work_limit <= !st.dispcnt[23]; work_left <= 12'd2124;
                 end
                 O_PREQ: os <= O_PSCAN;
                 O_PSCAN: begin
-                    pk <= 4'd0; p_idx <= n;
-                    p_step <= (e_bmp || !a0[13]) ? 18'd32 : 18'd64;
+                    p_idx <= n;
+`ifdef G2D_OPST_MUT
+                    p_s64 <= !e_bmp;
+`else
+                    p_s64 <= !e_bmp && a0[13];
+`endif
                     if (pf_ok) os <= O_PBASE;
                     else if (n == 7'd127) begin n <= 7'd0; os <= O_REQ; end
                     if (n != 7'd127) n <= n + 7'd1;
                     if (pf_ok && n == 7'd127) p_last <= 1'b1; else p_last <= 1'b0;
                 end
-                O_PBASE: begin p_base <= e_base; p_n <= e_nblk; os <= O_PPUSH; end
+                O_PBASE: begin p_base <= e_base; p_lft <= e_lastblk[2:0]; os <= O_PPUSH; end
                 O_PPUSH: begin
                     // a full queue ends the scan: the rest is fetched on demand
                     if (pf_n[PFQW]) begin n <= 7'd0; os <= O_REQ; end
                     else begin
-                        p_base <= p_base + p_step; pk <= pk + 4'd1;
-                        if (pk == p_n - 4'd1) begin
+                        p_base <= p_base + p_step; p_lft <= p_lft - 3'd1;
+`ifdef G2D_OPLF_MUT
+                        if (p_lft[1:0] == 2'd0) begin
+`else
+                        if (p_lft == 3'd0) begin
+`endif
                             if (p_last) begin n <= 7'd0; os <= O_REQ; end
                             else os <= O_PSCAN;
                         end
@@ -493,9 +638,23 @@ module gpu2d_obj
                 end
                 O_REQ: os <= O_SCAN;
                 O_SCAN: begin
+                    // Only O_AFF reads these fields. Capture the scanned entry
+                    // before the visibility/budget check selects the next state.
+                    o_dy <= e_dy;
+                    o_dx_g <= a1[13:9];
+                    // The draw pipe is empty at a new scan.
+                    // (a bitmap OBJ's alpha + 1, 1..16, bit by bit: no carry chain)
+`ifdef G2D_OFLG_MUT
+                    o_flag <= e_bmp ? {3'b110, &a2[15:12], a2[15] ^ &a2[14:12], a2[14] ^ &a2[13:12], a2[13], !a2[12]}
+                            : (a0[11:10] == 2'd1 && !e_win) ? 8'h80 : 8'h10;
+`else
+                    o_flag <= e_bmp ? {3'b110, &a2[15:12], a2[15] ^ &a2[14:12], a2[14] ^ &a2[13:12], a2[13] ^ a2[12], !a2[12]}
+                            : (a0[11:10] == 2'd1 && !e_win) ? 8'h80 : 8'h10;
+`endif
+                    if (work_limit && ((e_on && !e_skip) || e_type == 2'd2))
+                        work_left <= work_after_obj[12] ? 12'd0 : work_after_obj[11:0];
                     if (work_limit && work_left == 12'd0) os <= O_DRAIN;
                     else if (e_on && !e_skip) begin
-                        if (work_limit) work_left <= work_left > {3'd0, e_work} ? work_left - {3'd0, e_work} : 12'd0;
                         o_aff <= e_type[0];
                         o_win <= e_win;
                         o_bmp <= !e_win && a0[11:10] == 2'd3;
@@ -504,15 +663,13 @@ module gpu2d_obj
                         o_xflip <= !e_type[0] && a1[12];
                         o_prio <= a2[11:10];
                         o_mos <= a0[12] && !e_win;
-                        o_flag <= a0[11:10] == 2'd3 && !e_win ? {4'hC, 4'h0} | {3'd0, 5'({1'b0, a2[15:12]} + 5'd1)}
-                                : (a0[11:10] == 2'd1 && !e_win) ? 8'h80 : 8'h10;
                         o_pal <= (a0[13] && !st.dispcnt[31]) ? 4'd0 : a2[15:12];
                         o_w <= e_w; o_h <= e_h;
                         o_mask <= j_eng ? 18'h1FFFF : 18'h3FFFF;
                         if (e_xpos >= 0) begin
                             o_xo <= 8'd0; o_sx <= e_xpos[7:0];
                         end else begin
-                            o_xo <= 8'(-e_xpos); o_sx <= 8'd0;
+                            o_xo <= e_xneg; o_sx <= 8'd0;
                         end
                         o_xend <= e_end;
                         // sprite base address
@@ -521,23 +678,19 @@ module gpu2d_obj
                         end else begin
                             if (a0[11:10] == 2'd3 && !e_win) begin
                                 o_base <= bb;
-                                o_ysh <= st.dispcnt[6] ? wl + 4'd4 : (st.dispcnt[5] ? 4'd9 : 4'd8);
+                                o_ysh <= st.dispcnt[6] ? 3'({1'b0, wl[1:0]} + 3'd2) : (st.dispcnt[5] ? 3'd7 : 3'd6);
                             end else begin
                                 o_base <= tb << 5;
-                                o_ysh <= st.dispcnt[4] ? wl + {3'd0, a0[13]} + 4'd5 : 4'd10;
+                                o_ysh <= st.dispcnt[4] ? ysh_tile(wl[1:0], a0[13]) : 3'd5;
                             end
-                            o_dx <= (e_xpos >= 0) ? -$signed({2'b0, e_bw[7:1]}) : $signed(9'(-e_xpos) - {2'b0, e_bw[7:1]});
-                            o_dy <= $signed({1'b0, e_ypos}) - $signed({2'b0, e_bh[7:1]});
-                            o_dx_g <= a1[13:9];
+                            o_dx <= e_dx;
                             o_k <= 3'd0;
                             // the texture centre; O_AFF adds both products to it
-                            o_rx <= $signed({13'd0, e_w, 7'd0});
-                            o_ry <= $signed({13'd0, e_h, 7'd0});
+                            o_rx <= $signed({9'd0, e_w, 7'd0});
+                            o_ry <= $signed({9'd0, e_h, 7'd0});
                             os <= O_AFF;
                         end
                     end else begin
-                        if (work_limit && e_type == 2'd2)
-                            work_left <= work_left > 12'd2 ? work_left - 12'd2 : 12'd0;
                         if (n == 7'd127) os <= O_DRAIN;
                         else n <= n + 7'd1;
                     end
@@ -570,15 +723,14 @@ module gpu2d_obj
             // x, 4, 5 for y; no fill is pending there, O_DRAIN emptied the
             // pipe), the steps PA/PC while an affine OBJ draws
             if (os == O_AFF ? (o_k == 3'd2 || o_k == 3'd3) : (os == O_DRAW && !stall && o_aff && o_xo < o_xend))
-                o_rx <= o_rx + (os == O_AFF ? 27'(m_p) : 27'(o_pa));
+                o_rx <= o_rx + (os == O_AFF ? 23'(m_p) : 23'(o_pa));
             if (os == O_AFF ? (o_k == 3'd4 || o_k == 3'd5) : (os == O_DRAW && !stall && o_aff && o_xo < o_xend))
-                o_ry <= o_ry + (os == O_AFF ? 27'(m_p) : 27'(o_pc));
+                o_ry <= o_ry + (os == O_AFF ? 23'(m_p) : 23'(o_pc));
             if (!stall) begin
                 p1.v <= p0_v && p0_in;
                 p1.x <= o_sx;
                 p1.a <= p0_a;
                 p1.hi <= p0_hi;
-                p1_need <= p0_v && p0_in;
                 p2.v <= p1.v;
                 p2.x <= p1.x;
                 p2.op <= op1;

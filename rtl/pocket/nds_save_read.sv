@@ -65,7 +65,13 @@ module nds_save_read #(
     reg sel2 = 0;                             // the run serves the second slot (TWO)
     wire is1 = rq_id == SLOT_ID, is2 = TWO && rq_id == SLOT_ID2;
     wire [18:0] words_r = sel2 ? WORDS2 : words;
-    reg [18:0] rp = 0, wp74 = 0;              // furthest word read + 1, words in the ring (seen late)
+    reg [18:0] wp74 = 0;                      // words in the ring (seen late)
+    // the furthest word read + 1 (rp) kept as its negative, nrq = -rp mod 2^19, with rnz = (rp != 0): a read takes
+    // nrq = ~a, which is -(a + 1), so no incrementer; a - rp is a + {rnz, nrq} (2^20 - rp for rp > 0), and the SDRAM
+    // side's wp - rp is wp + nrq. (A served a is below wp74 < 2^19, so a + 1 never wraps to 0 there.)
+    reg [18:0] nrq = 0;
+    reg rnz = 0;
+    wire [18:0] rp = -nrq;                    // (the g_back path only)
     wire w_recv;
     wire [19:0] w_data;                       // {gen, filled}
     wire start = rq && (is1 || is2) && !rq_d;
@@ -79,20 +85,42 @@ module nds_save_read #(
     wire ready_all = wp74 >= (words_r < AHEAD ? words_r : AHEAD);
     reg [31:0] q = 0;
     reg serve = 0;
+    // a + BACK >= rp (a 19-bit sum, wrapping as the compare does) and a >= rp from one subtraction a - rp: with
+    // BACK = 2^B, a - rp >= -BACK is "a >= rp, or bits 18:B of a - rp all set"; for a in the last BACK words of the
+    // 19-bit range the sum wraps to a[B-1:0], and the test is "a >= rp and bits 18:B of a - rp all set"
+    localparam integer B = $clog2(BACK);
+    wire in_back, a_ge_rp;
+    generate if (BACK > 0 && (1 << B) == BACK) begin : g_back2
+        wire [19:0] a_rp = {1'b0, a} + {rnz, nrq};
+        wire rp_near = &a_rp[18:B];
+        assign a_ge_rp = !a_rp[19];
+`ifdef SAVE_READ_BACK_MUT
+        assign in_back = a_ge_rp || rp_near;                // (mutant: the wrapped sum not modelled)
+`else
+        assign in_back = &a[18:B] ? a_ge_rp && rp_near : a_ge_rp || rp_near;
+`endif
+    end else begin : g_back
+        assign in_back = a + BACK[18:0] >= rp;
+        assign a_ge_rp = a >= rp;
+    end endgenerate
     always @(posedge clk) q <= ring[a[AW-1:0]];
     always @(posedge clk) begin
         rq_d <= rq && (is1 || is2); rd_d <= bridge_rd;
         serve <= 0;
         if (reset) begin
-            gen <= 0; acked <= 0; rp <= 0; wp74 <= 0; runs <= 0; errors <= 0; bridge_data <= 0; sel2 <= 0;
+            gen <= 0; acked <= 0; nrq <= 0; rnz <= 0; wp74 <= 0; runs <= 0; errors <= 0; bridge_data <= 0; sel2 <= 0;
         end else begin
-            if (start) begin gen <= !gen; acked <= 0; rp <= 0; wp74 <= 0; runs <= runs + 1'b1; sel2 <= is2; end
+            if (start) begin gen <= !gen; acked <= 0; nrq <= 0; rnz <= 0; wp74 <= 0; runs <= runs + 1'b1; sel2 <= is2; end
             else if (w_recv && w_data[19] == gen) wp74 <= w_data[18:0];
             if (!start && rq_d && !acked && ready_all) acked <= 1;
             if (strobe && !start) begin
-                if (a < wp74 && a + BACK[18:0] >= rp) begin
+                if (a < wp74 && in_back) begin
                     serve <= 1;
-                    if (a >= rp) rp <= a + 1'b1;
+`ifdef SAVE_READ_NRQ_MUT
+                    if (a_ge_rp) nrq <= ~a;                       // (mutant: rp's nonzero flag never set)
+`else
+                    if (a_ge_rp) begin nrq <= ~a; rnz <= 1; end
+`endif
                 end
                 else begin
                     bridge_data <= 0;
@@ -104,15 +132,16 @@ module nds_save_read #(
         end
     end
     wire [20:0] cmd_b;
-    nds_bundle_cdc #(.W(21)) x_cmd (.a_clk(clk), .a_send(1'b1), .a_data({sel2, gen, rp}), .a_busy(),
+    nds_bundle_cdc #(.W(21)) x_cmd (.a_clk(clk), .a_send(1'b1), .a_data({sel2, gen, nrq}), .a_busy(),
         .b_clk(clk_bus), .b_recv(), .b_data(cmd_b));
 
     // ---------------- SDRAM side ----------------
-    // cmd_b = {second slot, gen, served}: a new gen restarts the fill at word 0
+    // cmd_b = {second slot, gen, -served}: a new gen restarts the fill at word 0
     reg gen_b = 0, busy = 0, sel2_b = 0;
     reg [18:0] wp = 0;
-    wire [18:0] n_b = sel2_b ? WORDS2 : words, rp_b = cmd_b[18:0];
-    wire room = wp - rp_b < AHEAD;
+    wire [18:0] n_b = sel2_b ? WORDS2 : words, nrq_b = cmd_b[18:0];
+    wire [18:0] ahd = wp + nrq_b;             // wp - rp
+    wire room = ahd < AHEAD;
     assign m_valid = busy;
     assign m_addr = (sel2_b ? BASE_W2 : BASE_W) + {5'b0, wp};
     reg issued = 0;

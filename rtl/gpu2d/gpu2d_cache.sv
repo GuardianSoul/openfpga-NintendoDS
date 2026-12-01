@@ -171,7 +171,15 @@ module gpu2d_cache
         return c0 ^ c1;
     endfunction
     logic [IDXW-1:0] r_idx, r_bidx;
-    assign r_bidx = idx_of(r_blk);
+    // HASH 1, 2 (three-field XORs): the held address's index in a register loaded with q_blk (its idx_of), so the
+    // read index is hold ? q_idx : idx_of(a_blk), one select after the hash where the hash took the 3-field select
+    logic [IDXW-1:0] q_idx;
+    always_ff @(posedge clk) if (!hold) q_idx <= idx_of(a_blk);
+`ifdef G2D_QIDX_MUT
+    assign r_bidx = HASH != 0 ? (hold ? idx_of(a_blk) : idx_of(a_blk)) : idx_of(r_blk);   // (mutant: the held index lost)
+`else
+    assign r_bidx = HASH != 0 ? (hold ? q_idx : idx_of(a_blk)) : idx_of(r_blk);
+`endif
     assign r_idx = idle ? scrub[IDXW-1:0] : r_bidx;
     logic [1:0] r_word, r_half;
     assign r_word = hold ? q_word : a_word;
@@ -181,6 +189,16 @@ module gpu2d_cache
 
     logic [GX+TW-1:0] tag_q;
     logic [63:0]      q_c;      // the data RAM's word
+    // the read entry's generation against the current one ({0, gen}), once: the hit compare (a block stored with
+    // {0, gen}) and the scrubber (an older generation) take the same compare, and an LGEN block's {1, lgen} has its own
+    wire [GX-1:0] tq_gen = tag_q[GX+TW-1:TW];
+    wire          g_cur  = tq_gen == GX'(gen);
+    wire          g_lcl  = LGEN && tq_gen == GX'({1'b1, lgen});
+`ifdef G2D_CGEN_MUT
+    wire          g_old  = !g_lcl;               // (mutant: the scrubber's test on the LCDC generation)
+`else
+    wire          g_old  = !g_cur;
+`endif
     generate if (TAG_DATA) begin : g_td
         // synthesis translate_off
         initial if (GW + TW > 16) $fatal(1, "gpu2d_cache: TAG_DATA needs GW + TW <= 16, not %0d", GW + TW);
@@ -193,7 +211,7 @@ module gpu2d_cache
         assign tag_q = d_q[64 +: GX+TW];
         // the scrub read of the last clock: clear that word's copy if it is
         // of an older generation (with whatever data: the word then misses)
-        assign s_we = !fill_we && scrub_v && (E2 ? tag_q[GX+TW-1:TW] != GX'(gen_o[GW-1:0]) && tag_q[GX+TW-1:TW] != GX'(gen_o[2*GW-1:GW]) : tag_q[GX+TW-1:TW] != GX'(gen)) && tag_q[GX+TW-1:TW] != '0;
+        assign s_we = !fill_we && scrub_v && (E2 ? tag_q[GX+TW-1:TW] != GX'(gen_o[GW-1:0]) && tag_q[GX+TW-1:TW] != GX'(gen_o[2*GW-1:GW]) : g_old) && tag_q[GX+TW-1:TW] != '0;
         assign d_we = fill_we || s_we;
         assign d_wa = fill_we ? {fidx, fill_beat} : scrub_q;
         assign d_wd = {16'(fill_we ? {gsel(fill_blk), tag_of(fill_blk)} : '0), fill_data};
@@ -227,7 +245,7 @@ module gpu2d_cache
             tag_wd = fill_last ? {gsel(fill_blk), tag_of(fill_blk)} : '0;
             if (!tag_we && inv_v) begin tag_we = 1'b1; tag_wa = idx_of(inv_blk); tag_wd = '0; end
             // the scrub read of the last clock: retire it if it is an older generation
-            else if (!tag_we && scrub_v && (E2 ? tag_q[GX+TW-1:TW] != GX'(gen_o[GW-1:0]) && tag_q[GX+TW-1:TW] != GX'(gen_o[2*GW-1:GW]) : tag_q[GX+TW-1:TW] != GX'(gen)) && tag_q[GX+TW-1:TW] != '0) begin
+            else if (!tag_we && scrub_v && (E2 ? tag_q[GX+TW-1:TW] != GX'(gen_o[GW-1:0]) && tag_q[GX+TW-1:TW] != GX'(gen_o[2*GW-1:GW]) : g_old) && tag_q[GX+TW-1:TW] != '0) begin
                 tag_we = 1'b1; tag_wa = scrub_q; tag_wd = '0;
             end
         end
@@ -254,7 +272,9 @@ module gpu2d_cache
             if (fill_last) begin er_v <= 1'b0; er_w <= 4'b0000; er_m <= 4'b0000; end
         end
     end
-    assign hit      = tag_q == {gsel(q_blk), tag_of(q_blk)} || (ER && er_v && q_blk == er_blk && er_m[q_word]);
+    // gsel(q_blk) as a select of the two generation compares (an LCDC or volatile BG block: {1, lgen}, else {0, gen})
+    wire          q_lsel = LGEN && (q_blk[17:15] == SP_LCDC || (q_blk[17:15] == SP_BG && lvol[q_blk[14]]));
+    assign hit      = ((q_lsel ? g_lcl : g_cur) && tag_q[TW-1:0] == tag_of(q_blk)) || (ER && er_v && q_blk == er_blk && er_m[q_word]);
     assign cur_blk  = q_blk;
     assign cur_word = q_word;
 endmodule

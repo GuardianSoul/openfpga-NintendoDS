@@ -3,7 +3,8 @@
 // Maps to M10K/MLAB. Same-address read/write returns old data.
 module gpu2d_ram #(
     parameter int W  = 8,
-    parameter int AW = 8
+    parameter int AW = 8,
+    parameter     STYLE = "AUTO"   // "MLAB": in LABs (small queues), as gpu3d_ram
 ) (
     input  logic          clk,
     input  logic          we,
@@ -12,7 +13,7 @@ module gpu2d_ram #(
     input  logic [AW-1:0] raddr,
     output logic [W-1:0]  rdata
 );
-    logic [W-1:0] mem [0:(1<<AW)-1];
+    (* ramstyle = STYLE *) logic [W-1:0] mem [0:(1<<AW)-1];
     initial for (int i = 0; i < (1<<AW); i++) mem[i] = '0;
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;

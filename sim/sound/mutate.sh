@@ -19,7 +19,7 @@ g=$root/build/sound/golden
 s=$root/sim/sound
 "$verilator" --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
   -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL --Mdir "$work/obj" --top-module sound \
-  -CFLAGS "-std=c++20 -O2 ${SND_RULES:--DDS_RULE_SPU_CAPTURE -DDS_RULE_SPU_CAP8} -I$s -I$s/melonds_shim -I$g" \
+  -CFLAGS "-std=c++20 -O2 ${SND_RULES:-} -I$s -I$s/melonds_shim -I$g" \
   "$work"/rtl/sound_ram.sv "$work"/rtl/sound.sv \
   "$s/tb_sound.cpp" "$s/golden_snd.cpp" "$g/SPU.cpp" "$g/blip-buf/blip_buf.c" \
   >"$work/verilator.log" 2>&1 || { tail -20 "$work/verilator.log"; exit 2; }

@@ -171,7 +171,8 @@ class Prog:
             reads.append(("ACC",))
         smop = f.get("xsh") if f.get("out", 0) == E["O"]["KEY"] else None
         if "ATR" in E["XS"] and xs == E["XS"]["ATR"] and f.get("xsh") == PU_XSH:
-            pass                                                    # PU: the polygon unit's registers (no word)
+            # PU joins the result directly, like the sort RAM read data.
+            assert f.get("aop") == E["AOP"]["PASSX"], "PU register reads only with PASSX"
         elif "ATR" in E["XS"] and xs == E["XS"]["ATR"]:
             # FF: an attribute latch, written with its register-file word (no later than the word itself)
             assert smop is None, "ATR uses the xsh field"
@@ -189,6 +190,8 @@ class Prog:
         if xs in (E["XS"]["SBL"], E["XS"]["SYB"]):
             # gpu3d_gxeng: SBL and SYB join R at the result select, past the ALU (#677)
             assert f.get("aop", 0) == E["AOP"]["PASSX"], "SBL/SYB only with PASSX"
+        if xs == E["XS"]["SCT"]:
+            assert f.get("aop", 0) in (E["AOP"]["ADD"], E["AOP"]["SUB"]), "SCT only with ADD or SUB"
         if xs in (E["XS"]["SBL"], E["XS"]["SCT"]) or smop == SMOP["COMMIT"]:
             reads.append(("SB",))
         if xs == E["XS"]["SYB"]:
@@ -495,7 +498,8 @@ class Prog:
              "// docs/space-gxdict.md, docs/geom-area-2.md): the engine gives dx, the indices of the word at upc_n,",
              "// selected as upc_n is: s_dx (the index ROM at s_addr = upc_n, which holds the indices of word s_addr + 1),",
              "// a_tdx (the indices of a_q's jump target, stored with the tgt group), the return stack's copy of s_dx,",
-             "// h_dx (DISP handler h), the k_* constants, or the current word's (hold). a_q, b_q, b_p and t_imm",
+             "// h_dx (DISP handler h) or the k_* constants; in a hold (dre 0: the DISP stays) the dictionaries keep the",
+             "// current word's (their read enable: the engine needs no copy of its indices). a_q, b_q, b_p and t_imm",
              f"// are {module}'s at every clock. The fields in {G} groups, each group's distinct values (those at the",
              f"// {len(tg)} jump targets first) in its own ROM: {gdesc}; {sum(const)} constant columns not stored.",
              f"module {m} #(parameter bit B2 = 1'b0) (",
@@ -503,6 +507,7 @@ class Prog:
              f"    input  logic [{ab - 1}:0] s_addr,",
              f"    output logic [{DW - 1}:0] s_dx,",
              f"    input  logic [{DW - 1}:0] dx,",
+             "    input  logic        dre,           // the dictionaries read at dx (0: they hold the current word)",
              f"    output logic [{aw - 1}:0] a_q,",
              f"    output logic [{DW - 1}:0] a_tdx,",
              f"    output logic [{bw - 1}:0] b_q,",
@@ -528,7 +533,7 @@ class Prog:
         L += ["    end",
               "    always_ff @(posedge clk) begin",
               f"        s_dx <= rs[s_addr[{ab - 1}:0]];"]
-        L += [f"        q{g} <= rd{g}[dx[{off[g] + I[g] - 1}:{off[g]}]];" for g in range(G)]
+        L += [f"        if (dre) q{g} <= rd{g}[dx[{off[g] + I[g] - 1}:{off[g]}]];" for g in range(G)]
         L += ["    end",
               f"    assign a_q = {cat(0, aw - 1)};",
               f"    assign b_q1 = {cat(aw, WW - 1)};",
@@ -558,7 +563,7 @@ class Prog:
             raise ValueError(f"gpu3d_gxeng DX_W must be {DW} (the dictionaries' index bits)")
         return L
 
-    def emit(self, path, depth=1024, module="gpu3d_gxrom", dict_pcs=None, dict_groups=None):
+    def emit(self, path, depth=1024, module="gpu3d_gxrom", dict_pcs=None, dict_groups=None, index_shifts=False):
         self.assemble()
         aw, bw = isa.width(isa.SLICE_A), isa.width(isa.SLICE_B)
         if max(self.at) >= depth:
@@ -576,9 +581,21 @@ class Prog:
         def opd(b):
             return isa.imx(fld(b, *_B["imm"]), fld(b, *_B["im"]))
         tab = sorted({opd(b) for _, b in words})
+        if index_shifts:
+            shifts = {E["AOP"][name] for name in ("SHL", "SHR", "SAR")}
+            counts = {opd(b) for _, b in words if fld(b, *_B["aop"]) in shifts
+                      and fld(b, *_B["ys"]) == E["YS"]["IMM"]}
+            if any(n >= 32 for n in counts):
+                raise ValueError("GX literal shift counts must fit in five bits")
+            # These literals are also used directly as B's index on the
+            # shift path. Fill the other slots with ordinary IMT operands.
+            remaining = iter(value for value in tab if value not in counts)
+            slots = max(len(tab), max(counts, default=-1) + 1)
+            tab = [idx if idx in counts else next(remaining, None) for idx in range(slots)]
         if len(tab) > 1 << isa.IMI_W:
             raise ValueError(f"{len(tab)} distinct immediates, more than the {1 << isa.IMI_W} a {isa.IMI_W}-bit index selects")
-        tix = {v: i for i, v in enumerate(tab)}
+        tix = {v: i for i, v in enumerate(tab) if v is not None}
+        tab = [v if v is not None else 0 for v in tab]
         dvx = {p: i for i, p in enumerate(isa.DV)}
 
         def pack(b):
@@ -696,7 +713,7 @@ def w(addr, x=0):
     return {"we": 1, "wa": addr, "wx": x}
 
 
-_SH = {0: "S0", 9: "S9", 12: "S12", 21: "S21", 32: "S32"}
+_SH = {0: "S0", 9: "S9", 12: "S12", 21: "S21", 32: "S32", 31: "S31"}
 
 
 def _imm(v):

@@ -36,16 +36,26 @@ module sys_timers (
     wire  [4:0]  cn  = e[36:32];    // {start, irq enable, cascade, prescale}
     wire  [3:0]  last = e[40:37];
     wire  [3:0]  d = gc - last;
+    // The low epoch is below its modulo difference iff the subtraction
+    // wrapped. Compare the epochs in parallel with the elapsed ticks.
+    wire         epoch_wrapped = gc < last;
     logic        wrapped;
     always_comb case (cn[1:0])
-        2'd1:    wrapped = dv[5:4] == 2'd0 && dv[3:0] < d;
-        2'd2:    wrapped = dv[7:4] == 4'd0 && dv[3:0] < d;
-        default: wrapped = dv[9:4] == 6'd0 && dv[3:0] < d;
+        2'd1:    wrapped = dv[5:4] == 2'd0 && epoch_wrapped;
+        2'd2:    wrapped = dv[7:4] == 4'd0 && epoch_wrapped;
+        default: wrapped = dv[9:4] == 6'd0 && epoch_wrapped;
     endcase
     wire  [3:0]  steps = !cn[4] ? 4'd0 : cn[2] ? 4'(c_p[i]) : cn[1:0] == 2'd0 ? d : 4'(wrapped);
-    wire  [16:0] n = {1'b0, ctr} + {13'd0, steps};
-    wire         ovf = n[16];
-    wire  [15:0] upd = ovf ? reload + 16'(n[3:0]) : n[15:0];
+    // A visit adds at most 15. Prepare the upper increments alongside
+    // the nibble sums so the carry does not launch another wide add.
+    wire  [4:0]  low_count = {1'b0, ctr[3:0]} + {1'b0, steps};
+    wire  [4:0]  low_reload = {1'b0, reload[3:0]} + {1'b0, low_count[3:0]};
+    wire         ovf = low_count[4] && &ctr[15:4];
+    wire  [11:0] count_inc = ctr[15:4] + 12'd1;
+    wire  [11:0] reload_inc = reload[15:4] + 12'd1;
+    wire  [15:0] upd = ovf
+        ? {low_reload[4] ? reload_inc : reload[15:4], low_reload[3:0]}
+        : {low_count[4] ? count_inc : ctr[15:4], low_count[3:0]};
     wire         wr  = acc && we;
     wire         cwr = wr && be[2];
     wire  [15:0] n_rel = wr && be[1:0] == 2'b11 ? wdata[15:0] : reload;
@@ -61,13 +71,14 @@ module sys_timers (
     // &dv[7:4], &dv[9:4]) and its low 4 (s_gt).
     logic        s_v, s_wr, s_tk, s_f;
     logic [2:0]  s_k, s_dw;
-    logic [15:0] s_nc;
+    logic [3:0]  s_nc;                  // the counter's low 4 as written at the visit
+    logic        s_hi;                  // its bits 15:4 all 1 (the look-ahead reads only that and the low 4)
     logic [4:0]  s_cn;
     logic [3:0]  s_gt;
-    wire         ones = &s_nc;                          // the counter is 0xFFFF
+    wire         ones = s_hi && &s_nc;                  // the counter is 0xFFFF
     logic        near;
     always_comb case (s_cn[1:0])
-        2'd0:    near = &s_nc[15:4];
+        2'd0:    near = s_hi;
         2'd1:    near = ones && s_dw[0];
         2'd2:    near = ones && s_dw[1];
         default: near = ones && s_dw[2];
@@ -99,7 +110,13 @@ module sys_timers (
         irq <= 8'd0;
         if (!acc || rst_q) slot <= slot + 3'd1;
         mem[i] <= rst_q ? '0 : {gc, n_cn, n_rel, nc};
-        s_v <= !rst_q; s_k <= i; s_wr <= wr; s_nc <= nc; s_cn <= n_cn; s_tk <= tick; s_gt <= gt;
+        s_v <= !rst_q; s_k <= i; s_wr <= wr; s_nc <= nc[3:0];
+`ifdef TMR_SHI_MUT
+        s_hi <= &nc[15:5];                  // (mutant)
+`else
+        s_hi <= &nc[15:4];
+`endif
+        s_cn <= n_cn; s_tk <= tick; s_gt <= gt;
         s_dw <= {&dv[9:4], &dv[7:4], &dv[5:4]};
         s_f <= fire[i];
         if (rst_q) begin c_p <= 8'd0; av <= 8'd0; ch <= 8'd0; fd <= 8'd0; end

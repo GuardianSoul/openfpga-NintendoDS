@@ -122,6 +122,38 @@ module gpu3d_lrecip2 (
     always_ff @(posedge clk) q_b <= rom[addr_b];
 endmodule
 
+// The span clamps bound n to 1..512. Edge interpolation also uses n=0.
+// Address 0 denotes divisor 512 in the ROM; a registered zero flag clears
+// its sole set bit for the long zero case. Low 27-bit-scale values are the
+// same word shifted right 11, including powers of two.
+module gpu3d_rpack (
+    input  logic        clk,
+    input  logic [9:0]  addr_a, addr_b,
+    output logic [37:0] q_a, q_b
+);
+    (* ramstyle = "M10K" *) logic [37:0] rom [0:511];
+    logic [37:0] raw_a, raw_b;
+    logic zero_a, zero_b;
+    initial begin
+        rom[0] = 38'd1 << 28;
+        for (int i = 1; i < 512; i++)
+            rom[i] = 38'(((64'd1 << 37) + 64'(i - 1)) / 64'(i));
+    end
+    always_ff @(posedge clk) begin
+        raw_a <= rom[addr_a[8:0]];
+        raw_b <= rom[addr_b[8:0]];
+        zero_a <= addr_a == 0;
+        zero_b <= addr_b == 0;
+    end
+`ifdef G3D_RPACK_ZERO_MUT
+    assign q_a = raw_a;
+    assign q_b = raw_b;
+`else
+    assign q_a = {raw_a[37:29], raw_a[28] && !zero_a, raw_a[27:0]};
+    assign q_b = {raw_b[37:29], raw_b[28] && !zero_b, raw_b[27:0]};
+`endif
+endmodule
+
 // floor(2^20 / (1024 + i + 1)), i = 0..1023, registered read: the
 // perspective factor's reciprocal for a denominator normalised to
 // [2^24, 2^25) and indexed by its 10 bits below the leading one; it

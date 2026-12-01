@@ -629,6 +629,7 @@ int main(int argc, char** argv)
         // the SRAM (nds_sram): a read word takes flat clocks, a write 3 per
         // 16-bit half it writes; done drops the request the cycle after
         t->fr_done = 0;
+        t->fr_last = 1;   // (no SRAM bursts in this model: every word is a request's last)
         if (pf.state == 0 && t->fr_req)
         {
             pf.state = 1; pf.we = t->fr_we; pf.addr = (t->fr_addr << 2) & 0x3FFFC;

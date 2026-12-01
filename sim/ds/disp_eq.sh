@@ -7,7 +7,11 @@
 #   disp_eq.sh VERILATOR BUILD_DIR [REF] [RTL_ROOT]
 # EQ_CYCLES (default 3,000,000: about three frames), EQ_CFGS (which configs),
 # EQ_SEEDS (default "1 2"), NEWREF (a commit to test in place of the tree),
-# EQ_ARGS (more tb_disp_eq arguments). Mutations: sim/ds/disp_eq_mutate.py.
+# EQ_ARGS (more tb_disp_eq arguments), EQ_VDEF (more Verilator arguments for
+# the tree's build, e.g. +define+R168_MUT), EQ_J (build jobs, default 4).
+# Mutations: sim/ds/disp_eq_mutate.py. The layer enables are checked
+# against the two-stage rule (R168 relaxed) in every run; the R168 relax
+# against a version before it: EQ_ARGS="--en 0x1F" (see tb_disp_eq.cpp).
 set -e
 V=$1; B=$2; REF=${3:-669c40c9}; R=${4:-.}
 FILES="rtl/gpu2d/gpu2d_pkg.sv rtl/ds/nds_ram.sv rtl/gpu2d/gpu2d_ram.sv rtl/gpu2d/gpu2d_cache.sv rtl/gpu2d/gpu2d_bg.sv
@@ -31,12 +35,12 @@ for cfg in ${EQ_CFGS:-rel def noar}; do
   esac
   d=$B/$cfg
   mkdir -p $d
-  $V $VF $G --prefix Vold --build -j 6 -Mdir $d/old $OLD sim/ds/tb_disp_eq_top.sv > $d/old.log 2>&1 || { grep -E "%Error" $d/old.log | head; exit 1; }
-  $V $VF $G --prefix Vnew --exe --build -j 6 -Mdir $d/new -CFLAGS "-O2 -I$(realpath $d/old)" \
+  $V $VF $G --prefix Vold --build -j ${EQ_J:-4} -Mdir $d/old $OLD sim/ds/tb_disp_eq_top.sv > $d/old.log 2>&1 || { grep -E "%Error" $d/old.log | head; exit 1; }
+  $V $VF $G --prefix Vnew --exe --build -j ${EQ_J:-4} $EQ_VDEF -Mdir $d/new -CFLAGS "-O2 -I$(realpath $d/old)" \
      $NEW sim/ds/tb_disp_eq_top.sv $(realpath sim/ds/tb_disp_eq.cpp) $(realpath $d/old/Vold__ALL.a) \
      -o tb_disp_eq > $d/new.log 2>&1 || { grep -E "%Error|error" $d/new.log | head; exit 1; }
   for s in ${EQ_SEEDS:-1 2}; do
-    out=$($d/new/tb_disp_eq --cycles ${EQ_CYCLES:-3000000} --seed $s $EQ_ARGS 2>&1 | grep -E "^disp_eq|^PASS|^FAIL|^cycle|nds_disp" | head -8 | tr '\n' ' ')
+    out=$($d/new/tb_disp_eq --cycles ${EQ_CYCLES:-3000000} --seed $s $EQ_ARGS 2>&1 | grep -E "^disp_eq|^layer|^PASS|^FAIL|^cycle|nds_disp" | head -9 | tr '\n' ' ')
     echo "$cfg seed $s: $out"
     case "$out" in *PASS*) ;; *) fail=1 ;; esac
     case "$out" in *nds_disp*) fail=1 ;; esac

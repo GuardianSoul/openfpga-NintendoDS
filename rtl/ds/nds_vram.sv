@@ -101,7 +101,12 @@ module nds_vram
     // WQ_FE (with VR_WBQ; nds_top RAM_MOVE 256): the queue in M10K, read on the clock's falling edge (the Saturn core's
     // FERAM, as nds_disp_refs FE): its head word is out in the clock's second half, as the MLAB's asynchronous read
     // gave it, this clock's rising-edge write seen; it feeds only the buffer's load mux. 3 MLAB LABs -> 2 M10K (56 bits)
-    parameter bit WQ_FE = 0
+    parameter bit WQ_FE = 0,
+    // VR_RFIX (plan-next 16.15, the VRAM DMA cause): bit 0 (A): a write empties only the read line, the fill or the
+    // prefetch whose 8-word line it writes (way tags against the written line), not every line; bit 1 (B): a CPU/DMA
+    // read that misses waits for the posted words only when its line is in their range (pr_hit, as VR_PASS's 2D
+    // blocks), not for the whole FIFO. 0: as before (any write empties both ways; a miss waits for post_p)
+    parameter integer VR_RFIX = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -266,11 +271,18 @@ module nds_vram
 `endif
     // view offset -> physical byte address (first bank wins)
     function automatic logic [20:0] resolve(input logic [71:0] vc, input logic [3:0] v, input logic [19:0] o);
-        logic [20:0] r;
+        // Each bank preserves the same low 14 bits. Select only the
+        // bank-dependent part, then attach the offset once on a hit.
+        logic [6:0] r;
         r = '0;
+`ifdef VRAM_RES_PRIORITY_MUT
+        for (int b = 0; b <= 8; b++)
+`else
         for (int b = 8; b >= 0; b--)
-            if (bank_hit(b, vc[b*8 +: 8], v, o)) r = {1'b1, bank_base(b) | (o & bank_mask(b))};
-        return r;
+`endif
+            if (bank_hit(b, vc[b*8 +: 8], v, o))
+                r = {1'b1, 6'((bank_base(b) | (o & bank_mask(b))) >> 14)};
+        return {r, r[6] ? o[13:0] : 14'd0};
     endfunction
 
     // ---- CPU view
@@ -290,6 +302,10 @@ module nds_vram
     end
 
     // ---- 2D view
+    // g_off goes only to the resolver, so it clears only the block bits a bank of its view reads: bank_hit's offset
+    // tests and the bank's mask stop below the bits a space's view wraps at (engine B BG 19:17, OBJ 19:18 or 19:17,
+    // texture palette 19:17, ext-OBJ 19:14, ext-BG 19:16 are read by no bank of their view), except engine A ext-BG's
+    // bit 15 (bank E's mask) and ext-OBJ's bit 13 (the offset bits the resolver passes through)
     logic [3:0]  g_view;
     logic [19:0] g_off;
     always_comb begin
@@ -299,13 +315,17 @@ module nds_vram
         e  = g_blk[14];
         g_off = {1'b0, g_blk[13:0], 5'd0};
         case (sp)
-            SP_BG:     begin g_view = e ? V_BBG : V_ABG;     if (e) g_off[19:17] = 3'd0; end
-            SP_OBJ:    begin g_view = e ? V_BOBJ : V_AOBJ;   g_off[19:18] = 2'd0; if (e) g_off[17] = 1'b0; end
-            SP_BGEXT:  begin g_view = e ? V_BBGX : V_ABGX;   g_off[19:15] = 5'd0; end
-            SP_OBJEXT: begin g_view = e ? V_BOBJX : V_AOBJX; g_off[19:13] = 7'd0; end
-            SP_LCDC:   begin g_view = V_LCDC;                g_off[19] = 1'b0; end
-            SP_TEX:    begin g_view = V_TEX;                 g_off[19] = 1'b0; end
-            SP_TPAL:   begin g_view = V_TPAL;                g_off[19:17] = 3'd0; end
+            SP_BG:     g_view = e ? V_BBG : V_ABG;
+            SP_OBJ:    g_view = e ? V_BOBJ : V_AOBJ;
+`ifdef VRAM_GOFF_MUT
+            SP_BGEXT:  g_view = e ? V_BBGX : V_ABGX;                          // (mutant: bank E sees bit 15)
+`else
+            SP_BGEXT:  begin g_view = e ? V_BBGX : V_ABGX;   g_off[15] = 1'b0; end
+`endif
+            SP_OBJEXT: begin g_view = e ? V_BOBJX : V_AOBJX; g_off[13] = 1'b0; end
+            SP_LCDC:   g_view = V_LCDC;
+            SP_TEX:    g_view = V_TEX;
+            SP_TPAL:   g_view = V_TPAL;
             default:   g_view = V_NONE;
         endcase
     end
@@ -347,14 +367,31 @@ module nds_vram
     // previous one's words still arrive (in order); CPU, capture and save
     // accesses and unmapped (zero) blocks wait until no block words are due
     logic [4:0]  bw_left;       // block words still to come
-    logic        bw_odd;        // the next block word is the second of a pair
+    // the next block word is the second of a pair: bw_left's bit 0 (a block adds 8 words, each word takes one: the
+    // flip-flop that toggled per word held the same bit)
+`ifdef VRAM_BWODD_MUT
+    wire         bw_odd = bw_left[1];   // (mutant)
+`else
+    wire         bw_odd = bw_left[0];
+`endif
     logic        bw_acc;        // a block request was accepted this cycle
     logic        post_p, post_d; // VR_POST: a posted word may still be in the FIFO: nothing reads VRAM yet
-    logic [3:0]  pf_left;       // VR_PF: prefetch words still to come (they come before any later block's)
+    // VR_PF: prefetch words are still to come (they come before any later block's): 8 - pf_w of them, pf_w counting
+    // them from 0. A 4-bit count of the words left held the same (pf_left: unused, the proof's view of that count)
+    logic        pf_on;
+    logic [2:0]  pf_w;
+    wire  [3:0]  pf_left = pf_on ? 4'd8 - {1'b0, pf_w} : 4'd0;
     // (VR_PF: at most two blocks out; prefetch and block words are both due only with a whole block behind it)
-    wire         g_go = g_req && (VR_PF && pf_left != 4'd0 ? bw_left == 5'd0 : bw_left <= 5'd8) && (VR_PASS || !post_p);
+    wire         g_go = g_req && (VR_PF && pf_on ? bw_left == 5'd0 : bw_left <= 5'd8) && (VR_PASS || !post_p);
     logic [19:5] pr_lo, pr_hi;   // VR_PASS: the 8-word lines of the words posted while post_p is set
-    wire         pr_hit = post_p && res_q[19:5] >= pr_lo && res_q[19:5] <= pr_hi;
+    // res_q's line below pr_lo / above pr_hi: one compare each serves pr_hit and, without VR_PDRAIN (pd_l is res_q's
+    // line then), the range's update below
+    wire         r_blo = res_q[19:5] < pr_lo, r_ahi = res_q[19:5] > pr_hi;
+`ifdef VRAM_PRCMP_MUT
+    wire         pr_hit = post_p && !r_blo && res_q[19:5] < pr_hi;      // (mutant: the line at pr_hi misses)
+`else
+    wire         pr_hit = post_p && !r_blo && !r_ahi;
+`endif
     logic [19:5] bt0, bt1;       // VR_PASS: the lines of the last two 2D blocks (in flight while bw_left != 0)
     wire         bt_hit = bw_left != 5'd0 && (res_q[19:5] == bt0 || res_q[19:5] == bt1);
     localparam bit PS  = VR_PF && VR_PFS;
@@ -368,7 +405,6 @@ module nds_vram
     logic [2:0]  rb_w;
     logic        cur, fw, rd_dma; // VR_PF: the way the last read used, the way a fill writes, the fill is a DMA's
     logic        pf_req, pf_way, pf_inv;
-    logic [2:0]  pf_w;
     function automatic logic [3:0] rbi(input logic wy, input logic [2:0] w);
         return {VR_PF && wy, w};
     endfunction
@@ -384,7 +420,7 @@ module nds_vram
     // VR_PF: L+1 for a DMA read of L into the other way w, unless it is there or asked for already. The request
     // takes w's tag at once (lv 0): the pending line is lt[pf_way]; none while prefetch words are due
     function automatic logic pf_want(input logic w);
-        return pf_left == 4'd0 && ((PS ? !(w ? p_e1 : p_e0) : lt[w] != l_nx) || (!lv[w] && !pf_req));
+        return !pf_on && ((PS ? !(w ? p_e1 : p_e0) : lt[w] != l_nx) || (!lv[w] && !pf_req));
     endfunction
     wire         any_w;
 
@@ -404,14 +440,21 @@ module nds_vram
     localparam integer QW = VR_WBQ > 1 ? $clog2(VR_WBQ) : 1;
     logic [QW:0] wq_n;           // VR_WBQ: words queued behind the buffer's (the buffer holds the oldest)
     logic [QW-1:0] wq_rd, wq_wr;
-    (* ramstyle = WQ_FE ? "M10K, no_rw_check" : "MLAB, no_rw_check" *) logic [55:0] wq [VR_WBQ > 0 ? VR_WBQ : 1];
+    localparam int WQ_DATA_W = WQ_FE && VR_WBQ != 0 ? 40 : 56;
+    (* ramstyle = WQ_FE ? "M10K, no_rw_check" : "MLAB, no_rw_check" *) logic [WQ_DATA_W-1:0] wq [VR_WBQ > 0 ? VR_WBQ : 1];
     logic [55:0] wq_q;           // the queue's head word (read only when wq_n != 0, into the buffer)
     generate if (WQ_FE && VR_WBQ != 0) begin : g_wqfe
-        always_ff @(negedge clk) wq_q <= wq[wq_rd
+        // The head index and writes change on the rising edge. The metadata
+        // settles before the buffer loads the full record on the next edge.
+        (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] wq_meta [VR_WBQ];
+        logic [39:0] data_q;
+        always_ff @(posedge clk) if (wq_push) wq_meta[wq_wr] <= push_d[55:40];
+        always_ff @(negedge clk) data_q <= wq[wq_rd
 `ifdef VRAM_WQFE_MUT
             + 1'b1
 `endif
             ];
+        assign wq_q = {wq_meta[wq_rd], data_q};
     end else begin : g_wqml
         assign wq_q = wq[wq_rd];
     end endgenerate
@@ -423,7 +466,13 @@ module nds_vram
     logic [3:0]  hp_view;
     logic [19:2] hp_off;
     logic [15:0] hp_d;           // the staged half's 16 bits (posted alone in both halves, its enable picks one)
-    logic [1:0]  hp_he;
+    // the staged half's enables {high, low}: a staged write is a halfword (c_half), so they are {hp_hi, !hp_hi}
+    logic        hp_hi;
+`ifdef VRAM_HPHE_MUT
+    wire  [1:0]  hp_he = {hp_hi, hp_hi};    // (mutant)
+`else
+    wire  [1:0]  hp_he = {hp_hi, !hp_hi};
+`endif
     logic [2:0]  hp_t;
     wire         c_wr   = VR_WB && c_full && !c_ack;                       // a write waiting for its ack
     wire         c_half = c_be == 4'b0011 || c_be == 4'b1100;
@@ -491,13 +540,16 @@ module nds_vram
         end
         if (cw_pair && cw_ack) cap_v <= 1'b0;
         // block words: pairs to the 2D engine
-        bw_left <= bw_left + (bw_acc ? 5'd8 : 5'd0) - (vm_rvalid && bw_left != 5'd0 && pf_left == 4'd0 ? 5'd1 : 5'd0);
-        if (VR_PF && vm_rvalid && pf_left != 4'd0) begin    // the prefetch's words (before any later block's)
-            pf_w <= pf_w + 3'd1; pf_left <= pf_left - 4'd1;
-            if (pf_left == 4'd1) lv[pf_way] <= !pf_inv;
+        bw_left <= bw_left + (bw_acc ? 5'd8 : 5'd0) - (vm_rvalid && bw_left != 5'd0 && !pf_on ? 5'd1 : 5'd0);
+        if (VR_PF && vm_rvalid && pf_on) begin    // the prefetch's words (before any later block's)
+            pf_w <= pf_w + 3'd1;
+`ifdef VRAM_PFON_MUT
+            if (pf_w == 3'd6) begin pf_on <= 1'b0; lv[pf_way] <= !pf_inv; end   // (mutant: a word early)
+`else
+            if (pf_w == 3'd7) begin pf_on <= 1'b0; lv[pf_way] <= !pf_inv; end   // its last word
+`endif
         end
-        if (vm_rvalid && bw_left != 5'd0 && pf_left == 4'd0) begin
-            bw_odd <= !bw_odd;
+        if (vm_rvalid && bw_left != 5'd0 && !pf_on) begin
             if (!bw_odd) w0 <= vm_rdata;
             else begin g_rvalid <= 1'b1; w1 <= vm_rdata; end
         end
@@ -507,7 +559,7 @@ module nds_vram
         if (wb_ack) c_ack <= 1'b1;
         if (VR_HPAIR) begin
             if (hp_stage) begin
-                hp_v <= 1'b1; hp_view <= c_view; hp_off <= c_off[19:2]; hp_d <= c_be[2] ? c_wdata[31:16] : c_wdata[15:0]; hp_he <= {c_be[2], c_be[0]}; hp_t <= 3'd0;
+                hp_v <= 1'b1; hp_view <= c_view; hp_off <= c_off[19:2]; hp_d <= c_be[2] ? c_wdata[31:16] : c_wdata[15:0]; hp_hi <= c_be[2]; hp_t <= 3'd0;
             end else if (hp_v && wb_push) hp_v <= 1'b0;       // merged or posted alone
             else if (hp_v && hp_t != 3'd7) hp_t <= hp_t + 3'd1;
         end
@@ -522,9 +574,9 @@ module nds_vram
             wq_n <= wq_n + (wb_push && wb_v && !(wb_pop && wq_n == '0) ? 1'b1 : 1'b0) - (wb_pop && wq_n != '0 ? 1'b1 : 1'b0);
         end
         if (rst) begin
-            st <= S_IDLE; cap_v <= 1'b0; cap_p <= 1'b0; bw_left <= 5'd0; bw_odd <= 1'b0; wb_v <= 1'b0; wb_p <= 1'b0;
+            st <= S_IDLE; cap_v <= 1'b0; cap_p <= 1'b0; bw_left <= 5'd0; wb_v <= 1'b0; wb_p <= 1'b0;
             wq_n <= '0; wq_rd <= '0; wq_wr <= '0; hp_v <= 1'b0;
-            pf_left <= 4'd0; pf_req <= 1'b0; cur <= 1'b0;
+            pf_on <= 1'b0; pf_req <= 1'b0; cur <= 1'b0;
         end else case (st)
             S_IDLE: begin
                 beat <= 3'd0;
@@ -533,9 +585,14 @@ module nds_vram
                 end else if (VR_WB && wb_v) st <= S_WRES;                // the buffer first (posted: no port use)
                 else if (VR_WB && c_full) ;                               // waits for the buffer
                 else if (VR_HPAIR && hp_v) ;                              // reads and the rest wait for the staged half
-                else if (VR_PASS && bw_left != 5'd0 && c_req && !c_ack && c_we && c_pbe) st <= S_CRES;   // posted: no port use
+                // posted: no port use (with VR_WB and VR_POST every such write is c_full and waits above: not reached)
+`ifdef VRAM_PWDEAD_MUT
+                else if (VR_PASS && bw_left != 5'd0 && c_req && !c_ack && c_we) st <= S_CRES;   // (mutant: any write, c_pbe or not)
+`else
+                else if (VR_PASS && !(VR_WB && VR_POST) && bw_left != 5'd0 && c_req && !c_ack && c_we && c_pbe) st <= S_CRES;
+`endif
                 else if (bw_left != 5'd0) begin if (VR_HITB && VR_RDB && c_req && !c_ack && !c_we && !hit0) st <= S_CRES; end
-                else if (VR_PF && pf_left != 4'd0) begin if (c_req && !c_ack) st <= S_CRES; end   // (a hit, or it waits there)
+                else if (VR_PF && pf_on) begin if (c_req && !c_ack) st <= S_CRES; end   // (a hit, or it waits there)
                 else if (cap_v && !cw_pair) begin
                     // capture writes go to banks A-D through their LCDC addresses
                     st <= S_CAP; va <= cap_wq; vwe <= 1'b1; vblk <= 1'b0;
@@ -568,9 +625,13 @@ module nds_vram
                         if (!PS) lt[!lh] <= l_nx; else if (lh) lt[0] <= {p_nt, 1'b0}; else lt[1] <= {res_q[19:6], 1'b1};
                     end
                 end
-                else if (VR_PF && pf_left != 4'd0) begin if (VR_YIELD && g_req) st <= S_IDLE; end   // the port's words are the prefetch's
+                else if (VR_PF && pf_on) begin if (VR_YIELD && g_req) st <= S_IDLE; end   // the port's words are the prefetch's
                 else if (VR_HITB && bw_left != 5'd0) begin if (VR_YIELD && g_req) st <= S_IDLE; end  // a miss: after the block words
-                else if (post_p) begin if (VR_YIELD && g_req) st <= S_IDLE; end
+`ifdef VRAM_RFIXB_MUT
+                else if ((VR_RFIX & 2) != 0 ? 1'b0 : post_p) begin if (VR_YIELD && g_req) st <= S_IDLE; end   // (mutant: never waits)
+`else
+                else if ((VR_RFIX & 2) != 0 ? pr_hit : post_p) begin if (VR_YIELD && g_req) st <= S_IDLE; end
+`endif
                 else if (VR_RDB && !c_we) begin
                     st <= S_RBLK; va <= {res_q[19:5], 3'd0}; vwe <= 1'b0; vblk <= 1'b1; vsv <= 1'b0; rb_w <= 3'd0; rb_inv <= 1'b0;
                     fw <= PS ? res_q[5] : VR_PF && !cur; rd_dma <= c_dma; pf_req <= 1'b0;   // (asked again at the fill's end)
@@ -603,7 +664,7 @@ module nds_vram
                 end
             end
             S_GBLK: if (vm_ack) st <= S_IDLE;     // the words follow (bw_left)
-            S_PBLK: if (VR_PF && vm_ack) begin pf_left <= 4'd8; pf_w <= 3'd0; pf_req <= 1'b0; st <= S_IDLE; end   // VR_PF: they follow (pf_left)
+            S_PBLK: if (VR_PF && vm_ack) begin pf_on <= 1'b1; pf_w <= 3'd0; pf_req <= 1'b0; st <= S_IDLE; end   // VR_PF: they follow (pf_on)
             S_GZERO: begin
                 g_rvalid <= 1'b1; w0 <= 32'd0; w1 <= 32'd0; beat <= beat + 3'd1;
                 if (beat == 3'd3) st <= S_IDLE;
@@ -622,20 +683,40 @@ module nds_vram
             end
         endcase
         // VR_RDB: after the state machine, so a write wins over the line's end of fill
-        if (rst || any_w) begin lv[0] <= 1'b0; lv[1] <= 1'b0; end
-        if (any_w) begin rb_inv <= 1'b1; pf_inv <= 1'b1; end
+        if (rst) begin lv[0] <= 1'b0; lv[1] <= 1'b0; end
+        else if (any_w) begin
+            if (!RFA || w_all || w_way[0] || (w_fill && fw == 1'b0)) lv[0] <= 1'b0;
+            if (!RFA || w_all || w_way[1] || (w_fill && fw == 1'b1)) lv[1] <= 1'b0;
+            if (!RFA || w_all || w_fill) rb_inv <= 1'b1;
+            if (!RFA || w_all || w_way[pf_way]) pf_inv <= 1'b1;
+        end
     end
 
-    assign any_w = (cw_valid && cw_ack) || (vm_req && vm_ack && vwe);
+    wire         any_cw = cw_valid && cw_ack, any_vw = vm_req && vm_ack && vwe;
+    assign any_w = any_cw || any_vw;
+    // VR_RFIX A: the written 8-word line (the posted/capture FIFO word's, else the port write's); two writers in one
+    // clock empty everything
+    localparam bit RFA = (VR_RFIX & 1) != 0;
+    wire  [19:5] w_l = any_cw ? cw_addr[17:3] : va[19:5];
+    wire         w_all = any_cw && any_vw;
+    logic [1:0]  w_way;
+    always_comb for (int w = 0; w < 2; w++)
+`ifdef VRAM_RFIXA_MUT
+        w_way[w] = w == 0 && (PS ? (w_l[19:6] == lt[w][19:6] && w_l[5] == 1'(w)) : w_l == lt[w]);   // (mutant: way 1 never hit)
+`else
+        w_way[w] = PS ? (w_l[19:6] == lt[w][19:6] && w_l[5] == 1'(w)) : w_l == lt[w];
+`endif
+    // the line being filled (S_RBLK/S_RFIL: res_q's; its tag is written only at the fill's end)
+    wire         w_fill = (st == S_RBLK || st == S_RFIL) && w_l == res_q[19:5];
     // the line's one write port (MLAB): a fill's word (S_RFIL) or the prefetch's (VR_PF: never both, a fill
     // starts only with no prefetch words due); two write statements built it in registers (#2050: +554)
-    wire        rb_pfw = VR_PF && vm_rvalid && pf_left != 4'd0;
+    wire        rb_pfw = VR_PF && vm_rvalid && pf_on;
     wire        rb_we  = rb_pfw || (st == S_RFIL && vm_rvalid);
     wire [3:0]  rb_wa  = rb_pfw ? rbi(pf_way, pf_w) : rbi(fw, rb_w);
     always_ff @(posedge clk) if (rb_we) rb[rb_wa] <= vm_rdata;
     // VR_WBQ: the queue's one write port (a write taken while the buffer keeps or refills from older words)
-    always_ff @(posedge clk) if (VR_WBQ != 0 && wb_push && wb_v && !(wb_pop && wq_n == '0))
-        wq[wq_wr] <= push_d;
+    wire wq_push = VR_WBQ != 0 && wb_push && wb_v && !(wb_pop && wq_n == '0);
+    always_ff @(posedge clk) if (wq_push) wq[wq_wr] <= push_d[WQ_DATA_W-1:0];
     // the line's reads: RB_M10K the registered one alone (a clock ahead of S_CRES; any combinational read of rb
     // keeps Quartus from an M10K: 10999 on dfd4d338), else the MLAB's combinational reads (S_CRES, VR_HIT's S_IDLE)
     generate if (RBM) begin : g_rbm
@@ -666,8 +747,8 @@ module nds_vram
         else if (VR_PDRAIN ? pd_done : cw_drained && !post_d) post_p <= 1'b0;
         if (pd_w) pd_tgt <= cw_pcnt + cw_fill + 7'd1;
         if (pd_w) begin
-            if (!post_p || pd_l < pr_lo) pr_lo <= pd_l;
-            if (!post_p || pd_l > pr_hi) pr_hi <= pd_l;
+            if (!post_p || (VR_PDRAIN ? pd_l < pr_lo : r_blo)) pr_lo <= pd_l;
+            if (!post_p || (VR_PDRAIN ? pd_l > pr_hi : r_ahi)) pr_hi <= pd_l;
         end
     end
 

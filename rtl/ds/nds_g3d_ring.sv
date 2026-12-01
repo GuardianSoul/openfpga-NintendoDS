@@ -175,7 +175,15 @@ module nds_g3d_ring #(
     // for the writes to drain: phase1's ring underruns at a frame's top lines)
     logic [7:0]  cp_y;
     logic [1:0]  cp_s;
-    logic [8:0]  cp_x;              // the word written this clock (0-255; 256 = done)
+    logic [8:0]  cp_x_q;
+    // the word written this clock (0-255; 256 = done). Without LLR it is sr_a's count: a copy sets sr_a to {its slot,
+    // 0} as cp_x to 0 and counts both up each clock it runs, so cp_x is {sr_a has left the slot, sr_a[7:0]} (256:
+    // sr_a[9:8] moved on from cp_s); it is read only in E_COPY (ll_x, its other reader, goes with ll_rd: LLR)
+`ifdef G3D_RCPX_MUT
+    wire  [8:0]  cp_x = LLR ? cp_x_q : {sr_a[9:8] != cp_s, sr_a[7:1], 1'b0};   // (mutant: bit 0 dropped)
+`else
+    wire  [8:0]  cp_x = LLR ? cp_x_q : {sr_a[9:8] != cp_s, sr_a[7:0]};
+`endif
     wire         cp_we = est == E_COPY && cp_x != 9'd0 && !cp_ab;
     logic        cp_ab;             // the raster began overwriting the slot: the copy is void
     // LLR: the line-buffer copy (lc_*: the word read last clock is written now)
@@ -279,9 +287,17 @@ module nds_g3d_ring #(
 
     // ---- the block engine: reads first
     logic        drop;              // a frame started during this transfer: finish the block, keep nothing
-    logic [1:0]  w_slot;
     logic [4:0]  rblk;              // the read's block
-    logic [2:0]  w;
+    // the write's slot and word: sr_a's bits. A write sets sr_a to {wdone[1:0], blk, 0} as it starts (or resumes) and
+    // counts it up with each word, blk with its block's last (sr_a's carry into bits 7:3), so all through E_WDAT
+    // sr_a is {the slot, blk, the word}; the write's address is read only with rg_wreq (E_WDAT)
+`ifdef G3D_RWSA_MUT
+    wire  [1:0]  w_slot = wdone[1:0];                // (mutant: a frame start's dropped block written to line 0's slot)
+`else
+    wire  [1:0]  w_slot = sr_a[9:8];
+`endif
+    wire  [2:0]  w = sr_a[2:0];
+    wire  [9:0]  sr_a1 = sr_a + 10'd1;
     // RPRI: a read of the needed line waits or runs (RING3: the prefetch of need+1 does not count)
     wire         r_pend = RING3 ? ((rd_on && !drop && rd_y == need) || ((cp_ok || rd_ok) && !r3_on))
                                 : ((rd_on && !drop) || cp_ok || rd_ok);
@@ -290,6 +306,18 @@ module nds_g3d_ring #(
     assign rg_wdata = {9'd0, st_q};
     assign rg_rreq  = est == E_RREQ;
     logic [11:0] rh_n;              // RH_AT: clocks since the last line's composition began
+    // rh_n >= RH_AT (as 12 bits) against the constant's bits from the bottom up, as logic: no carry chain
+    function automatic logic rh_late(input logic [11:0] v);
+        logic [11:0] k;
+        logic        r;
+        k = 12'(RH_AT);
+        r = 1'b1;
+        for (int i = 0; i < 12; i++) r = k[i] ? v[i] && r : v[i] || r;
+`ifdef RING_RHGE_MUT
+        r = r && v != k;                // (mutant: > instead of >=)
+`endif
+        return r;
+    endfunction
     always_ff @(posedge clk) begin
         if (rst || l3d_go || RH_AT == 0) rh_n <= 12'd0;
         else if (rh_n != 12'hFFF) rh_n <= rh_n + 12'd1;
@@ -297,7 +325,7 @@ module nds_g3d_ring #(
         // S2c priority-only run (simulation only): every ring read urgent while the display runs
         rg_hurry <= !rst && d_on && rd_on;
 `else
-        rg_hurry <= RH_AT != 0 && !rst && d_on && rd_on && rd_y == need && rh_n >= 12'(RH_AT);
+        rg_hurry <= RH_AT != 0 && !rst && d_on && rd_on && rd_y == need && rh_late(rh_n);
 `endif
     end
     assign rg_raddr = BASEW + {8'd0, rd_y, rblk, 3'd0};
@@ -325,29 +353,29 @@ module nds_g3d_ring #(
                         lc_y_raw <= need; lc_y3_raw <= m3(need); lc_x_raw <= 9'd0;
                         // E_COPY and E_LCOPY cannot overlap. Each initializes the
                         // shared metadata before its first qualified RAM access.
-                        if (COPY_SHARE) begin cp_y <= need; if (TR3) cp_s <= m3(need); cp_x <= 9'd0; end
+                        if (COPY_SHARE) begin cp_y <= need; if (TR3) cp_s <= m3(need); cp_x_q <= 9'd0; end
                         lc_pv <= 1'b0; lc_ab <= 1'b0; rb_v[need_s] <= 1'b0; lc_r <= need_s;
                         est <= E_LCOPY;
                     // lines finish in order: the oldest staged line is wdone's
                     end else if (st_full[wdone[1:0]] && !(RPRI && r_pend)) begin
                         // (WYLD: a paused write resumes at its block; w_slot is wdone[1:0] then too)
-                        w_slot <= wdone[1:0]; w <= 3'd0; w_mid <= 1'b0;
+                        w_mid <= 1'b0;
                         blk <= WYLD && w_mid ? blk : 5'd0;
                         sr_a <= {wdone[1:0], WYLD && w_mid ? blk : 5'd0, 3'd0};
                         est <= E_WDAT;
                     end else if (rd_on && !drop) begin
                         est <= E_RREQ;                        // the line being read: its next block
                     end else if (cp_ok) begin
-                        cp_y <= tgt; cp_s <= tgt[1:0]; cp_x <= 9'd0; cp_ab <= 1'b0; rb_v[tgt_s] <= 1'b0; cp_r <= tgt_s;
+                        cp_y <= tgt; cp_s <= tgt[1:0]; cp_x_q <= 9'd0; cp_ab <= 1'b0; rb_v[tgt_s] <= 1'b0; cp_r <= tgt_s;
                         sr_a <= {tgt[1:0], 8'd0}; est <= E_COPY;
                     end else if (rd_ok) begin
                         rd_y <= tgt; rd_on <= 1'b1; rb_v[tgt_s] <= 1'b0; rblk <= 5'd0; est <= E_RREQ; rd_s <= tgt_s; rd_ab <= 1'b0;
                     end
                 end
                 E_WDAT: if (rg_wack) begin
-                    sr_a <= sr_a + 10'd1; w <= w + 3'd1;
+                    sr_a <= sr_a1;
                     if (w == 3'd7) begin
-                        blk <= blk + 5'd1;
+                        blk <= sr_a1[7:3];
                         if (drop) begin drop <= 1'b0; est <= E_IDLE; end
                         else if (blk == 5'd31) begin
                             st_full[w_slot] <= 1'b0; wdone <= {1'b0, st_t[w_slot], w_slot} + 9'd1; est <= E_IDLE;
@@ -357,7 +385,7 @@ module nds_g3d_ring #(
                 E_RREQ: if (rg_rack) begin rk <= 3'd0; est <= E_RDAT; end
                 E_LCOPY: begin
                     lc_pv <= ll_ack; lc_px <= lc_x[7:0];
-                    if (ll_ack) begin lc_x_raw <= lc_x + 9'd1; if (COPY_SHARE) cp_x <= lc_x + 9'd1; end
+                    if (ll_ack) begin lc_x_raw <= lc_x + 9'd1; if (COPY_SHARE) cp_x_q <= lc_x + 9'd1; end
                     if (rb_we_px) lc_ab <= 1'b1;              // a direct line takes the port: void
                     if (fp_wait) est <= E_IDLE;                // the final pass waits for a write: void, at once
                     else if (lc_x[8] && !lc_pv) begin
@@ -367,7 +395,7 @@ module nds_g3d_ring #(
                 end
                 E_COPY: begin
                     // raddr is sr_a: word cp_x arrives (st_q) the clock after, written at cp_x + 1
-                    sr_a <= sr_a + 10'd1; cp_x <= cp_x + 9'd1;
+                    sr_a <= sr_a + 10'd1; cp_x_q <= cp_x_q + 9'd1;
                     // void if the raster starts overwriting the slot, or a direct line takes the
                     // read buffer's write port
                     if ((px_valid && px_x == 8'd0 && px_y[1:0] == cp_s) || rb_we_px) cp_ab <= 1'b1;

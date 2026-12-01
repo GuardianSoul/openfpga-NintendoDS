@@ -124,7 +124,9 @@ module gpu2d_bg
     } px_t;
     typedef struct packed {
         px_t  top;
-        px_t  sec;
+        logic top_target2;
+        logic [17:0] sec_colour;
+        logic sec_target2;
         logic done;      // OBJ pixel already painted
     } lbe_t;
 
@@ -156,7 +158,9 @@ module gpu2d_bg
                                // [2] such a limit, [1:0] k - 15 (k is 15..18)
     // composite
     logic        c_capline, c_capB, c_vdisp, c_cap3d;
-    logic [8:0]  c_capw;       // 128 or 256
+    // the capture width, 128 or 256: one flag (c_capf: 256), so x < width is !(width 128 && x[7])
+    logic        c_capf;
+    wire  [8:0]  c_capw = {c_capf, !c_capf, 7'd0};
     logic [1:0]  c_dmode;
 
     logic [8:0]  x;            // S0 pixel (256 = pass issued)
@@ -234,8 +238,13 @@ module gpu2d_bg
         a_map  = (j_eng ? 19'd0 : {st.dispcnt[29:27], 16'd0}) | {3'd0, pk_cnt[12:8], 11'd0};   // disjoint bits
         a_tile = (j_eng ? 19'd0 : {st.dispcnt[26:24], 16'd0}) + {pk_cnt[5:2], 14'd0};
         // 64 bytes per map row; a 512-tall map adds its second 2 KB screen
-        t_map  = a_map + (pk_cnt[15] ? {7'd0, t_yoff[8:3], 6'd0} + (pk_cnt[14] ? {7'd0, t_yoff[8], 11'd0} : 19'd0)
-                                     : {8'd0, t_yoff[7:3], 6'd0});
+        // (row bit 5 lands on bit 11, or on bit 12 past a 512-wide map's two screens: the row offset is a concatenation)
+`ifdef G2D_TMAP_MUT
+        t_map  = a_map + {6'd0, pk_cnt[15] && pk_cnt[14] && t_yoff[8], pk_cnt[15] && t_yoff[8], t_yoff[7:3], 6'd0};
+`else
+        t_map  = {8'(a_map[18:11] + {6'd0, pk_cnt[15] && pk_cnt[14] && t_yoff[8], pk_cnt[15] && !pk_cnt[14] && t_yoff[8]}),
+                  t_yoff[7:3], 6'd0};   // (a_map's low 11 bits are 0)
+`endif
         t_tile = a_tile;
     end
 
@@ -446,7 +455,7 @@ module gpu2d_bg
     blk_t  pfr_blk;
     assign pf_take = tmiss_q && pfr_v && tcur_q == pfr_blk;
     assign pf_pop  = pf_n != 0 && !pfr_v;
-    gpu2d_ram #(.W($bits(blk_t)), .AW(PFQW)) u_pfq (
+    gpu2d_ram #(.W($bits(blk_t)), .AW(PFQW), .STYLE("MLAB")) u_pfq (
         .clk, .we(pf_push), .waddr(pf_wp), .wdata(t_cur),
         .raddr(pf_pop ? pf_rp + 1'b1 : pf_rp), .rdata(pf_rd));
     assign pf_head = pf_bypv ? pf_byp : pf_rd;
@@ -486,7 +495,8 @@ module gpu2d_bg
     // s1_nt = 0, K_COMP its own lookups)
     logic [6:0]  a_tx, a_ty;
     logic [9:0]  b_px, b_py;
-    logic [3:0]  xw, yw, ys;
+    logic [1:0]  bx, by;
+    logic [18:0] tile_off, bitmap_off;
     logic        s0_nm;
     logic [15:0] c3_cb;
     logic        c3_nm;
@@ -494,26 +504,26 @@ module gpu2d_bg
         t_xpos = {1'b0, tx0 + {7'd0, x}} - (c_mos ? {13'd0, mcnt} : 17'd0);
         fx = (c_mos && mcnt != 0) ? hx : rx;
         fy = (c_mos && mcnt != 0) ? hy : ry;
-        // affine tiled: map index (ty << (4+size)) | tx
-        a_tx = 7'(fx[17:11] & {c_size == 2'd3, c_size >= 2'd2, c_size != 2'd0, 4'hF});
-        a_ty = 7'(fy[17:11] & {c_size == 2'd3, c_size >= 2'd2, c_size != 2'd0, 4'hF});
-        // bitmaps: pixel bits per axis and the row shift
+        // Tile bitmaps have a power-of-two stride and at least seven
+        // coordinate bits. Decode only the three optional high bits.
+        a_tx = fx[17:11] & {c_size == 2'd3, c_size >= 2'd2, c_size != 2'd0, 4'hF};
+        a_ty = fy[17:11] & {c_size == 2'd3, c_size >= 2'd2, c_size != 2'd0, 4'hF};
         case ({c_kind == K_LARGE, c_size})
-            3'b000: begin xw = 4'd7;  yw = 4'd7;  ys = 4'd7;  end
-            3'b001: begin xw = 4'd8;  yw = 4'd8;  ys = 4'd8;  end
-            3'b010: begin xw = 4'd9;  yw = 4'd8;  ys = 4'd9;  end
-            3'b011: begin xw = 4'd9;  yw = 4'd9;  ys = 4'd9;  end
-            3'b100: begin xw = 4'd9;  yw = 4'd10; ys = 4'd9;  end
-            3'b101: begin xw = 4'd10; yw = 4'd9;  ys = 4'd10; end
-            3'b110: begin xw = 4'd9;  yw = 4'd8;  ys = 4'd9;  end
-            default: begin xw = 4'd9; yw = 4'd9;  ys = 4'd9;  end
+            3'b000: begin bx = 2'd0; by = 2'd0; end
+            3'b001: begin bx = 2'd1; by = 2'd1; end
+            3'b010: begin bx = 2'd2; by = 2'd1; end
+            3'b100: begin bx = 2'd2; by = 2'd3; end
+            3'b101: begin bx = 2'd3; by = 2'd2; end
+            3'b110: begin bx = 2'd2; by = 2'd1; end
+            default: begin bx = 2'd2; by = 2'd2; end
         endcase
-        b_px = 10'(fx[17:8] & ~(10'h3FF << xw));
-        b_py = 10'(fy[17:8] & ~(10'h3FF << yw));
+        b_px = {bx == 2'd3 && fx[17], bx >= 2'd2 && fx[16], bx != 2'd0 && fx[15], fx[14:8]};
+        b_py = {by == 2'd3 && fy[17], by >= 2'd2 && fy[16], by != 2'd0 && fy[15], fy[14:8]};
+        // Form the word index first. Only the 16-bit formats shift it by one.
+        tile_off = ({8'd0, a_ty, 4'd0} << c_size) | {12'd0, a_tx};
+        bitmap_off = ({2'd0, b_py, 7'd0} << bx) | {9'd0, b_px};
         s0_oob = 1'b0;
         s0_nm = 1'b0;
-        // one adder: every kind's offset is a concatenation or an OR of fields
-        // in disjoint bits (a_tx < 2^(4+size); b_px < 2^xw, and ys == xw)
         s0_off = '0;
         case (c_kind)
             K_TEXT: begin
@@ -522,14 +532,12 @@ module gpu2d_bg
             end
             K_AFF, K_EXT16: begin
                 s0_oob = oob_of(fx, c_kx) || oob_of(fy, c_ky);
-                s0_off = c_kind == K_EXT16 ? ({12'd0, a_ty} << (4'd5 + {2'd0, c_size})) | {11'd0, a_tx, 1'b0}
-                                           : ({12'd0, a_ty} << (4'd4 + {2'd0, c_size})) | {12'd0, a_tx};
+                s0_off = c_kind == K_EXT16 ? {tile_off[17:0], 1'b0} : tile_off;
                 s0_nm = !s0_oob;
             end
             K_BMP8, K_BMPD, K_LARGE: begin
                 s0_oob = oob_of(fx, c_kx) || oob_of(fy, c_ky);
-                s0_off = c_kind == K_BMPD ? ({9'd0, b_py} << (ys + 1)) | {8'd0, b_px, 1'b0}
-                                          : ({9'd0, b_py} << ys) | {9'd0, b_px};
+                s0_off = c_kind == K_BMPD ? {bitmap_off[17:0], 1'b0} : bitmap_off;
             end
             default: ;
         endcase
@@ -538,8 +546,17 @@ module gpu2d_bg
         // the miss in S4 and registers the halfword into S5, where the capture
         // uses it (DoCapture: srcB + (offset & 0xFFFF) + x); the other passes
         // look up their map entry for S0's
-        c3_cb   = {j_line, s3.x} + (c_dmode != 2'd2 ? {capcnt[27:26], 14'd0} : 16'd0);
-        c3_nm   = c_capB && {1'b0, s3.x} < c_capw && !(CBD && c_vdisp);
+        // (the offset is a multiple of 0x4000 halfwords: only line bits 7:6 add)
+`ifdef G2D_CBOFF_MUT
+        c3_cb   = {2'(j_line[7:6] + (c_dmode != 2'd2 ? capcnt[26] : 1'd0)), j_line[5:0], s3.x};
+`else
+        c3_cb   = {2'(j_line[7:6] + (c_dmode != 2'd2 ? capcnt[27:26] : 2'd0)), j_line[5:0], s3.x};
+`endif
+`ifdef G2D_CAPW_MUT
+        c3_nm   = c_capB && !(c_capw[7] && s3.x[6]) && !(CBD && c_vdisp);
+`else
+        c3_nm   = c_capB && !(c_capw[7] && s3.x[7]) && !(CBD && c_vdisp);
+`endif
         if (c_kind == K_COMP) begin
             m_ablk  = blk_of(SP_LCDC, j_eng, {st.dispcnt[19:18], c3_cb, 1'b0});
             m_aword = c3_cb[3:2];
@@ -653,7 +670,13 @@ module gpu2d_bg
     logic [17:0] s3_c18;
     px_t         s3_bg;
     logic        s3_bgop, s3_pre, objq;
+    logic        t2_ob, t2_bg;
     lbe_t        s3_in, s3_e;
+    // Word 18 in st is the line's snapshot. WST_RF's n_scr
+    // holds scroll data until the composite pass.
+    function automatic logic t2_of(input logic [7:0] f, input logic [5:0] targets);
+        return f[7] ? targets[4] : f[6] ? targets[0] : |(targets & f[5:0]);
+    endfunction
     always_comb begin
         // OBJ X mosaic (SoftRenderer2D::ApplySpriteMosaicX), left to right
         ob_latch = omx == 4'd0 || !s3_olb[24] || !ob_lat[24] || s3_olb[26:25] < ob_lat[26:25];
@@ -670,18 +693,24 @@ module gpu2d_bg
             s3_bg = {s3_c18, c_bf};
             s3_bgop = s3.op && s3_wbg;
         end
+        t2_ob = t2_of(ob[23:16], st.blendcnt[13:8]);
+        t2_bg = t2_of(s3_bg.f, st.blendcnt[13:8]);
         s3_in = s3_lb;
         objq = st.layer_enable[4] && ob[27] && wmask[4];
         s3_pre = !s3_in.done && objq && ob_gt;
         s3_e = s3_in;
         if (s3_pre) begin
-            s3_e.sec = s3_e.top;
+            s3_e.sec_colour = s3_e.top.c;
+            s3_e.sec_target2 = s3_e.top_target2;
             s3_e.top = px_t'({c15to18(ob[15:0]), ob[23:16]});
+            s3_e.top_target2 = t2_ob;
             s3_e.done = 1'b1;
         end
         if (s3_bgop) begin
-            s3_e.sec = s3_e.top;
+            s3_e.sec_colour = s3_e.top.c;
+            s3_e.sec_target2 = s3_e.top_target2;
             s3_e.top = s3_bg;
+            s3_e.top_target2 = t2_bg;
         end
     end
 
@@ -694,29 +723,30 @@ module gpu2d_bg
     function automatic logic [5:0] ch(input logic [17:0] c, input int i);
         return c[i*6 +: 6];
     endfunction
-    logic [7:0]  f1, f2;
-    logic        t2, t2_sec, t2_top, t2_ob;
+    logic [7:0]  f1;
+    logic        t2;
     logic [5:0]  ka, kb;
-    function automatic logic t2_of(input logic [7:0] f, input logic [13:0] cnt);
-        return f[7] ? cnt[12] : f[6] ? cnt[8] : |(cnt[13:8] & f[5:0]);
-    endfunction
     logic        b63;       // brightness up: b = 63
     logic [17:0] eff;
     logic [2:0][12:0] esum;
     logic [17:0] o2d;
     always_comb begin
-        f1 = s3_e.top.f; f2 = s3_e.sec.f;
-        // t2 for each pixel S3 can make second, chosen by S3's own selects
-        // (the same value as from f2, a level shorter)
-        t2_sec = t2_of(s3_in.sec.f, bldcnt); t2_top = t2_of(s3_in.top.f, bldcnt); t2_ob = t2_of(ob[23:16], bldcnt);
-        t2 = s3_bgop ? (s3_pre ? t2_ob : t2_top) : (s3_pre ? t2_top : t2_sec);
+        f1 = s3_e.top.f;
+        // Preserve the direct selects ahead of the blend-factor logic.
+        t2 = s3_bgop ? (s3_pre ? t2_ob : s3_in.top_target2)
+                     : (s3_pre ? s3_in.top_target2 : s3_in.sec_target2);
         ka = 6'd32; kb = 6'd0; b63 = 1'b0;
         if (f1[7] && t2) begin
             if (f1[6]) begin ka = {f1[4:0], 1'b0}; kb = 6'(6'd32 - {f1[4:0], 1'b0}); end
             else       begin ka = {c_eva, 1'b0};  kb = {c_evb, 1'b0}; end
         end else if (f1[6] && t2) begin
             ka = {1'b0, f1[4:0]} + 6'd1;
-            kb = 6'(6'd32 - ka);
+            // 32 - (alpha + 1) = 31 - alpha: the 5-bit complement, no subtractor
+`ifdef G2D_KBNOT_MUT
+            kb = {1'b0, ~f1[4:0]} ^ 6'd1;
+`else
+            kb = {1'b0, ~f1[4:0]};
+`endif
         end else if (|(bldcnt[5:0] & (f1[7] ? 6'h10 : f1[6] ? 6'h01 : f1[5:0])) && wmask[5]) begin
             case (bldcnt[7:6])
                 2'd1: if (t2) begin ka = {c_eva, 1'b0}; kb = {c_evb, 1'b0}; end
@@ -728,7 +758,7 @@ module gpu2d_bg
     end
     always_comb begin
         for (int i = 0; i < 3; i++) begin
-            esum[i] = 13'(ch(s4.e.top.c, i) * s4.ka) + 13'((s4.b63 ? 6'd63 : ch(s4.e.sec.c, i)) * s4.kb) + 13'd16;
+            esum[i] = 13'(ch(s4.e.top.c, i) * s4.ka) + 13'((i != 0 && s4.b63 ? 6'd63 : ch(s4.e.sec_colour, i)) * s4.kb) + 13'd16;
             eff[i*6 +: 6] = esum[i][12:5] > 8'd63 ? 6'd63 : esum[i][10:5];
         end
         if (!st.enabled)          o2d = j_eng ? 18'h3FFFF : 18'h0;
@@ -742,11 +772,11 @@ module gpu2d_bg
     endfunction
     logic [17:0] disp, mb;
     logic        white;
-    logic [4:0]  mbf;
+    logic [17:0] bright_rgb;
     logic [15:0] ca, cb, cbs, cw;
     logic [4:0]  ceva, cevb;
     logic        cbnull;
-    logic [2:0][10:0] msum, csum;
+    logic [2:0][10:0] csum;
     always_comb begin
         white = 1'b0;
         disp = s5.o2d;
@@ -757,16 +787,12 @@ module gpu2d_bg
             default: ;
         endcase
         else if (!st.dispcnt[16]) white = 1'b1;
-        mbf = mbright[4:0] > 5'd16 ? 5'd16 : mbright[4:0];
-        for (int i = 0; i < 3; i++) begin
-            case (mbright[15:14])
-                2'd1: msum[i] = 11'(ch(disp, i) * (5'd16 - mbf)) + 11'({mbf, 6'd0} - mbf);
-                2'd2: msum[i] = 11'(ch(disp, i) * (5'd16 - mbf));
-                default: msum[i] = {1'b0, ch(disp, i), 4'd0};
-            endcase
-            mb[i*6 +: 6] = msum[i][9:4];
-        end
-        if (white) mb = 18'h3FFFF;
+    end
+    gpu2d_brightness_rgb u_brightness (
+        .colour(disp), .mode(mbright[15:14]), .factor(mbright[4:0]), .result(bright_rgb));
+    assign mb = white ? 18'h3FFFF : bright_rgb;
+
+    always_comb begin
         // capture (DoCapture)
         ca = s5.ca;
         // (source B's null gates B's factor, registered at S4 -> S5 with cbn (s5.cevbg), so B's factor is the same one LUT
@@ -873,6 +899,9 @@ module gpu2d_bg
         if (WST_RF && !rst && js == J_PLAN && (pk_ok || plan_k[4])
             && (la_on || f_n != 3'd0 || f_v || (pk_ok ? la_bg != pk_bg || la_comp : !la_comp)))
             $error("gpu2d_bg: WST_RF look-ahead not ready (plan_k %0d la_on %b f_n %0d la_bg %0d comp %b)", plan_k, la_on, f_n, la_bg, la_comp);
+    always_ff @(posedge clk)
+        if (!rst && s3.v && c_comp && bldcnt[13:8] != st.blendcnt[13:8])
+            $error("gpu2d_bg: blend target mask changed between paint and composite");
     // synthesis translate_on
 `endif
 
@@ -903,8 +932,8 @@ module gpu2d_bg
 
     // RAM read addresses (held by the RAMs' own address mux while stalled)
     logic [8:0] pal_a_q;
-    logic [7:0] lb_a_q, l3_a_q, ff_a_q;
-    logic [8:0] olb_a_q;
+    logic [7:0] l3_a_q, ff_a_q;
+    logic       olb_e_q;      // the held OBJ line-buffer read's engine bit
     logic [8:0] pal_a_n;
     assign pal_a_n = (js == J_INIT) ? {j_eng, 8'd0} : {j_eng, s2_palh[8:1]};
     always_comb begin
@@ -912,12 +941,20 @@ module gpu2d_bg
         // the line buffer is read a stage early too and registered into S3
         // (timing: u_lb -> s4.ka, #1509 -0.39 ns): a pass reads each x once,
         // before that pixel's own S4 write, and the passes do not overlap
-        lb_raddr  = stall ? lb_a_q  : s1.x;
+        // (a stall holds the read of S2's own pixel: S2 took s1.x on the clock
+        // that read was issued, or holds it, stalled; after a reset nothing
+        // stalls, so s2.x is the held address and needs no copy)
+`ifdef G2D_LBH_MUT
+        lb_raddr  = stall ? s3.x : s1.x;
+`else
+        lb_raddr  = stall ? s2.x : s1.x;
+`endif
         // the OBJ line buffer is read a stage early (S1 for S2) and registered
         // into S3, so S3's OBJ alpha into the blend factors starts at a flop
         // (timing: u_olb -> s4.ka, #474). Each entry is cleared at S4 by its
-        // own pixel, after this read
-        olb_raddr = stall ? olb_a_q : {j_eng, s1.x};
+        // own pixel, after this read (the same x as the line buffer's; only
+        // the engine bit is held)
+        olb_raddr = {stall ? olb_e_q : j_eng, lb_raddr};
         // the 3D pass reads the line at S1, registered into S3 (timing: the
         // ring's RAM -> s4.ka, #1511 -1.28 ns); the composite pass reads it at
         // S3, registered into S5 for capture source A (the passes do not
@@ -927,7 +964,7 @@ module gpu2d_bg
     end
 
     always_ff @(posedge clk) begin
-        pal_a_q <= pal_raddr; lb_a_q <= lb_raddr; olb_a_q <= olb_raddr;
+        pal_a_q <= pal_raddr; olb_e_q <= olb_raddr[8];
         l3_a_q <= l3d_raddr; ff_a_q <= fifo_raddr;
         done <= 1'b0;
         if (rst) begin
@@ -976,7 +1013,7 @@ module gpu2d_bg
                         c_pf <= 1'b0;
                         c_dmode <= j_eng ? {1'b0, st.dispcnt[16]} : st.dispcnt[17:16];
                         c_capline <= cap_hit;
-                        c_capw <= cap_sz == 2'd0 ? 9'd128 : 9'd256;
+                        c_capf <= cap_sz != 2'd0;
                         c_capB <= cap_hit && capcnt[30:29] != 2'd0 && !capcnt[25] && lcdc_map[st.dispcnt[19:18]];
                         c_vdisp <= !j_eng && st.dispcnt[17:16] == 2'd2 && lcdc_map[st.dispcnt[19:18]];
                         c_cap3d <= capcnt[24];
@@ -1049,7 +1086,7 @@ module gpu2d_bg
                 s3_wbg <= !c_comp && (c_3d ? s2_wmask[0] : s2_wmask[c_bg]);
                 s3_ogt <= c_comp || olb_rdata[26:25] > c_prio;
                 s3_olb <= olb_rdata;
-                s3_lb <= first ? lbe_t'({backdrop, 8'h20, 26'd0, 1'b0}) : lb_q;
+                s3_lb <= first ? lbe_t'({backdrop, 8'h20, st.blendcnt[13], 20'd0}) : lb_q;
                 s3_l3d <= l3d_rdata;
                 s3_l3op <= l3d_rdata[31:24] != 8'd0;
                 // S3 -> S4
@@ -1058,6 +1095,9 @@ module gpu2d_bg
                 s4_nm <= c3_nm && s3.v && c_kind == K_COMP;
                 s4_nt <= c_vdisp && s3.v && c_kind == K_COMP;
                 s4.e <= s3_e;
+                // Retiming the red secondary removes the late select
+                // on the capture's red path. Painting keeps the raw pixel.
+                if (c_comp && b63) s4.e.sec_colour[5:0] <= 6'd63;
                 s4.ka <= ka; s4.kb <= kb; s4.b63 <= b63;
                 s4.fifo <= fifo_rdata;
                 if (s3.v) begin
@@ -1091,7 +1131,7 @@ module gpu2d_bg
                 s6.v <= s5.v;
                 s6.x <= s5.x;
                 s6.rgb <= mb;
-                s6.cw <= s5.v && c_capline && {1'b0, s5.x} < c_capw;
+                s6.cw <= s5.v && c_capline && !(c_capw[7] && s5.x[7]);
                 s6.cdata <= cw;
             end
         end
@@ -1111,4 +1151,27 @@ module gpu2d_bg
     assign cap_addr  = {capcnt[17:16], 2'(capcnt[19:18] + (c_capw[8] ? j_line[7:6] : {1'b0, j_line[7]})),
                         c_capw[8] ? {j_line[5:0], s6.x} : {j_line[6:0], s6.x[6:0]}};
     assign cap_data  = s6.cdata;
+endmodule
+
+// Three 10-bit digits share one gain. For brightening take the rounded-up
+// distance from white; for darkening take the rounded-down original.
+module gpu2d_brightness_rgb (
+    input  logic [17:0] colour,
+    input  logic [1:0]  mode,
+    input  logic [4:0]  factor,
+    output logic [17:0] result
+);
+    wire up = mode == 2'd1;
+    wire active = up || mode == 2'd2;
+    wire [4:0] scale = !active ? 5'd16 : factor[4] ? 5'd0 : 5'd16 - factor;
+    wire [17:0] input_rgb = colour ^ {18{up}};
+    wire [25:0] rgb_digits = {input_rgb[17:12], 4'd0, input_rgb[11:6], 4'd0, input_rgb[5:0]};
+    (* multstyle = "dsp" *) wire [29:0] product = rgb_digits * scale;
+
+    genvar channel;
+    generate for (channel = 0; channel < 3; channel = channel + 1) begin : g_channel
+        wire [9:0] digit = product[10*channel +: 10];
+        assign result[6*channel +: 6] = (digit[9:4] ^ {6{up}})
+                                       - 6'(up && (|digit[3:0]));
+    end endgenerate
 endmodule

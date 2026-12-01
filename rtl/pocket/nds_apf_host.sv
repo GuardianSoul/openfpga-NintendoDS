@@ -126,7 +126,13 @@ module nds_apf_host #(
     end
 
     // ---------------- data table ----------------
-    reg [4:0] dt_entry = 0;
+    // the entry scanned: 0 to 15 (it stops at 15), so 4 bits (dt_e); dt_entry is its 5-bit view
+    reg [3:0] dt_e = 0;
+`ifdef HOST_DTE_MUT
+    wire [4:0] dt_entry = {2'b0, dt_e[2:0]};                // (mutant: 3 bits, entries 8-15 lost)
+`else
+    wire [4:0] dt_entry = {1'b0, dt_e};
+`endif
     reg dt_size = 0, scanning = 0, scanned = 0;
     reg [1:0] dt_wait = 0;
     reg [4:0] dt_k = 0;                         // the entry's ID: 1, 2, 3, 4, 10
@@ -155,7 +161,7 @@ module nds_apf_host #(
     always @(posedge clk) begin
         if (reset) begin scanning <= 0; scanned <= 0; sizes_valid <= 0; save_loaded <= 0; size_type <= 0; end
         else if (!scanning && !scanned && allcomplete) begin
-            scanning <= 1; dt_entry <= 0; dt_size <= 0; dt_wait <= 0;
+            scanning <= 1; dt_e <= 0; dt_size <= 0; dt_wait <= 0;
         end else if (scanning) begin
             if (dt_wait != 2'd3) dt_wait <= dt_wait + 1'b1;
             else begin
@@ -181,7 +187,7 @@ module nds_apf_host #(
                     end
                     dt_size <= 0;
                     if (dt_entry == 5'd15) begin scanning <= 0; scanned <= 1; sizes_valid <= 1; end
-                    else dt_entry <= dt_entry + 1'b1;
+                    else dt_e <= dt_e + 1'b1;
                 end
             end
         end

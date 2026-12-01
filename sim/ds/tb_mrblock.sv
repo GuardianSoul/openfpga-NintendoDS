@@ -6,8 +6,11 @@
 // blocks with 8 read words or 8 mr_wnext write cycles. Every read is checked,
 // and every write's mon_* report against the image. Block reads outside main
 // RAM (the fabric serves them word by word): OAM (the fabric's own copy,
-// written here by word) and the empty GBA slot (open bus from the address).
+// written here by word) and the empty GBA slot (all ones, nds_fabric T_GBA).
 //   +seed=N +ops=N
+// +lockout and +contend check the ARM7/ARM9 order on main RAM: with A7F=1 (A7_FIRST) the ARM7 goes first; with
+// A7F=0 (the card since the plan-next 18 relax) the two CPUs take turns: every grant made while both wait goes to
+// the one not served last (rr_bad 0).
 `default_nettype none
 module tb_mrblock;
     logic clk = 0, rst = 1;
@@ -41,7 +44,7 @@ module tb_mrblock;
 `endif
     nds_fabric #(.MR_BLOCK(1), .A7_FIRST(`A7F)) u_fab (.clk, .rst, .dm_unit(1'b0), .dm_more(1'b0), .dm_dst(32'd0), .dx_valid(), .dx_ready(1'b1), .dx_idle(1'b1), .wramcnt(2'd3), .pb_busy(1'b0),
         .dm_req(1'b0), .dm_we(1'b0), .dm_cpu(1'b0), .dm_size32(1'b1), .dm_addr(32'd0), .dm_src(32'd0), .dm_wdata(32'd0), .dm_ack(), .dm_rdata(),
-        .a9_req, .a9_we, .a9_addr, .a9_be, .a9_wdata, .a9_ack, .a9_rdata, .a9_n8, .a9_rvalid, .a9_wnext,
+        .a9_req, .a9_we, .a9_addr, .a9_be, .a9_tmr(4'd0), .a9_wdata, .a9_ack, .a9_rdata, .a9_n8, .a9_rvalid, .a9_wnext,
         .a7_req, .a7_we, .a7_addr, .a7_be, .a7_wdata, .a7_ack, .a7_rdata,
         .sn_req(1'b0), .sn_we(1'b0), .sn_addr(32'd0), .sn_wdata(32'd0), .sn_ack(), .sn_rdata(),
         .mr_req(fm_req), .mr_we(fm_we), .mr_addr(fm_addr), .mr_be(fm_be), .mr_wdata(fm_wdata),
@@ -50,7 +53,7 @@ module tb_mrblock;
         .boot_addr(), .boot_q(32'd0), .ram_wdata(),
         .io_req(), .io_cpu(), .io_we(), .io_be(), .io_addr(), .io_wdata(), .io_ack(1'b0), .io_rdata(32'd0),
         .vr_req(), .vr_cpu(), .vr_we(), .vr_addr(), .vr_be(), .vr_wdata(), .vr_ack(1'b0), .vr_rdata(32'd0),
-        .pal_cq(32'd0), .pal_we(), .oam_we(), .po_waddr(), .po_wdata(), .po_be(),
+        .gx_park(), .gxp_done(1'b0), .gxp_rdata(32'd0), .oam_cre(), .oam_cgnt(1'b0), .oam_cq(32'd0), .pal_cq(32'd0), .pal_we(), .oam_we(), .po_waddr(), .po_wdata(), .po_be(),
         .mon_we, .mon_master(), .mon_cpu(), .mon_addr, .mon_be, .mon_wdata);
     nds_mr_arb u_arb (.clk, .rst,
         .a_req(fm_req), .a_we(fm_we), .a_addr(fm_addr), .a_be(fm_be), .a_wdata(fm_wdata), .a_ack(fm_ack), .a_rvalid(fm_rvalid),
@@ -100,6 +103,17 @@ module tb_mrblock;
 
     int bad = 0, n_rd = 0, n_brd = 0, n_bwr = 0, n_wr = 0, n_mon = 0;
     always @(posedge clk) if (mon_we) n_mon++;
+
+    // the CPUs' order: a grant (the fabric idle, grant[1] the ARM9, grant[2] the ARM7) while both ask
+    int rr_both = 0, rr_bad = 0;
+    logic [1:0] rr_last = 0;
+    always @(posedge clk) if (!rst && u_fab.st == u_fab.S_IDLE && (u_fab.grant[1] || u_fab.grant[2])) begin
+        if (a9_req && a7_req) begin
+            rr_both++;
+            if (u_fab.grant[1] ? rr_last == 2'd1 : rr_last == 2'd2) rr_bad++;
+        end
+        rr_last <= u_fab.grant[1] ? 2'd1 : 2'd2;
+    end
 
     // the ARM9's block write feed: a9_wdata is word bk_i until a9_wnext
     logic [31:0] bw [0:7];
@@ -184,7 +198,7 @@ module tb_mrblock;
             if (a9_rvalid) begin
                 logic [31:0] ad;
                 ad = {gba ? 22'h020000 : 22'h01C000, l, got[2:0], 2'b00};
-                e = gba ? {ad[16:2], 1'b1, ad[16:2], 1'b0} : oimg[{l, got[2:0]}];
+                e = gba ? 32'hFFFF_FFFF : oimg[{l, got[2:0]}];   // (the empty slot reads all ones, nds_fabric T_GBA)
                 if (got > 7 || a9_rdata !== e) begin bad++; if (bad < 8) $display("%0t ARM9 %s block read %h word %0d: %h, expected %h", $time, gba ? "GBA" : "OAM", l, got, a9_rdata, e); end
                 got++;
             end
@@ -226,18 +240,53 @@ module tb_mrblock;
                 end
             end
         join
-        $display("lockout: %0d ARM9 blocks during a 3000-clock ARM7 burst, longest wait %0d clocks (A7_FIRST %0d)", nb, wmax, `A7F);
+        $display("lockout: %0d ARM9 blocks during a 3000-clock ARM7 burst, longest wait %0d clocks, %0d grants with both waiting, %0d out of turn (A7_FIRST %0d)",
+                 nb, wmax, rr_both, rr_bad, `A7F);
         // A7_FIRST: none get through (the DS); without it they take turns
-        $display("%s: lockout (seed %0d)", (`A7F != 0) == (nb == 0) ? "PASS" : "FAIL", seed);
+        $display("%s: lockout (seed %0d)", (`A7F != 0) ? (nb == 0 ? "PASS" : "FAIL") : (nb != 0 && rr_both != 0 && rr_bad == 0 ? "PASS" : "FAIL"), seed);
+    endtask
+
+    // +contend: both CPUs at once on main RAM, random words and blocks (ARM9) and words (ARM7): a shared read-only
+    // window (words 0-63), the ARM9's own (64-159) and the ARM7's own (160-255), each read checked against the image
+    task automatic contend();
+        fork
+            for (int o = 0; o < ops; o++) begin
+                int r; logic [9:2] wa; logic [9:5] la;
+                r = $urandom % 4; wa = 8'd64 + 8'($urandom % 96); la = 5'd8 + 5'($urandom % 12);
+                if (r == 0 && $urandom % 2) wa = 8'($urandom % 64);
+                if (r == 2 && $urandom % 2) la = 5'($urandom % 8);
+                case (r) 0: a9_word(0, wa); 1: a9_word(1, wa); 2: a9_block(0, la); default: a9_block(1, la); endcase
+            end
+            begin   // the ARM7 back to back: the next request on the clock of each ack, so both often wait
+                logic [9:2] wa; logic we; logic [31:0] d;
+                @(posedge clk);
+                for (int o = 0; o < ops; o++) begin
+                    we = 1'($urandom % 2); wa = 8'd160 + 8'($urandom % 96); d = $urandom;
+                    if (!we && $urandom % 2) wa = 8'($urandom % 64);
+                    a7_req <= 1; a7_we <= we; a7_addr <= {22'h008000, wa, 2'b00}; a7_be <= 4'hF; a7_wdata <= d;
+                    @(posedge clk); while (!a7_ack) @(posedge clk);
+                    if (we) begin img[wa] = d; n_wr++; end
+                    else begin
+                        n_rd++;
+                        if (a7_rdata !== img[wa]) begin bad++; if (bad < 8) $display("%0t ARM7 read %h: %h, expected %h", $time, wa, a7_rdata, img[wa]); end
+                    end
+                end
+                a7_req <= 0;
+            end
+        join
+        $display("contend: %0d word reads, %0d word writes, %0d block reads, %0d block writes, %0d grants with both waiting, %0d out of turn, %0d errors (A7_FIRST %0d)",
+                 n_rd, n_wr, n_brd, n_bwr, rr_both, rr_bad, bad, `A7F);
+        $display("%s: contend (seed %0d)", bad == 0 && (`A7F != 0 || (rr_both != 0 && rr_bad == 0)) ? "PASS" : "FAIL", seed);
     endtask
 
     int seed = 1, ops = 4000;
     initial begin
         void'($value$plusargs("seed=%d", seed)); void'($value$plusargs("ops=%d", ops));
         void'($urandom(seed));
-        for (int i = 0; i < 256; i++) begin mem[i] = 0; img[i] = 0; oimg[i] = 0; end
+        for (int i = 0; i < 256; i++) begin mem[i] = i < 64 ? 32'h1357_0000 ^ (i * 32'h0101_0101) : 0; img[i] = mem[i]; oimg[i] = 0; end
         repeat (4) @(posedge clk); rst <= 0; repeat (4) @(posedge clk);
         if ($test$plusargs("lockout")) begin lockout(); $finish; end
+        if ($test$plusargs("contend")) begin contend(); $finish; end
         for (int o = 0; o < ops; o++) begin
             int r;
             logic [9:2] wa;

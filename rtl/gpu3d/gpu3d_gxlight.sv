@@ -52,6 +52,7 @@ module gpu3d_gxlight #(
     input  logic        hold,              // a speculative start not yet confirmed: no CURCOL writes
     input  logic        abort,             // drop a speculative start (nothing written)
     output logic        busy,
+    output logic        fin,               // S_FIN: its CURCOL writes are due (the split's front yields the write slot)
     output logic [29:0] nr,                // the normal it works on (taken at start)
     output logic        cw,                // a CURCOL write, done in a cycle without we
     output logic [10:0] cwa,
@@ -125,20 +126,29 @@ module gpu3d_gxlight #(
     kind_t       k1;
     logic [1:0]  c1;                       // colour channel (S_NT: NT's channel) or DOT's component
     logic [1:0]  kn1;                      // S_NT: the normal component
-    logic        m1;                       // S_NT: also VB[kn1] = MEMI[kn1] << 14 (n0..n2)
-    wire  [3:0]  lnext_oh = rm & -rm;      // the lowest light still to do
+    // the lowest light still to do (rm & -rm), by bit tests: no negate
+`ifdef GXLIGHT_LNX_MUT
+    wire  [3:0]  lnext_oh = {rm[3] && rm[1:0] == 2'd0, rm[2] && rm[1:0] == 2'd0, rm[1] && !rm[0], rm[0]};  // (mutant: rm[2] not tested for light 3)
+`else
+    wire  [3:0]  lnext_oh = {rm[3] && rm[2:0] == 3'd0, rm[2] && rm[1:0] == 2'd0, rm[1] && !rm[0], rm[0]};
+`endif
     wire  [1:0]  lnext = lnext_oh[1] ? 2'd1 : lnext_oh[2] ? 2'd2 : lnext_oh[3] ? 2'd3 : 2'd0;
     wire  [5:0]  lb = {li, 4'd0};
-    logic [8:0]  shine0, shine;
+    logic [8:0]  shine0;
+    // SQ's sq (sqv) and SHIN's shine in one register: a light's sq is taken at t4's s3 and read by RECIP (t8's s2), its
+    // shine taken at SHIN (t11's s2) and read by SPEC (t12..t14's s2), so sq's reads end before shine is taken, and the
+    // next light's SQ comes after this one's SPEC (a skipped SHIN leaves no SPEC to read it); an abort or reset lets the
+    // operations in flight finish, two clocks, and the next start waits S_DLY and S_NT
+    logic [9:0]  sqsh;
+    wire  [8:0]  shine = sqsh[8:0];
     logic [1:0]  nc, nk;                   // S_NT: cnt / 3 and cnt % 3, counted (no divider)
     always_comb begin
-        k1 = K_NONE; c1 = 2'd0; kn1 = 2'd0; m1 = 1'b0; mra = 6'd0; vra = 4'd0; sra = shine0[8:2];
+        k1 = K_NONE; c1 = 2'd0; kn1 = 2'd0; mra = 6'd0; vra = 4'd0; sra = shine0[8:2];
         if (st == S_NT) begin
             k1 = K_NT;
             c1 = nc;
             kn1 = nk;
             vra = {kn1, c1};                               // VEC[4k + c]
-            m1 = cnt < 4'd3;
         end else if (st == S_LT) begin
             case (cnt)
                 4'd0, 4'd1, 4'd2: begin k1 = K_DOT; c1 = cnt[1:0]; mra = lb + 6'(LDIR) + {4'd0, cnt[1:0]}; end
@@ -201,14 +211,26 @@ module gpu3d_gxlight #(
         endcase
     end
     assign busy = st != S_IDLE;
+    assign fin = st == S_FIN;
 
     // ---- s2: data, multiply
     kind_t       k2, k3;
     logic [1:0]  c2, c3, kn2, kn3;
-    logic        m2;
     logic signed [10:0] ntv [3];           // NT
-    logic signed [15:0] dot;
-    logic [9:0]  sqv;
+    // NT's sum (nacc, S_NT) and DOT's (dot, S_LT) in one register with one adder: the normal transform's products
+    // accumulate at s3 in S_NT only, DOT's in S_LT only, and S_LT starts after S_NT's last issue (its s3 two clocks
+    // on, before DOT's first s3); every reader of dot is an S_LT operation of the light whose DOT wrote it (SQ at t5,
+    // DIFF's s3 by t9, RECIP's s3 at t10, the skips at t5..t10), and NT's first product of a normal starts from 0
+    // (kn3 0), as DOT's (c3 0): neither reads what the other left
+    logic [22:0] nd;
+    wire         nd_dot = k3 == K_DOT;
+`ifdef GXLIGHT_ND_MUT
+    wire         nd_clr = kn3 == 2'd0;                                       // (mutant: DOT clears by NT's step)
+`else
+    wire         nd_clr = nd_dot ? c3 == 2'd0 : kn3 == 2'd0;
+`endif
+    wire  signed [15:0] dot = nd[15:0];
+    wire  [9:0]  sqv = sqsh;
     wire  signed [10:0] dd  = dot[10:0];                     // diffdot = sx11(dot)
     wire  signed [15:0] d2s = dot + 16'(ntv[2]);
     wire  signed [10:0] d2  = d2s[10:0];                     // sx11(dot + NT[2])
@@ -216,6 +238,7 @@ module gpu3d_gxlight #(
     logic signed [11:0] ma;
     logic signed [23:0] mb;
     logic signed [35:0] p;
+    wire  [22:0] nsum = (nd_clr ? 23'd0 : nd) + (nd_dot ? 23'(p[24:9]) : p[22:0]);   // (DOT: bits 15:0, mod 2^16)
     always_comb begin
         ma = '0; mb = '0;
         case (k2)
@@ -229,35 +252,49 @@ module gpu3d_gxlight #(
         endcase
     end
     always_ff @(posedge clk) begin
-        k2 <= k1; c2 <= c1; kn2 <= kn1; m2 <= m1;
+        k2 <= k1; c2 <= c1; kn2 <= kn1;
         k3 <= k2; c3 <= c2; kn3 <= kn2;
         p <= ma * mb;
     end
 
     // ---- s3 (s2 for the operations without a multiply): accumulate
-    logic [22:0] nacc;
-    wire  [22:0] nsum = (kn3 == 2'd0 ? 23'd0 : nacc) + p[22:0];
     logic [23:0] vb [3];
-    wire  signed [35:0] sh8 = (p >>> 8) - 36'sd512;
-    wire  signed [13:0] s14 = sh8[13:0];
+    // RECIP's clamp of sh8 = (p >>> 8) - 512, s14 = sh8[13:0], without the subtract or compares: sh8 < 0 is p >>> 8
+    // below 512 (p negative, or p[34:17] all zero); s14 is {t - 1, p[16:8]} with t = p[21:17], so s14 < 0 is t 0 or
+    // above 16, and s14 > 511 (not negative) is t 2..16: shine0 is 0, 511, or p[16:8] at t 1
+    wire  [4:0]  t17  = p[21:17];
+`ifdef GXLIGHT_SH8_MUT
+    wire         sh8n = p[35] || p[34:18] == 17'd0;                // (mutant: p[17] left out of the zero test)
+`else
+    wire         sh8n = p[35] || p[34:17] == 18'd0;
+`endif
+    wire         s14n = t17 == 5'd0 || (t17[4] && t17[3:0] != 4'd0);
+    wire         s14s = t17 != 5'd1;
     logic [2:0]  vb_ld, vb_al, vb_pr;      // VB[c] = MEMI << 14, += AL, += the DIFF/SPEC product
     always_comb
         for (int c = 0; c < 3; c++) begin
-            vb_ld[c] = k2 == K_NT && m2 && kn2 == 2'(c);
+            // (S_NT's first three steps, n0..n2, also load VB[kn] = MEMI[kn] << 14: cnt < 3 is NT's channel c 0, as
+            // c and kn count cnt / 3 and cnt % 3, so no flag of its own)
+`ifdef GXLIGHT_M2_MUT
+            vb_ld[c] = k2 == K_NT && c2 == 2'd3 && kn2 == 2'(c);                // (mutant: no MEMI load: VB keeps the last normal's sum)
+`else
+            vb_ld[c] = k2 == K_NT && c2 == 2'd0 && kn2 == 2'(c);
+`endif
             vb_al[c] = k2 == K_LAL && c2 == 2'(c);
             vb_pr[c] = ((k3 == K_DIFF && pos) || k3 == K_SPEC) && c3 == 2'(c);
         end
     always_ff @(posedge clk) begin
         // the normal transform: three products a channel, mod 2^23; NT = bits 22..12, signed
-        if (k3 == K_NT) begin
-            nacc <= nsum;
-            if (kn3 == 2'd2) ntv[c3] <= signed'(nsum[22:12]);
-        end
-        if (k3 == K_DOT) dot <= (c3 == 2'd0 ? 16'sd0 : dot) + 16'(p >>> 9);
-        if (k3 == K_SQ) sqv <= p[19:10];
+        if (k3 == K_NT || nd_dot) nd <= nsum;
+        if (k3 == K_NT && kn3 == 2'd2) ntv[c3] <= signed'(nsum[22:12]);
+`ifdef GXLIGHT_SQSH_MUT
+        if (k3 == K_SQ || k3 == K_DIFF) sqsh <= p[19:10];          // (mutant: DIFF's products land on sq before RECIP)
+`else
+        if (k3 == K_SQ) sqsh <= p[19:10];
+`endif
         if (k3 == K_RECIP)
-            shine0 <= !pos || sh8 < 0 || s14 < 0 ? 9'd0 : s14 > 14'sd511 ? 9'd511 : s14[8:0];
-        if (k2 == K_SHIN) shine <= ut ? {srd, 1'b0} : shine0;
+            shine0 <= !pos || sh8n || s14n ? 9'd0 : s14s ? 9'd511 : p[16:8];
+        if (k2 == K_SHIN) sqsh[8:0] <= ut ? {srd, 1'b0} : shine0;
         // one adder a channel: VB = MEMI << 14 (as 0 + it), VB += AL, VB += the DIFF/SPEC product; the schedule never
         // has two of them on one channel in a cycle (LAL at t3/t9/t10 in s2, DIFF t5..t7 and SPEC t12..t14 in s3,
         // the MEMI load in S_NT; checked below; docs/space-cg.md)

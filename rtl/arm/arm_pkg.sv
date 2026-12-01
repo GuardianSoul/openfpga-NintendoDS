@@ -240,4 +240,69 @@ package arm_pkg;
     endcase
     return {k, c};
   endfunction
+
+  // Cache refill metadata. Four bits store the class and branch kind;
+  // the original halfword supplies the branch condition on a cache hit.
+  function automatic [3:0] thumb_cache_hint(input [15:0] hw);
+    case (hw[15:13])
+      3'b000, 3'b001: return 4'd0;
+      3'b010: begin
+        if (hw[12:10] == 3'b000)
+          return (hw[9:6] == 4'hD) ? 4'd1 : 4'd0;
+        if (hw[12:10] == 3'b001)
+          return (hw[9:8] != 2'b11) ? 4'd0 : (hw[7] ? 4'd4 : 4'd3);
+        if (hw[12:11] == 2'b01) return 4'd6;
+        return hw[9] ? 4'd2 : 4'd6;
+      end
+      3'b011: return 4'd6;
+      3'b100: return hw[12] ? 4'd6 : 4'd2;
+      3'b101: begin
+        if (!hw[12] || hw[11:8] == 4'b0000) return 4'd0;
+        if (hw[10:9] == 2'b10) return 4'd7;
+        return (hw[11:8] == 4'b1110) ? 4'd5 : 4'd9;
+      end
+      3'b110: begin
+        if (!hw[12]) return 4'd7;
+        if (hw[11:8] == 4'hF) return 4'd8;
+        return (hw[11:8] == 4'hE) ? 4'd9 : 4'd10;
+      end
+      default: begin
+        case (hw[12:11])
+          2'b00: return 4'd10;
+          2'b01: return hw[0] ? 4'd9 : 4'd11;
+          2'b10: return 4'd12;
+          default: return 4'd13;
+        endcase
+      end
+    endcase
+  endfunction
+
+  function automatic [11:0] thumb_cache_decode(input [3:0] c, input [15:0] hw);
+    logic [4:0] cls;
+    logic [2:0] kind;
+    logic [3:0] cond;
+    kind = 3'd0;
+    cond = 4'he;
+    case (c)
+      4'd0:  cls = C_DP;
+      4'd1:  cls = C_MUL;
+      4'd2:  cls = C_HW;
+      4'd3:  cls = C_BX;
+      4'd4:  cls = C_BLXR;
+      4'd5:  cls = C_BKPT;
+      4'd6:  cls = C_SDT;
+      4'd7:  cls = C_BLK;
+      4'd8:  cls = C_SWI;
+      4'd9:  begin cls = C_UND; kind = 3'd5; cond = (&hw[14:13]) ? 4'he : 4'h0; end
+      4'd10: begin
+        cls = C_TBR;
+        kind = 3'd1;
+        cond = hw[13] ? 4'he : hw[11:8];
+      end
+      4'd11: begin cls = C_TBR; kind = 3'd4; end
+      4'd12: begin cls = C_TBR; kind = 3'd2; end
+      default: begin cls = C_TBR; kind = 3'd3; end
+    endcase
+    return {cls, kind, cond};
+  endfunction
 endpackage
