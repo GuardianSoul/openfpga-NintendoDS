@@ -3318,7 +3318,7 @@ h8_low starts the timer at F/1 with a byte store and reads its count two loads l
 
 ### Polygon and vertex counts (RAM_COUNT) (`gxcount.csv`)
 
-Known difference: no polygons are lost. The probe reads RAM_COUNT when GXSTAT busy clears; on the Pocket busy follows the DS timing model while the geometry engine (4-6x slower) is still storing, so the count read is the part stored so far. GXSTAT is not compared: its box-test bit keeps the last BOX_TEST result, which depends on what ran before (the DS row comes from a partial run without gxtime). polys_late/verts_late (gxcount v5, read once the count is stable) match the DS except two known rules: the DS counter keeps counting past a full RAM, and the DS stops sharing strip vertices at very large W (2 vertices more).
+Known difference: no polygons are lost. The probe reads RAM_COUNT when GXSTAT busy clears; on the Pocket busy follows the DS timing model while the geometry engine (about 1.7x slower in busy scenes as of 0.5.5) is still storing, so the count read is the part stored so far. GXSTAT is not compared: its box-test bit keeps the last BOX_TEST result, which depends on what ran before (the DS row comes from a partial run without gxtime). polys_late/verts_late (gxcount v5, read once the count is stable) match the DS except two known rules: the DS counter keeps counting past a full RAM, and the DS stops sharing strip vertices at very large W (2 vertices more).
 
 | probe | Value | DS | Pocket | Same |
 |---|---|---|---|:---:|
@@ -3826,7 +3826,7 @@ Known difference: no polygons are lost. The probe reads RAM_COUNT when GXSTAT bu
 
 ### Game-like command mixes through DMA (`gxmix.csv`)
 
-Polygon counts: see RAM_COUNT above (read before the engine has stored them). t_dma is shorter because the Pocket spills a full FIFO to SDRAM instead of stalling the DMA.
+Polygon counts: see RAM_COUNT above (read before the engine has stored them). t_dma is different because on the Pocket the command FIFO holds 512 entries before it stalls the DMA, against 256 on the DS (0.5.5 no longer spills to SDRAM).
 
 | mix / rep | Measurement | DS | Pocket | Pocket / DS |
 |---|---|---:|---:|---:|
