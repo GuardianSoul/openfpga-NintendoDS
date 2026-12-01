@@ -44,6 +44,11 @@
   .reports { margin: 0 0 12px; }
   .reports li { margin: 0 0 12px; }
   .reports li.vague { opacity: 0.75; }
+  /* Older versions' reports: folded away under a small toggle. */
+  button.older { background: transparent; color: var(--link); height: auto; padding: 2px 0; margin: 0 0 12px; font-size: 0.85rem; font-weight: 650; }
+  button.older::after { content: "▾"; margin-left: 6px; transition: transform 0.15s; }
+  button.older[aria-expanded="true"]::after { transform: rotate(180deg); }
+  .older-list { padding-left: 12px; border-left: 2px solid var(--line); opacity: 0.85; }
   /* What goes wrong: the kinds of problem, where, and what is seen or heard. */
   .kind { display: inline-block; font-size: 0.72rem; font-weight: 750; line-height: 1.55; padding: 0 8px; border-radius: 999px; white-space: nowrap;
           color: var(--k); background: color-mix(in srgb, var(--k) 12%, transparent); border: 1px solid color-mix(in srgb, var(--k) 35%, transparent); }
@@ -193,6 +198,7 @@
   let games = null, entries = [], data = { issues: [], seeds: [], versions: null }, votes = {}, mine = {}, latest = {},
       playerNotes = {}, myNotes = {};
   const opened = new Set();    // entries the reader has open, kept open across redraws
+  const olderShown = new Set(); // entries whose older versions' reports the reader opened
   const notes = new Map();     // a vote's outcome, shown under that game's buttons
   const drafts = new Map();    // a note being typed, kept while the list redraws
   const ownNote = new Map();   // the note this visitor just saved, shown in the list until a reload
@@ -237,7 +243,7 @@
   }
 
   function rebuild() {
-    entries = Compat.build(data.issues, data.seeds, games, data.versions, votes, $('core').value);
+    entries = Compat.build(data.issues, data.seeds, games, data.versions, votes, $('core').value, latest);
     showList();
   }
 
@@ -262,7 +268,7 @@
       const old = entries.findIndex((e) => !e.region && Compat.nameKey(e.name) === Compat.nameKey(game.name));
       if (old >= 0) entry.reports = entries[old].reports;
       if (old >= 0) entries.splice(old, 1);
-      entries.push(Compat.decide(entry, votes, data.versions, $('core').value));
+      entries.push(Compat.decide(entry, votes, data.versions, $('core').value, latest));
     }
     opened.add(key);
     $('filter').value = ''; $('status').value = ''; $('region').value = ''; $('kind').value = '';
@@ -390,8 +396,9 @@
     const count = (e) => Object.values(votes[`${e.key}|${e.version}`] || {}).reduce((a, b) => a + b, 0);
     const voted = (e) => Object.values(votes[`${e.key}|${core}`] || {}).some((n) => n > 0)
       || e.reports.some((r) => !r.vague && r.status && !Compat.compareVersions(r.rank, core));
-    // What goes wrong in a game: the kinds its reports and players' notes name on the version its status comes from.
-    const kindsOf = (e) => Compat.sortKinds([...(e.kinds || []), ...(playerNotes[`${e.key}|${e.version}`] || [])
+    // What goes wrong in a game: the kinds its reports and players' notes name on the version its status comes from
+    // (none for a game rated Playable).
+    const kindsOf = (e) => e.status === 'Playable' ? [] : Compat.sortKinds([...(e.kinds || []), ...(playerNotes[`${e.key}|${e.version}`] || [])
       .filter((n) => n.status !== 'Playable').flatMap((n) => n.kinds || [])]);
     // The game's newest vote or report, on the picked version or any.
     const newest = (e) => Math.max(0, ...Object.entries(latest)
@@ -404,14 +411,23 @@
       words.every((w) => (e.name + ' ' + e.serials.join(' ') + ' ' + e.region).toLowerCase().includes(w))))
       .sort((a, b) => (order ? order(a, b) : 0) || a.sortName.localeCompare(b.sortName) || a.region.localeCompare(b.region));
     $('list').innerHTML = shown.map((e) => {
-      // Reports, newest first: players' GitHub reports and the maintainer's tests.
-      const reports = e.reports.slice(0, 10).map(reportItem).join('');
+      // Reports on the version the status comes from, newest first: players' GitHub reports and
+      // the maintainer's tests. Older versions' reports wait behind a toggle.
+      // A game nobody rated yet shows the newest version's reports (ones that don't count, for example).
+      const at = e.version || e.reports.map((r) => r.rank).filter(Boolean).sort((a, b) => Compat.compareVersions(b, a))[0];
+      const versioned = e.reports.filter((r) => at && r.rank && !Compat.compareVersions(r.rank, at));
+      const now = versioned.length ? versioned : e.reports;   // no version to go by: all of them
+      const older = e.reports.filter((r) => !now.includes(r)), ref = e.key || e.name, open = olderShown.has(ref);
+      const reports = now.slice(0, 10).map(reportItem).join('');
+      const olderBlock = older.length ? `<button type="button" class="older" data-older="${escape(ref)}" aria-expanded="${open}">` +
+        `${open ? 'Hide' : 'Show'} older reports (${older.length} ${older.length === 1 ? 'report' : 'reports'})</button>` +
+        (open ? `<ul class="reports plain older-list">${older.slice(0, 10).map(reportItem).join('')}</ul>` : '') : '';
       const total = Object.values(votes[`${e.key}|${e.version}`] || {}).reduce((a, b) => a + b, 0);
       return `<details id="${id(e.key || e.name)}" data-key="${escape(e.key)}"${opened.has(e.key) ? ' open' : ''}>` +
         `<summary><span class="name">${escape(e.name)} <span class="muted">${escape(e.region)}` +
         `${e.version && e.version !== version() && !core ? (e.region ? ' · ' : '') + 'on core ' + escape(e.version) : ''}${total ? ' · ' + total + (total === 1 ? ' vote' : ' votes') : ''}` +
         `</span>${kindTags(kindsOf(e))}</span>${badge(e.status)}</summary>` + voteBlock(e) +
-        (reports ? `<ul class="reports plain">${reports}</ul>` : '') +
+        (reports ? `<ul class="reports plain">${reports}</ul>` : '') + olderBlock +
         `<p class="muted">Something specific wrong? <a href="${escape(Compat.reportUrl(e, version()))}" target="_blank" rel="noopener">` +
         `Report a problem on GitHub</a> (account needed).</p></details>`;
     }).join('');
@@ -482,6 +498,8 @@
     const chip = event.target.closest('button.chip'), pick = event.target.closest('button.open');
     if (chip) tapStatus(chip);
     if (pick) openGame(pick.dataset.key);
+    const older = event.target.closest('button.older');
+    if (older) { const ref = older.dataset.older; olderShown.has(ref) ? olderShown.delete(ref) : olderShown.add(ref); showList(); }
     if (event.target.closest('button.cancel')) {
       const key = event.target.closest('form').dataset.key;
       pending.delete(key); drafts.delete(`${key}|${version()}`); showList();

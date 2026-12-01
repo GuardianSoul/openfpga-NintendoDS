@@ -49,7 +49,7 @@ def problem(number, game='Mario Kart DS', status='Minor issues (small glitches)'
 
 @unittest.skipUnless(NODE, 'needs node')
 class CompatPage(unittest.TestCase):
-    def run_page(self, issues, seeds, games=GAMES, released=None, core=None, votes=None):
+    def run_page(self, issues, seeds, games=GAMES, released=None, core=None, votes=None, latest=None):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp/'issues.json').write_text(json.dumps(issues))
@@ -58,6 +58,9 @@ class CompatPage(unittest.TestCase):
             if votes is not None:
                 (tmp/'votes.json').write_text(json.dumps(votes))
                 args.append('--votes=' + str(tmp/'votes.json'))
+            if latest is not None:
+                (tmp/'latest.json').write_text(json.dumps(latest))
+                args.append('--latest=' + str(tmp/'latest.json'))
             if released is not None:
                 (tmp/'released.json').write_text(json.dumps(released))
                 args.append('--released=' + str(tmp/'released.json'))
@@ -117,7 +120,7 @@ class CompatPage(unittest.TestCase):
              'problems': [{'kinds': ['none'], 'where': 'Missions', 'text': 'Full speed.'}]}])
         pt = entries[('Pokemon - Platinum Version', 'USA')]
         self.assertEqual(pt['numbers'], [2, 1])                 # the code and the spelling join one entry
-        self.assertEqual(pt['status'], 'Minor issues')          # a tie goes to the worse status
+        self.assertEqual(pt['status'], 'Playable')              # a tie goes to the newer report (#2)
         self.assertEqual(entries[('Pokemon - Platinum Version', 'Europe')]['numbers'], [3])
         kh = entries[('Kingdom Hearts - 358-2 Days', 'USA')]
         self.assertEqual((kh['numbers'], kh['status'], kh['kinds']), ([4, None], 'Major issues', ['crash']))
@@ -160,6 +163,28 @@ class CompatPage(unittest.TestCase):
         self.assertEqual(entries[('Mario Kart DS', 'USA')]['status'], 'Minor issues')   # players' votes on the release
         entries, _ = self.run_page([], seeds, released=['0.5.5', '0.5.4'], votes=votes)
         self.assertEqual(entries[('Mario Kart DS', 'USA')]['status'], 'Playable')
+
+    def test_newest_version_decides_and_a_tie_goes_to_the_newest_vote(self):
+        # The live case (2026-12-01): the maintainer's 0.5.5 test said Minor issues; a player then voted
+        # Playable on 0.5.5. Older versions' votes and reports don't hold the status back.
+        seeds = [{'game': 'Mario Kart DS', 'code': 'AMCE', 'status': 'Minor issues', 'version': '0.5.5', 'date': '2026-11-30',
+                  'problems': [{'kinds': ['graphics'], 'where': 'Shroom Ridge', 'text': 'A black line flashes once.'}]},
+                 {'game': 'Mario Kart DS', 'code': 'AMCE', 'status': 'Minor issues', 'version': '0.5.4', 'date': '2026-11-27',
+                  'problems': [{'kinds': ['graphics'], 'where': 'Races', 'text': 'Black lines.'}]}]
+        votes = {'mariokartds|USA|0.5.5': {'Playable': 1}, 'mariokartds|USA|0.5.4': {'Minor issues': 3}}
+        released = ['0.5.5', '0.5.4']
+        newer = {'mariokartds|USA|0.5.5': 1796130859677, 'mariokartds|USA|0.5.4': 1795000000000}
+        mk = self.run_page([], seeds, released=released, votes=votes, latest=newer)[0][('Mario Kart DS', 'USA')]
+        self.assertEqual((mk['status'], mk['version'], mk['tally'], mk['kinds']),
+                         ('Playable', '0.5.5', {'Playable': 1, 'Minor issues': 1}, []))
+        # A vote older than the maintainer's test loses the tie; without vote times, the worse status wins.
+        older = {'mariokartds|USA|0.5.5': 1796000000000 - 3 * 86400000}
+        self.assertEqual(self.run_page([], seeds, released=released, votes=votes, latest=older)[0][('Mario Kart DS', 'USA')]['status'],
+                         'Minor issues')
+        self.assertEqual(self.run_page([], seeds, released=released, votes=votes)[0][('Mario Kart DS', 'USA')]['status'], 'Minor issues')
+        # Two Playable votes outvote the test, whenever they came.
+        votes['mariokartds|USA|0.5.5'] = {'Playable': 2}
+        self.assertEqual(self.run_page([], seeds, released=released, votes=votes)[0][('Mario Kart DS', 'USA')]['status'], 'Playable')
 
     def test_votes_decide_and_make_entries(self):
         entries, _ = self.run_page([problem(1, status='Playable', kinds='Nothing: it plays fine')], [], released=['0.5.4'], votes={

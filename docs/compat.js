@@ -234,7 +234,7 @@
       status: normalStatus(f.status), version: (f.version || '').trim().slice(0, 20),
       problems: [{ kinds: normalKinds(f.kinds), where: (f.where || '').trim().slice(0, 200), text: (f.notes || '').slice(0, 2000) }],
       settings: (f.settings || '').trim().slice(0, 200),
-      date: (issue.created_at || '').slice(0, 10), number: Number(issue.number) || 0,
+      date: (issue.created_at || '').slice(0, 10), at: Date.parse(issue.created_at || '') || 0, number: Number(issue.number) || 0,
       url: /^https:\/\/github\.com\//.test(issue.html_url || '') ? issue.html_url : '',
       author: String(issue.user?.login || '').toLowerCase(), votes: 1 + Math.max(0, up - down),
       resolved: issue.state === 'closed',   // fixed: listed, but no longer sets the status
@@ -321,28 +321,37 @@
   }
 
   // An entry's status: the most votes on the newest released version anyone
-  // voted or reported on. Each vote counts once, each report once plus its
-  // net 👍; a tie goes to the worse status. Votes and reports below Playable
+  // voted or reported on; older versions' votes and reports don't count. Each
+  // vote counts once, each report once plus its net 👍. A tie goes to the
+  // status voted or reported most recently (latest: the vote service's newest
+  // vote time per game and version), and if that can't tell, to the worse status. Votes and reports below Playable
   // that don't say what goes wrong don't count (the vote service leaves such
   // votes out). votes: { "<key>|<version>": { status: n } }.
   // only: a core version; the status on that version alone ("" if nobody rated it there).
   // kinds: the kinds of problem the counted reports on that version name.
-  function decide(entry, votes, released, only = '') {
+  function decide(entry, votes, released, only = '', latest = {}) {
     const known = released ? new Set(released) : null;
     const versions = Object.keys(votes || {}).filter((k) => entry.key && k.startsWith(entry.key + '|'))
       .map((k) => k.slice(entry.key.length + 1)).filter((v) => !known || known.has(v));
     const rated = entry.reports.filter((r) => r.status && !r.resolved && !r.vague);
     const all = [...versions, ...rated.map((r) => r.rank)].filter((v) => !only || (v && !compareVersions(v, only)));
     const newest = all.sort((a, b) => compareVersions(b, a))[0] ?? '';
-    const tally = {};
+    const tally = {}, when = {};
+    const voted = Number((latest || {})[`${entry.key}|${newest}`]) || 0;
     for (const [status, n] of Object.entries((votes || {})[`${entry.key}|${newest}`] || {})) {
-      if (STATUSES.includes(status)) tally[status] = (tally[status] || 0) + (Number(n) || 0);
+      if (!STATUSES.includes(status) || !(Number(n) > 0)) continue;
+      tally[status] = (tally[status] || 0) + Number(n);
+      when[status] = Math.max(when[status] || 0, voted);
     }
     const current = rated.filter((r) => !compareVersions(r.rank, newest) && (!only || all.length));
-    for (const r of current) tally[r.status] = (tally[r.status] || 0) + (r.votes || 1);
+    for (const r of current) {
+      tally[r.status] = (tally[r.status] || 0) + (r.votes || 1);
+      when[r.status] = Math.max(when[r.status] || 0, r.at || Date.parse(r.date) || 0);
+    }
     const status = Object.entries(tally).filter(([, n]) => n > 0)
-      .sort((a, b) => b[1] - a[1] || STATUSES.indexOf(b[0]) - STATUSES.indexOf(a[0]))[0]?.[0] || '';
-    const kinds = sortKinds(current.filter((r) => r.status !== 'Playable').flatMap((r) => r.problems.flatMap((p) => p.kinds)));
+      .sort((a, b) => b[1] - a[1] || when[b[0]] - when[a[0]] || STATUSES.indexOf(b[0]) - STATUSES.indexOf(a[0]))[0]?.[0] || '';
+    // A game rated Playable shows no problem kinds, though a report on that version named some.
+    const kinds = status === 'Playable' ? [] : sortKinds(current.filter((r) => r.status !== 'Playable').flatMap((r) => r.problems.flatMap((p) => p.kinds)));
     return Object.assign(entry, { status, version: all.length ? newest : '', tally, kinds });
   }
 
@@ -396,7 +405,8 @@
   // only: rate every game on that core version alone.
   // votes: the vote service's counts; a game nobody reported yet gets an entry
   // from its votes, if the game list knows it.
-  function build(issues, seeds, games, released, votes, only = '') {
+  // latest: the vote service's newest vote time per game and version, for ties.
+  function build(issues, seeds, games, released, votes, only = '', latest = {}) {
     const known = released ? new Set(released) : null;
     const ranked = (r) => ({ ...r, rank: !known || known.has(r.version.replace(/^v/i, '')) ? r.version : '' });
     const reports = [...(seeds || []).map(fromSeed), ...(issues || []).map(fromIssue).filter(Boolean)].map(ranked);
@@ -430,7 +440,7 @@
       for (const t of targets) t.reports = [...t.reports, ...e.reports].sort((a, b) => compareVersions(b.rank, a.rank));
       return false;
     });
-    return entries.map((e) => decide(e, votes, released, only))
+    return entries.map((e) => decide(e, votes, released, only, latest))
       .sort((a, b) => a.sortName.localeCompare(b.sortName) || a.region.localeCompare(b.region));
   }
 
