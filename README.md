@@ -7,11 +7,11 @@ other hardware) was written from scratch for this core, against
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/guardiansoul7)
 
-> **Status (0.5.5, 2026-12-01): experimental.** Many games boot and play,
+> **Status (0.5.6): experimental.** Many games boot and play,
 > with sound and saves, but the core has fundamental speed limits: its 3D
-> geometry engine is still about 1.7 times slower than a DS's in busy scenes, so 3D-heavy games
-> can slow down or show missing lines, and some 3D effects are switched
-> off to fit the chip. See [Pocket limitations](#pocket-limitations) and
+> geometry engine is still about 1.4 times slower than a DS's in busy scenes, so 3D-heavy games
+> can slow down or show missing lines, and a few graphics features
+> are missing to fit the chip. See [Pocket limitations](#pocket-limitations) and
 > [Known issues](#known-issues) before you try it.
 >
 > See the [game list](https://guardiansoul.github.io/openfpga-NintendoDS/compatibility.html)
@@ -41,10 +41,12 @@ No BIOS, firmware or game data is included, and none can be shared.
    | --- | --- | --- |
    | `bios9.bin` | ARM9 BIOS | 4 KiB (4,096 bytes) |
    | `bios7.bin` | ARM7 BIOS | 16 KiB (16,384 bytes) |
-   | `firmware.bin` | DS firmware | 256 KiB on a DS or DS Lite (up to 512 KiB accepted) |
+   | `firmware.bin` | DS firmware | 256 KiB on a DS or DS Lite; 128 KiB from a DSi or 3DS (up to 512 KiB accepted) |
 
    The core reads the user settings (name, language, birthday, touch
-   calibration) from the firmware, as a DS does. DSi BIOS and firmware files
+   calibration) from the firmware, as a DS does. No DS or DS Lite? The
+   DS-mode BIOS and the 128 KiB firmware dumped from a DSi or 3DS (for
+   example with dsibiosdumper) work too. The DSi's own DSi-mode BIOS files
    are not used.
 3. **Games:** copy your `.nds` files to `Assets/nds/common/`.
 4. **Play:** open **openFPGA → Nintendo DS** and pick a game. The game starts
@@ -60,10 +62,10 @@ is detected automatically, from the core's built-in list of each game's save
 chip. The rare 8 MiB NAND saves (WarioWare D.I.Y., Jam with the Band)
 are not supported.
 
-**Quit through the Pocket menu before you turn the Pocket off.** The save is
-written to the SD card when you quit, so turning the Pocket off mid-game
-loses everything saved since the game started. There is no sleep mode and
-there are no save states (Memories).
+The save is written to the SD card about a second after the game finishes
+saving, and again when you quit through the Pocket menu. Wait a moment after
+saving before you turn the Pocket off. There is no sleep mode and there are
+no save states (Memories).
 
 ## Controls
 
@@ -74,18 +76,48 @@ it gives the combos below.
 | Combo | Does |
 | --- | --- |
 | Select + L or R | Change the screen layout: both screens stacked, top screen only, bottom screen only (R goes forward, L back) |
+| Select + L + R | Back to both screens stacked |
 | Select + A, B, X or Y | Touch mode on or off |
+
+In [Picture in Picture](#settings), Select + L or R moves the small screen to
+another corner instead, and Select + L + R hides it or brings it back.
 
 **Touch:** the Pocket has no touchscreen. In touch mode the D-pad moves a
 cursor over the bottom screen and A is the stylus (touching while held).
 Each of A, B, X and Y can instead run a gesture from the cursor: a circle,
-a big circle, or a swipe up, down, left or right (see [Settings](#settings));
-the cursor shows each gesture as it runs. The D-pad and the buttons set to a
-touch or gesture don't reach the game while touch mode is on. With an analog controller
+a big circle, a swipe up, down, left or right, or a rub (see
+[Settings](#settings)); the cursor shows each gesture as it runs. While touch
+mode is on, the D-pad and the buttons set to a touch or gesture don't reach
+the game; anything set to None does. With an analog controller
 in the Dock, the right stick moves the cursor at any time, R3 (pressing the
 stick) touches, and the left stick also works as the D-pad. Games that need
-fast or precise stylus input (drawing, rubbing, quick taps) are hard or
-impossible to play this way. There is no touch in the top-only layout.
+fast or precise stylus input (drawing, quick taps) are hard or impossible to
+play this way. There is no touch in the top-only layout.
+
+**Mark Points** gives each touch button its own fixed spot, for example one
+for each on-screen button.
+
+> **Assign the buttons first.** Mark Points only asks for buttons whose
+> *Touch: A/B/X/Y Button* setting is **not None**. By default only A is
+> assigned (to Touch), and B, X and Y are None, so only A is asked for. If
+> all four are None, nothing happens.
+
+1. Under Core Settings, set *Touch: A Button*, *B Button*, *X Button* and
+   *Y Button* to Touch or a gesture for every button you want to use. Leave
+   the others on None.
+2. Turn on *Touch: Mark Points* and close the menu. The bottom screen shows
+   alone, with the cursor in the colour of the button it asks for: red for A,
+   yellow for B, blue for X, green for Y.
+3. Move the cursor with the D-pad and press that button to mark its spot, or
+   press Start to leave that button without one. Each marked spot stays on
+   screen as the button's letter while you mark the next.
+4. After the last button the game continues. In touch mode each button now
+   touches, or runs its gesture, at its own spot. A button without a spot
+   works from the cursor.
+
+The spots are the same for every game and are kept after a restart. Turning
+the setting off removes them. To mark them again, or to add a button you
+assigned later, turn the setting off, close the menu, then turn it on again.
 
 ## Settings
 
@@ -93,13 +125,14 @@ Under **Core Settings** in the Pocket menu. Defaults are in bold.
 
 | Setting | Choices | What it does |
 | --- | --- | --- |
-| Screen Rotation | **Off**, Left, Right | Turns the picture for games played with the DS held like a book |
-| Fill Single Screen | Checkbox, **off** | Top-only and bottom-only layouts fill the Pocket's whole screen |
+| Screen Mode | **Default**, Show Screen Gap, PiP: Bottom Screen, PiP: Top Screen, Rotate CW, Rotate CCW | Show Screen Gap adds the space between a real DS's screens, for games that draw across both. PiP (Picture in Picture) shows the named screen small in a corner of the other one. Rotate turns the picture for games played with the DS held like a book |
+| Fill Single Screen | On, **Off** | Top-only and bottom-only layouts fill the Pocket's whole screen |
 | Screen Toggle | Off, **SELECT + L/R** | The layout combos above; Off sends L and R to the game with Select |
-| Cursor Toggle | Off, **SELECT + A/B/X/Y** | The touch mode combo; Off sends the buttons to the game with Select |
-| Touch: Cursor Speed | Slow, **Normal**, Fast | How fast the D-pad moves the touch cursor (1, 3 or 6 pixels a frame) |
-| Touch: A Button | None, **Touch**, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right | What A does in touch mode: None sends the button to the game; Touch touches while held; the others run a gesture from the cursor |
-| Touch: B Button, X Button, Y Button | **None**, Touch, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right | The same for B, X and Y |
+| Touch Toggle | Off, **SELECT + A/B/X/Y** | The touch mode combo; Off sends the buttons to the game with Select |
+| Touch: D-Pad Cursor | None, Slow, **Normal**, Fast | How fast the D-pad moves the touch cursor (1, 3 or 6 pixels a frame). None leaves the D-pad to the game in touch mode |
+| Touch: A Button | None, **Touch**, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub | What A does in touch mode: None sends the button to the game; Touch touches while held; the others run a gesture from the cursor, or from the button's marked spot |
+| Touch: B Button, X Button, Y Button | **None**, Touch, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub | The same for B, X and Y |
+| Touch: Mark Points | On, **Off** | Gives each button a fixed spot. Only buttons set to something other than None above are asked for; see [Controls](#controls). Off removes the spots |
 
 ## Pocket limitations
 
@@ -115,14 +148,14 @@ The Pocket lacks some of the DS's hardware, so these can't work:
 
 ## Known issues
 
-As of 0.5.5 (2026-12-01):
+As of 0.5.6:
 
-- **3D effects are switched off** to fit the chip: shadow polygons,
-  fog, edge marking and anti-aliasing. Games draw without
-  them. The 2D mosaic effect is off too. These are temporary: the source
-  can build them all, and they come back as room is found.
+- **Some graphics features are still missing** to fit the chip: 3D
+  anti-aliasing, the 2D mosaic, and pictures used as the 3D background,
+  which show as a plain colour. They come as room is found.
 - **The heaviest 3D scenes can still run a little below full speed.** The
-  geometry engine is still about 1.7 times slower than a DS's there.
+  geometry engine is still about 1.4 times slower than a DS's there, and
+  about 4 times slower when many triangles are cut off by the screen edge.
 - **Line glitches:** the busiest 3D scenes can still draw too slowly, which
   shows as grey, black or missing lines, though far less often than in 0.5.3.
 - **2D flicker:** screens that rewrite their 2D graphics very often can
@@ -140,7 +173,7 @@ As of 0.5.5 (2026-12-01):
 The core's rules come from measurements on a real DS. Where the Pocket's
 memory or chip budget forces a difference, it is recorded. The core's
 timing against a real DS, measured on the Pocket, is listed row by row in
-[TIMING.md](TIMING.md). The main differences as of 0.5.5:
+[TIMING.md](TIMING.md). The main differences as of 0.5.6:
 
 - The ARM9's caches are larger than the DS's: 16 KiB instruction (4-way,
   as on the DS) and 8 KiB data (2-way), instead of 8 KiB and 4 KiB, both
@@ -234,6 +267,17 @@ and the core must run at 67 MHz.
 - **Temporary cuts.** The current builds also leave out the features listed
   under [Known issues](#known-issues) until room is found.
 
+## Contributors
+
+- [Jello](https://github.com/Jello): the exact square-root fix, held
+  cartridge memory requests, the clock's 12-hour mode and date checks, an
+  affine-DMA test fix, and the math and clock test programs that were run
+  on a real DS (pull requests 7 and 8).
+- [florianalber](https://github.com/florianalber), author of the
+  [NDS Plus](https://github.com/florianalber/nds-plus) fork: the Screen Gap
+  setting, saves written to the SD card during play, and an SRAM timing
+  fix.
+
 ## Credits
 
 - [melonDS](https://github.com/melonDS-emu/melonDS) by Arisotura and the
@@ -247,10 +291,6 @@ and the core must run at 67 MHz.
   OpenGateware: Pocket platform glue, audio output and PSRAM access.
 - [pret](https://github.com/pret)'s Pokémon Platinum and HeartGold
   decompilations: which hardware features those games use.
-- Jello: the exact square-root fix, held cartridge memory requests, the
-  clock's 12-hour mode and date checks, an affine-DMA test fix, and the
-  math and clock test programs that were run on a real DS (pull requests 7
-  and 8).
 - Other FPGA cores, studied to size the design. None of their code is in
   this core:
   - [GBA_MiSTer](https://github.com/MiSTer-devel/GBA_MiSTer) by Robert Peip

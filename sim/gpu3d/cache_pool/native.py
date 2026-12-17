@@ -2,7 +2,7 @@
 """Actual Quartus byte-enabled SDP payload and FAST tag service, no fit/STA."""
 from pathlib import Path
 import fcntl,hashlib,importlib.util,json,os,resource,subprocess
-R=Path(__file__).resolve().parents[3];O=R/'build/raster-symptoms/cache-pool-native';T=Path('build/tools/oss-cad-suite/bin');vendor=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+R=Path(__file__).resolve().parents[3];O=R/'build/raster-symptoms/cache-pool-native';T=Path('build/tools/oss-cad-suite/bin');vendor=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 spec=importlib.util.spec_from_file_location('pool_check',Path(__file__).with_name('check.py'));c=importlib.util.module_from_spec(spec);spec.loader.exec_module(c)
 os.setpriority(os.PRIO_PROCESS,0,max(10,os.getpriority(os.PRIO_PROCESS,0)));resource.setrlimit(resource.RLIMIT_CORE,(0,0));assert not O.exists();O.mkdir();c.B=O
 ram=(R/'rtl/gpu3d/gpu3d_ram.sv').read_text();gpu=(R/'rtl/ds/nds_gpu3d.sv').read_text();tags=(R/'rtl/ds/nds_lcache.sv').read_text();old=subprocess.check_output(['git','show','2732d63da68d6050180ac95aa40ed550aaaf7e86:rtl/ds/nds_lcache.sv'],cwd=R,text=True)

@@ -124,7 +124,13 @@ module nds_g3d_ring #(
     logic [5:0]  st_t [4];
     logic [3:0]  st_pres;           // ... still holds it (finished, not yet overwritten), written out or not
     wire  [8:0]  lead_lim = {1'b0, dline} + 9'(LEAD);
-    assign y_lim = lead_lim < wdone + 9'(3 + YLAG) ? lead_lim : wdone + 9'(3 + YLAG);
+    // LEAD >= 192 (a whole frame ahead): lead_lim is 192 or more, past every line the store asks y_lim about (0-191,
+    // {0, fy} <= y_lim), so the limit is the written lines' alone: the same answer for every line, no compare
+`ifdef RING_YLIM_MUT
+    assign y_lim = wdone + 9'(2 + YLAG);                                         // (mutant: one line short)
+`else
+    assign y_lim = LEAD >= 192 ? wdone + 9'(3 + YLAG) : lead_lim < wdone + 9'(3 + YLAG) ? lead_lim : wdone + 9'(3 + YLAG);
+`endif
     assign st_busy = st_full;
     // the block engine's state (its steps below)
     typedef enum logic [2:0] { E_IDLE, E_WREQ, E_WDAT, E_RREQ, E_RDAT, E_COPY, E_LCOPY } est_t;
@@ -221,7 +227,15 @@ module nds_g3d_ring #(
     wire  [1:0]  lc_y3 = COPY_SHARE ? cp_s : lc_y3_raw; // registered line mod 3
     assign ll_slot = TR3 ? lc_y3 : lc_y[1:0];
     assign ll_x    = lc_x[7:0];
-    wire  [9:0]  rb_wa = rb_we_px ? {rs(px_y), px_x} : cp_we ? {cp_rs, 8'(cp_x - 9'd1)} : lc_we ? {lc_rs, lc_px} : {rd_rs, rblk, rk};
+    // the copy writes word cp_x - 1, read the clock before: E_COPY steps cp_x by one every clock from 0 (cp_we needs
+    // cp_x != 0), so it is the last clock's cp_x, registered (no decrement)
+    logic [7:0]  cp_xq;
+`ifdef RING_CPXQ_MUT
+    always_ff @(posedge clk) cp_xq <= cp_x[7:0] - 8'd2;                          // (mutant: two words back)
+`else
+    always_ff @(posedge clk) cp_xq <= cp_x[7:0];
+`endif
+    wire  [9:0]  rb_wa = rb_we_px ? {rs(px_y), px_x} : cp_we ? {cp_rs, cp_xq} : lc_we ? {lc_rs, lc_px} : {rd_rs, rblk, rk};
     wire  [9:0]  rb_ra = {l3_s, l3d_raddr};
     gpu3d_ram #(.W(23), .AW(RAW)) u_rbuf (.clk, .we(rb_we_px || (rg_rvalid && rd_on && !drop) || cp_we || lc_we),
         .waddr(rb_wa[RAW-1:0]),

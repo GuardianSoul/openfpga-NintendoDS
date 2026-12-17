@@ -21,7 +21,7 @@ SOURCE = "b9b8249b44e24528feea8f038eab6de01945334c"
 BASELINE = "03090d9bae4e2456370fa703bf0674f37246ae90"
 DONOR = "0a4b5dbac44e351939cc0ccb64ba8a3d196a2095"
 RTL = "rtl/sound/study/sound_native130.sv"
-MODEL = ROOT.parent / "openfpga-PlayStation/build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v"
+MODEL = Path("/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v")
 MODEL_SHA256 = "ce0c10121162fc3f07c0056046017e0b9030f7a127face48586ffdb1ff713466"
 
 

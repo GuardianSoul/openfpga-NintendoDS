@@ -222,5 +222,7 @@ module sound_adpcm_step (
                      + (ra[1] ? {2'd0, step[14:1]} : 16'd0) + (ra[2] ? {1'd0, step} : 16'd0);
     wire [7:0]  ni   = {1'b0, ra[9:3]} + (ra[2] ? {5'd0, ra[1:0], 1'b0} + 8'd2 : 8'hFF);
     wire [6:0]  nx   = ni[7] ? 7'd0 : ni[6:0] > 7'd88 ? 7'd88 : ni[6:0];
-    assign q = ra[9:3] > 7'd88 ? 23'd0 : {nx, diff};
+    // (the index in ra[9:3] is <= 88 by construction: written only from the clamped header index, the clamped next index
+    // or the run row's own copy of it, which only w7 writes; the run RAM powers up 0: the old "> 88 gives 0" never fires)
+    assign q = {nx, diff};
 endmodule

@@ -53,7 +53,7 @@ report_new=b'''  resources=$(python3 "$root/tools/fit/resources.py" "output_file
 '''
 assert script==old_script or script.replace(report_new,report_old)==old_script
 if not a.prepared:
-    vendor = Path('build/tools/quartus-lite/25.1/quartus')
+    vendor = Path('/home/user/altera/25.1std/quartus')
     xml = vendor/'libraries/megafunctions/xml_info/cyclonev_mac_info.xml'
     atoms = vendor/'eda/sim_lib/cyclonev_atoms.v'
     params = {e.attrib['NAME'].lower(): e.attrib for e in ET.parse(xml).findall('.//PARAMETER')}

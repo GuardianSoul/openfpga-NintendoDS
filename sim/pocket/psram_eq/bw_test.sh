@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # nds_psram B8 + BW (block writes) against a shadow memory (tb_bw.sv).
 #   bw_test.sh [seeds] [reqs]        bw_test.sh mutate [seeds] [reqs]   (planted faults must fail)
-# env: STREAM, CWF (block reads from their word, as the card), BW_EARLY (the chips start on a block's first word);
+# env: STREAM, CWF (block reads from their word, as the card), BW_EARLY (the chips start on a block's first word),
+# SBW (nds_psram SBW: block writes as synchronous bursts at LC 6, write latency 7; the chips modelled as the Pocket's, W_ADJ 1);
 # a seed passes when the tb says PASS and nds_psram printed no ERROR (its BW_EARLY word-order check)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -11,7 +12,7 @@ seeds=${1:-8}; reqs=${2:-3000}
 out=build/bw_test${OUT_SFX:-}; rm -rf "$out"; mkdir -p "$out"
 run() {   # run DIR DUT [DEFINE]
     nice -n 10 verilator --binary --timing -O2 -j 3 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
-        --top-module tb_bw -GSTREAM=${STREAM:-0} -GCWF=${CWF:-0} -GBW_EARLY=${BW_EARLY:-0} ${3:+-D$3} --Mdir "$1/obj" \
+        --top-module tb_bw -GSTREAM=${STREAM:-0} -GCWF=${CWF:-0} -GBW_EARLY=${BW_EARLY:-0} -GSBW=${SBW:-0} ${3:+-D$3} --Mdir "$1/obj" \
         rtl/mem/psx_pq_psram.sv "$2" sim/phase1/cram_model.sv sim/phase1/sim_prims.sv \
         sim/pocket/psram_eq/tb_h1_eq.sv sim/pocket/psram_eq/tb_bw.sv > "$1/build.log" 2>&1 \
         || { grep -E "%Error" "$1/build.log" | head >&2; echo 0; return; }
@@ -25,7 +26,7 @@ run() {   # run DIR DUT [DEFINE]
 }
 if [ $mode = check ]; then
     p=$(run "$out" rtl/pocket/nds_psram.sv); tail -2 "$out/runs.log"
-    echo "bw_test (STREAM ${STREAM:-0} CWF ${CWF:-0} BW_EARLY ${BW_EARLY:-0}): $p/$seeds PASS"; [ "$p" = "$seeds" ]; exit
+    echo "bw_test (STREAM ${STREAM:-0} CWF ${CWF:-0} BW_EARLY ${BW_EARLY:-0} SBW ${SBW:-0}): $p/$seeds PASS"; [ "$p" = "$seeds" ]; exit
 fi
 verdict() { if [ "$2" = "$seeds" ]; then echo "mutant $1 MISSED"; else echo "mutant $1 caught ($((seeds - $2))/$seeds seeds fail)"; fi; }
 mut() {   # mut N OLD NEW: a text mutant of nds_psram.sv
@@ -48,4 +49,7 @@ mutd 8 PSRAM_BWW_MUT
 [ "${CWF:-0}" != 0 ] && mutd 6 PSRAM_BWR_MUT
 # BW_EARLY: the request's kind only with the last word (the mem side reads the previous request's)
 [ "${BW_EARLY:-0}" != 0 ] && mutd 7 PSRAM_BWE_MUT
+# SBW: the burst's words a word late; the write latency at LC (the Pocket's chips write at LC + 1)
+[ "${SBW:-0}" != 0 ] && mutd 9 PSRAM_SWQ_MUT
+[ "${SBW:-0}" != 0 ] && mut 10 ".wlat(PSB != 0 ? wlat_rt : 4'(SBW_LC + 1))" ".wlat(PSB != 0 ? wlat_rt : 4'(SBW_LC))"
 true

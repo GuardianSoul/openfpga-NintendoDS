@@ -51,11 +51,15 @@ module sys_timers (
     wire  [4:0]  low_count = {1'b0, ctr[3:0]} + {1'b0, steps};
     wire  [4:0]  low_reload = {1'b0, reload[3:0]} + {1'b0, low_count[3:0]};
     wire         ovf = low_count[4] && &ctr[15:4];
-    wire  [11:0] count_inc = ctr[15:4] + 12'd1;
-    wire  [11:0] reload_inc = reload[15:4] + 12'd1;
-    wire  [15:0] upd = ovf
-        ? {low_reload[4] ? reload_inc : reload[15:4], low_reload[3:0]}
-        : {low_count[4] ? count_inc : ctr[15:4], low_count[3:0]};
+    // one incrementer for the counter's and the reload's upper 12 bits (fog room): with ovf the upper count is all ones,
+    // so the incremented value is reload's; without, a carry from the nibble means it is not all ones, so it is ctr's
+`ifndef TMR_INC_MUT
+    wire  [11:0] hi_inc = (&ctr[15:4] ? reload[15:4] : ctr[15:4]) + 12'd1;
+`else   // mutant (simulation): the select one bit short, the counter's increment taken as the reload's at 0xFFEx
+    wire  [11:0] hi_inc = (&ctr[15:5] ? reload[15:4] : ctr[15:4]) + 12'd1;
+`endif
+    wire  [11:0] hi_base = ovf ? reload[15:4] : ctr[15:4];
+    wire  [15:0] upd = {(ovf ? low_reload[4] : low_count[4]) ? hi_inc : hi_base, ovf ? low_reload[3:0] : low_count[3:0]};
     wire         wr  = acc && we;
     wire         cwr = wr && be[2];
     wire  [15:0] n_rel = wr && be[1:0] == 2'b11 ? wdata[15:0] : reload;

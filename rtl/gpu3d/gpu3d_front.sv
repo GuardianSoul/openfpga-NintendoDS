@@ -62,6 +62,7 @@ module gpu3d_front #(
     parameter bit TOONR = 0,
     // YNW (gpu3d_edge): the Y perspective numerator in 33 bits (no wrap); the edge dividers take a 33-bit numerator
     parameter bit YNW = 0,
+    parameter bit YE1 = 0,            // gpu3d_raster EDL: a span's top/bottom edge flags as one bit
     parameter bit YP16 = 0            // gpu3d_edge YP16: Z-buffer Y factor w >> 8 at max(w) >= 0x8000
 ) (
     input  logic         clk,
@@ -1611,7 +1612,7 @@ module gpu3d_front #(
         end
 `endif
         if (ss == SS_RCP) begin
-            sg_ye <= g_ye;
+            sg_ye <= YE1 ? {3'd0, g_ye != 4'd0} : g_ye;
             sg_en <= {r_fill, !(s_wire && g_ye == 0), l_fill};
             sg_sb <= {g_x2, g_x1};
         end

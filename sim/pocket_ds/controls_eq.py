@@ -33,7 +33,7 @@ MUTANTS_G = [
     ('rtl/pocket/nds_controls.sv', "py > 10'sd191 ? 8'd191", "py > 10'sd192 ? 8'd192"),
 ]
 FW_SRCS = ['rtl/pocket/psx_pocket_pad_combo.sv', 'rtl/pocket/nds_controls.sv', 'rtl/pocket/nds_cart_scpu.sv',
-           'sim/pocket_ds/tb_controls_fw.sv', 'sw/scpu/cache.c', 'sw/scpu/start.s', 'sw/scpu/link.ld'] + \
+           'sim/pocket_ds/tb_controls_fw.sv', 'sw/scpu/cache.c', 'sw/scpu/rtc.h', 'sw/scpu/start.s', 'sw/scpu/link.ld'] + \
           sorted(str(p.relative_to(ROOT)) for p in (ROOT / 'rtl/serv').glob('*.v'))
 # each: a list of (file, old, new), all applied
 MUTANTS_FW = [

@@ -25,7 +25,7 @@
 // 16 KiB); 0x40000000 + 4w: SDRAM word w; 0x80000000 + 4r: register r:
 //   write 2    the command: [2:0] blocks, [20:3] first block (fc_data); slots with write 8-12
 //   write 3    the command: [14:0] length (fc_data); bit 31: send it (and forget the last marker), bit 30: a background prefetch
-//   write 4    reference bit: [13:0] slot, [16] value, [17] write (the read of it follows)
+//   write 4    reference bit (one a pair of slots): [13:0] slot, [16] value, [17] write (the read of it follows)
 //   write 5    [29] new-block mode: every table lookup that hits (the client moved to another cached block) sets
 //              'trigger seen'; read 2's last block is that block (or a later one). (Until 2026-11-07 also a one-block
 //              prefetch trigger, [17:0] block, [31] armed, [30] due on reaching it; the stream firmware never armed it)
@@ -43,9 +43,10 @@
 //   read 1     rom_size
 //   read 2     {SLOTS[13:0], the last block [17:0]}
 //   read 3     the same as read 0, acknowledged once miss, trigger seen or marker is set, or a controls frame waits
-// The controls (nds_controls FW = 1, docs/space-ctl.md; its header has the registers): writes 0-1 (ctl_we0/1,
-// the data on m_wdata), read 4 (ctl_r0; it takes the frame, ctl_take), read 0 bits 21:18 ({ctl_pend, ctl_st}),
-// read 2 bits 31:18 once ready (ctl_set); ctl_pend is an event of read 3
+// The controls (nds_controls FW = 1, docs/space-ctl.md; its header has the registers): write 1 (ctl_we1, the data on
+// m_wdata), reads 4 and 5 (ctl_r0, ctl_sel the one; read 4 takes the frame, ctl_take), read 0 bits 21:20 ({ctl_pend,
+// ctl_pen}); ctl_pend is an event of read 3
+// The DS's clock (nds_rtc_fw, sw/scpu/rtc.h): write 13, its answer in read 5's [31:23]
 `default_nettype none
 module nds_cart_scpu #(
     parameter [23:0] TABLE_W = 24'h30_0000,
@@ -87,11 +88,11 @@ module nds_cart_scpu #(
     output reg [31:0] st_wait = 0,
     output wire dg_wait,
     output wire dg_cmd,
-    output wire ctl_we0, ctl_we1, ctl_take,
+    output wire ctl_we1, ctl_take, ctl_sel,
+    output wire rtc_we,                     // write 13: the DS clock's port (nds_rtc_fw; the data on m_wdata)
     input wire ctl_pend,
     input wire [31:0] ctl_r0,
-    input wire [2:0] ctl_st,
-    input wire [13:0] ctl_set
+    input wire ctl_pen
 );
     localparam integer SB = $clog2(SLOTS);
     localparam [5:0] TB = TABLE_W[23:18];
@@ -130,7 +131,7 @@ module nds_cart_scpu #(
     assign r_valid = m_rvalid && m_quad;    // (a quad is always the client's)
     assign r_data = m_rdata;
     assign sv_rdt = !io_ack ? m_rdata : db_adr[4] ? ctl_r0 : db_adr[3:2] == 2'd1 ? rom_size :
-                    db_adr[3:2] == 2'd2 ? {ready ? ctl_set : SLOTS[13:0], last_b} : status;
+                    db_adr[3:2] == 2'd2 ? {SLOTS[13:0], last_b} : status;
     // the command: length, first block, blocks in flops, the slots in an MLAB
     reg [14:0] fc_len = 0;
     reg [17:0] fc_lb = 0;
@@ -139,17 +140,20 @@ module nds_cart_scpu #(
     (* ramstyle = "MLAB, no_rw_check" *) reg [13:0] fc_slots [0:7];
     always @(posedge clk) if (io_go && db_we && db_adr[5]) fc_slots[db_adr[4:2]] <= db_dat[13:0];
     assign fc_slot = fc_slots[fc_sel];
-    assign ctl_we0 = io_go && db_we && db_adr[5:2] == 4'd0;
+    assign rtc_we = io_go && db_we && db_adr[5:2] == 4'd13;
     assign ctl_we1 = io_go && db_we && db_adr[5:2] == 4'd1;
     assign ctl_take = io_go && !db_we && db_adr[4:2] == 3'd4;
+    assign ctl_sel = db_adr[2];
 
     // ---------------- reference bits ----------------
-    reg refmem [0:SLOTS-1];
+    // one a pair of slots: 6,144 bits are one M10K, 12,288 were two. The firmware's hand looks at a pair's bit when it
+    // gets to the even slot and takes the odd one after it without a look (cache.c alloc)
+    reg refmem [0:SLOTS/2-1];
     reg ref_q = 0, ref_we = 0, ref_wd = 0;
     reg [SB-1:0] ref_waddr = 0;             // (the firmware reads and writes a bit only while the client can't)
     always @(posedge clk) begin
-        ref_q <= refmem[ref_waddr];
-        if (ref_we) refmem[ref_waddr] <= ref_wd;
+        ref_q <= refmem[ref_waddr[SB-1:1]];
+        if (ref_we) refmem[ref_waddr[SB-1:1]] <= ref_wd;
     end
 
     // ---------------- the client ----------------
@@ -165,7 +169,7 @@ module nds_cart_scpu #(
     wire [17:0] cb = qaddr[29:12];
     wire c_pend = ctl_pend && ready;         // (no controls frame before the start-up is done)
     wire event_v = miss || pf_seen || hold || c_pend;
-    wire [31:0] status = {miss, pf_seen, mk_v, mk_e, fc_busy, ref_q, last_v, hold, pf_due, pf_fly, c_pend, ctl_st, cb};
+    wire [31:0] status = {miss, pf_seen, mk_v, mk_e, fc_busy, ref_q, last_v, hold, pf_due, pf_fly, c_pend, ctl_pen, 2'b00, cb};
     function automatic [13:0] pad14(input [SB-1:0] x);
         pad14 = x;
     endfunction

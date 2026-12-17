@@ -11,7 +11,7 @@ import subprocess
 
 ROOT=Path(__file__).resolve().parents[3]
 p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)
-p.add_argument('--vendor',type=Path,default=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v'))
+p.add_argument('--vendor',type=Path,default=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v'))
 p.add_argument('--mutant',action='store_true');a=p.parse_args()
 os.setpriority(os.PRIO_PROCESS,0,10);resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)

@@ -156,6 +156,11 @@ module gpu3d_gxdiv #(
         // SMALL: the numerator stays in nfull as it was at the start, and each step brings down its bit
         // cnt - 1 (cnt counts the quotient bits still to come: from 10/16/32/64, or 64 after a restart), so
         // there is no shifting copy and the restart needs no reload. Cycle-identical, the same partial quotients.
+        // the numerator's bits above the window (10 and 16 quotient bits): a flag that restarts the first clock, as
+        // top()'s all-ones remainder did (r >= d), so the remainder's start value is the window alone
+        logic       ovf;
+        wire  [32:0] r_st = qb == 2'd0 ? {1'b0, num[41:10]} : qb == 2'd1 ? {1'b0, num[47:16]} : qb == 2'd2 ? {1'b0, num[63:32]} : 33'd0;
+        wire        ovf_st = qb == 2'd0 ? |num[63:42] : qb == 2'd1 && |num[63:48];
         wire        nmsb = EVEN ? nfull[{pr, 1'b1}] : SMALL ? nfull[cnt[5:0] - 6'd1] : n[63];
         wire [33:0] sh  = {r, nmsb};
         wire [34:0] dif = {1'b0, sh} - {3'b0, d};
@@ -170,11 +175,15 @@ module gpu3d_gxdiv #(
             end else if (start) begin
                 busy <= 1'b1; first <= qb != 2'd3;
                 d <= den; nfull <= num;
-                r <= top(num, qb); cnt_q <= bits(qb); qr <= 32'd0;
+`ifdef GXDIV_OVF_MUT
+                r <= r_st; ovf <= 1'b0; cnt_q <= bits(qb); qr <= 32'd0;   // (mutant: the overflow lost)
+`else
+                r <= SMALL ? r_st : top(num, qb); ovf <= SMALL && ovf_st; cnt_q <= bits(qb); qr <= 32'd0;
+`endif
                 if (!SMALL) n <= low(num, qb);
             end else if (busy) begin
                 first <= 1'b0;
-                if (first && r >= {1'b0, d}) begin
+                if (first && (ovf || r >= {1'b0, d})) begin
                     // the quotient has more bits than stated: all 64
                     r <= 33'd0; cnt_q <= 7'd64; qr <= 32'd0;
                     if (!SMALL) n <= nfull;
@@ -201,19 +210,27 @@ endmodule
 // The finish unit's parallel X/Y jobs use a fixed 10-bit initial quotient
 // and an already-held, even divisor. Shift both unsigned operands right
 // by one. This keeps each quotient digit, including the overflow retry.
+// q is not cleared at the start or the retry: the unit reads only its low
+// 9 bits (FX; FY 8), once the job is done, and every job shifts in at
+// least 10 fresh bits (5 pairs; the retry 32). The bits above are stale.
+// The retry's test (the quotient past 10 bits: num[30:10] >= den) comes in
+// with start (ovf) from one comparator on the caller's operands, shared by
+// its X and Y jobs (they start on different clocks), and is held to the
+// first clock, where the remainder's own comparator was.
 module gpu3d_gxdiv_xy (
     input  logic        clk,
     input  logic        rst,
     input  logic        start,
     input  logic [30:0] num,
     input  logic [23:0] den,          // stable throughout a job
+    input  logic        ovf,          // with start: {3'b0, num[30:10]} >= den
     output logic        busy,
     output logic [31:0] q
 );
     logic [31:0] numerator;
     logic [23:0] rem;
     logic [4:0]  pair_index;
-    logic        first;
+    logic        first, rs;
 
     wire [63:0] padded_num = {32'd0, numerator};
     wire [1:0] bits = padded_num[{pair_index, 1'b0} +: 2];
@@ -233,16 +250,23 @@ module gpu3d_gxdiv_xy (
             pair_index <= 5'd4;
             numerator <= {1'b0, num};
             rem <= {3'b0, num[30:10]};
-            q <= '0;
+`ifdef GXDIV_XY_RS_MUT
+            rs <= 1'b0;                       // (mutant: the retry test dropped past the caller's check)
+`else
+            rs <= ovf;
+`endif
         end else if (busy) begin
             first <= 1'b0;
-            if (first && rem >= den) begin
+            if (first && rs) begin
                 rem <= '0;
                 pair_index <= 5'd31;
-                q <= '0;
             end else begin
                 rem <= dif2[25] ? sh2[23:0] : dif2[23:0];
+`ifdef GXDIV_XY_STALE_MUT
+                if (!first) q <= {q[29:0], !dif1[25], !dif2[25]};   // (mutant: the first pair not shifted in, q[9:8] stale)
+`else
                 q <= {q[29:0], !dif1[25], !dif2[25]};
+`endif
                 pair_index <= pair_index - 5'd1;
                 if (pair_index == 5'd0) busy <= 1'b0;
             end
@@ -254,6 +278,8 @@ module gpu3d_gxdiv_xy (
     logic [23:0] start_den;
     always_ff @(posedge clk) begin
         if (start && !rst) start_den <= den;
+        if (start && !rst && ovf != ({3'b0, num[30:10]} >= den))
+            $error("gpu3d_gxdiv_xy: the retry test %0d, num %08x den %06x", ovf, num, den);
         if (busy && !rst && (den == '0 || den != start_den))
             $error("gpu3d_gxdiv_xy: invalid or changing finish divisor");
     end

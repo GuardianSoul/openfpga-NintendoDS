@@ -71,6 +71,7 @@ module nds_gpu3d
     parameter bit VREG = 0,     // gpu3d_raster VREG: the edge unit's vertex RAM output registered (timing only)
     parameter bit DSHARE = 0,   // gpu3d_raster DSHARE: one divider for the edge unit and the AA coverage start
     parameter bit LB2 = 0,      // gpu3d_raster LB2: line buffers as two RAMs per layer (2:1 read muxes)
+    parameter int LB1 = 0,      // gpu3d_raster LB1: the top line buffer as one RAM, one read a clock (1: 1024 deep; 2: 40 bits a slot + the rest, one M10K fewer)
     parameter bit EDEPTH = 0,   // gpu3d_raster EDEPTH: early depth (2 M10K)
     parameter bit LOV = 0,      // gpu3d_raster LOV: the next line starts while this one's pixels drain
     parameter bit EDIV4 = 0,    // gpu3d_raster EDIV4: the edge's perspective divider four bits a clock
@@ -115,8 +116,10 @@ module nds_gpu3d
     parameter bit GX_SPLEAN = 1'b0, // gpu3d_gxfront SP_LEAN (with GX_SPILL)
     parameter bit GX_GATH16 = 1'b0, // gpu3d_gxfront GATH16: the spill's gather 16 entries deep
     parameter bit GX_FFVTX = 1'b0,  // gpu3d_geom FF_VTX: vertex commands decoded in hardware (with GX_FF; docs/gx-speed-study.md C1)
+    parameter int GX_EAW = 9,       // gpu3d_geom EAW: the GX entry RAM's address bits (11: 2,048 entries, the Burnout dev card)
     parameter bit GX_TC1 = 1'b0,    // gpu3d_geom FF_TC1: TEXCOORD texture mode 1 on the vector MAC lanes (with GX_FF; docs/gx-speed-study.md C2)
     parameter bit GX_RF_PUMP = 1'b0,   // GX register file with related 2x write phase
+    parameter bit GX_RF_W2 = 1'b0,     // gpu3d_geom RF_W2: with GX_RF_PUMP and GX_SPLIT, the front's vertex words on a second write
     parameter bit GX_FUSD = 1'b0,   // gpu3d_geom FU_SHDIV: with GX_PAR 3, the finish unit's divisions on the engine's divider (docs/gx-speed-study.md §10)
     parameter bit GX_FUZS = 1'b0,   // gpu3d_geom FU_ZSH: with GX_PAR 3 and not GX_FUSD, the finish unit's Z on the engine's divider, X and Y on two own
     parameter bit GX_FUBG = 1'b0,   // gpu3d_geom FU_BG: with GX_PAR 3, the finish unit's phase 1 (header and beats) in the background
@@ -402,7 +405,7 @@ module nds_gpu3d
     logic [23:0] q_waddr, q_raddr;
     logic [31:0] q_wdata;
     // the divider on clk_2x where clk_2x runs (PUMP)
-    gpu3d_geom #(.GAT_FE((RAM_MOVE & 4) != 0), .USORT(GX_USORT), .LUNIT(GX_LUNIT), .VFIN(GX_VFIN), .FF(GX_FF), .FF_VTX(GX_FFVTX), .FF_TC1(GX_TC1), .FU_SHDIV(GX_FUSD), .FU_ZSH(GX_FUZS), .FU_BG(GX_FUBG), .MS(GX_MS), .SPLIT(GX_SPLIT), .GX_PAR(GX_PAR), .GX_PRE(1'b1), .DIV_P2X(1'b0), .SPILL(GX_SPILL), .SP_LEAN(GX_SPLEAN), .GATH16(GX_GATH16), .SP_AW(GX_SPAW), .ENG_TM10K(GX_ENGM10K), .RF_PUMP(GX_RF_PUMP)) u_geom (
+    gpu3d_geom #(.EAW(GX_EAW), .GAT_FE((RAM_MOVE & 4) != 0), .USORT(GX_USORT), .LUNIT(GX_LUNIT), .VFIN(GX_VFIN), .FF(GX_FF), .FF_VTX(GX_FFVTX), .FF_TC1(GX_TC1), .FU_SHDIV(GX_FUSD), .FU_ZSH(GX_FUZS), .FU_BG(GX_FUBG), .MS(GX_MS), .SPLIT(GX_SPLIT), .GX_PAR(GX_PAR), .GX_PRE(1'b1), .DIV_P2X(1'b0), .SPILL(GX_SPILL), .SP_LEAN(GX_SPLEAN), .GATH16(GX_GATH16), .SP_AW(GX_SPAW), .ENG_TM10K(GX_ENGM10K), .RF_PUMP(GX_RF_PUMP), .RF_W2(GX_RF_W2)) u_geom (
         .clk, .clk_2x, .rst, .tick, .geom_en, .vblank,
         .io_req(g_req), .io_we(g_we), .io_be(g_be), .io_addr(g_addr), .io_wdata(g_wdata), .io_wpre(g_wpre),
         .io_rdata(g_rdata), .io_ack(g_ack), .io_wait(g_wait),
@@ -624,9 +627,11 @@ module nds_gpu3d
 `endif
     assign r_ps_valid = ps_valid && stall_en;
     assign ps_ready   = r_ps_ready && stall_en;
+    // three line-buffer slots; with edge marking only as gpu3d_raster's EDL (the lean final pass)
+    localparam bit TR3L = TR3 && !LB2 && (!FEAT_EDGE || (LB1 != 0 && !FEAT_LOWER && !FEAT_AA));
     // AREA=0: full rate; the half-rate option measured no area gain (#187)
     gpu3d_raster #(.QFE((RAM_MOVE & 8) != 0), .AREA(0), .TXD(TXD), .PXD(PXD), .FPSKIP(FPSKIP), .LLR(LLR), .TRU(TRU), .TRUL(TRUL), .FPCLR(FPCLR), .NXB(NXB), .VREG(VREG), .DSHARE(DSHARE), .LB2(LB2), .EDEPTH(EDEPTH), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .SPO(SPO), .SPO_SL(SPO_SL), .SPOG(SPOG), .SPOG_N(SPOG_N), .FEAT_AA(FEAT_AA), .FEAT_FOG(FEAT_FOG), .FEAT_ATEST(FEAT_ATEST), .FEAT_TOON(FEAT_TOON),
-                   .FEAT_EDGE(FEAT_EDGE), .FEAT_SHADOW(FEAT_SHADOW), .FEAT_LOWER(FEAT_LOWER), .TR3(TR3 && !FEAT_EDGE && !LB2), .VYS_M10K(VYS_M10K),
+                   .FEAT_EDGE(FEAT_EDGE), .FEAT_SHADOW(FEAT_SHADOW), .FEAT_LOWER(FEAT_LOWER), .TR3(TR3L), .LB1(LB1), .VYS_M10K(VYS_M10K),
                    .EDGE_W_PACK(EXT_STORE != 0 && GX_FF && GX_VFIN == 2)) u_raster (
         .clk, .rst(rst || r_abort),
         .dispcnt(r_dispcnt), .alpharef(r_alpharef), .clear_attr1(r_clear_attr1), .clear_depth(r_clear_depth),
@@ -668,7 +673,18 @@ module nds_gpu3d
     logic [1:0] t_beat;
     wire  t_pick = tc_req ? 1'b0 : 1'b1;
     wire  t_last = t_rvalid && t_beat == 2'd3;
+`ifdef G3D_TLAT
+    // G3D_TLAT (simulation only, +tlat=N): each texture / palette block request waits N clocks before the VRAM port sees
+    // it (adds N to every block's latency). Car select's edge is +2 (docs/results/texpath-design-20261121): the gate's
+    // texture-heavy scenes also run at +tlat=2 (scenes.py --gate-tlat2), the Pocket's measured workload gap
+    int tl_n = 0, tl_c = 0;
+    initial void'($value$plusargs("tlat=%d", tl_n));
+    initial $display("G3D_TLAT: +%0d clocks a texture block", tl_n);
+    always_ff @(posedge clk) if (rst || t_ack || !(tc_req || pc_req)) tl_c <= 0; else if (t_n < 4'(TNF) && tl_c < tl_n) tl_c <= tl_c + 1;
+    assign t_req  = (t_n < 4'(TNF)) && (tc_req || pc_req) && tl_c >= tl_n;
+`else
     assign t_req  = (t_n < 4'(TNF)) && (tc_req || pc_req);
+`endif
     assign t_blk  = t_pick ? {SP_TPAL, 1'b0, pc_blk} : {SP_TEX, 1'b0, tc_blk};
     assign tc_ack = t_ack && !t_pick;
     assign pc_ack = t_ack && t_pick;
@@ -724,7 +740,7 @@ module nds_gpu3d
         end
 `endif
     generate if (RING) begin : g_ring
-        nds_g3d_ring #(.YLAG(YLIM2 ? 2 : 0), .LLR(LLR), .COPY_SHARE(1'b1), .RING3(RING3), .RPRI(RPRI), .WYLD(WYLD), .NX2(NX2), .RH_AT(RH_AT), .TR3(TR3 && !FEAT_EDGE && !LB2), .LEAD(RLEAD)) u_ringx (.rg_hurry, .clk, .rst, .frame_go, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata(ring_q),
+        nds_g3d_ring #(.YLAG(YLIM2 ? 2 : 0), .LLR(LLR), .COPY_SHARE(1'b1), .RING3(RING3), .RPRI(RPRI), .WYLD(WYLD), .NX2(NX2), .RH_AT(RH_AT), .TR3(TR3L), .LEAD(RLEAD)) u_ringx (.rg_hurry, .clk, .rst, .frame_go, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata(ring_q),
             .y_lim(y_lim_rg), .px_valid, .px_x, .px_y, .px_color,
             .rg_wreq(q_wreq), .rg_waddr(q_waddr), .rg_wdata(q_wdata), .rg_wack(q_wack), .rg_rreq(q_rreq), .rg_raddr(q_raddr),
             .rg_rack(q_rack), .rg_rvalid(q_rvalid), .rg_rdata, .rg_wdrained,

@@ -559,8 +559,12 @@ class Prog:
               "endmodule"]
         # the engine's dx width (gpu3d_gxeng DX_W) must be this image's
         eng = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../rtl/gpu3d/gpu3d_gxeng.sv")
-        if f"localparam int DX_W = {DW};" not in open(eng).read():
-            raise ValueError(f"gpu3d_gxeng DX_W must be {DW} (the dictionaries' index bits)")
+        # (an image with its own width, DXW_<suffix> (D5: up3m), else DXW_DEF, the other images')
+        et = open(eng).read()
+        kw = "DXW_" + module.replace("gpu3d_gxrom_", "").upper()
+        kw = kw if f"localparam int {kw} =" in et else "DXW_DEF"
+        if f"localparam int {kw} = {DW};" not in et:
+            raise ValueError(f"gpu3d_gxeng {kw} must be {DW} (the dictionaries' index bits)")
         return L
 
     def emit(self, path, depth=1024, module="gpu3d_gxrom", dict_pcs=None, dict_groups=None, index_shifts=False):

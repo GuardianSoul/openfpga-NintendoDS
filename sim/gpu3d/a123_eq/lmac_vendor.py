@@ -6,7 +6,7 @@ import re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 TOOLS = Path.home()/'Git/openfpga-PlayStation/build/tools'
-vendor = TOOLS/'quartus-lite/25.1/quartus/eda/sim_lib/altera_lnsim.sv'
+vendor = Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_lnsim.sv')
 iverilog = TOOLS/'oss-cad-suite/bin/iverilog'; vvp = iverilog.with_name('vvp')
 out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 text = vendor.read_text(); mods = []

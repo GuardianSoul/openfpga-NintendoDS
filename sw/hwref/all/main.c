@@ -24,6 +24,8 @@ int hwref_main_vramcnt(void);
 int hwref_main_gxburst(void);
 int hwref_main_sndq(void);
 int hwref_main_late3d(void);
+int hwref_main_busload(void);
+int hwref_main_stress3d(void);
 int hwref_main_tmcnt(void);
 int hwref_main_wbuf(void);
 int hwref_main_cacheorg(void);
@@ -32,6 +34,8 @@ int hwref_main_dmaslip(void);
 int hwref_main_gxlatency(void);
 int hwref_main_rdtimeline(void);
 int hwref_main_gxtest(void);
+int hwref_main_gxread(void);
+int hwref_main_scaledoff(void);
 
 // secs: expected time on the DS, shown in the menu; new_secs in "new only".
 // first: runs before the others (a step that can't hang, ahead of riskier ones).
@@ -41,6 +45,8 @@ static const struct { const char* name; int (*fn)(void); int secs, new_secs; boo
 	{ "gxlatency_v4", hwref_main_gxlatency, 180, 180, false },
 	{ "rdtimeline_v1", hwref_main_rdtimeline, 3, 3, true },
 	{ "gxtest_v1", hwref_main_gxtest, 15, 15, false },
+	{ "gxread_v1", hwref_main_gxread, 25, 25, false },
+	{ "scaledoff_v1", hwref_main_scaledoff, 3, 3, true },   // fixed ALU/DTCM-load code only: cannot hang
 #else
 	{ "memtime", hwref_main_memtime, 2 },
 	{ "gxtime",  hwref_main_gxtime, 15 },
@@ -68,6 +74,8 @@ static const struct { const char* name; int (*fn)(void); int secs, new_secs; boo
 	{ "dmaslip", hwref_main_dmaslip, 6 },
 	// openq writes CP15 and the abort vector: last
 	{ "openq",   hwref_main_openq, 1 },
+	{ "busload", hwref_main_busload, 4 },   // bus contention (the maintainer 2026-11-27, PSX LOADMIX)
+	{ "stress3d", hwref_main_stress3d, 10 },   // 3D worst cases (the maintainer 2026-11-27)
 #endif
 };
 
@@ -87,7 +95,7 @@ static void log_line(const char* s)
 // The steps not yet run on the DS (the menu's default): update with each
 // staged batch. Bit i = s_steps[i].
 #ifdef HWREF_SPEED_TRIP
-#define NEW_STEPS (1u << 3) // only gxtest v1 (BOX/POS/VEC_TEST and NORMAL-pipeline costs); steps 0-2 ran in run 44
+#define NEW_STEPS (1u << 4 | 1u << 5) // gxread v1 (result-register reads while the engine is busy) and scaledoff v1 (ARM9 scaled register offsets written right before); gxtest v1 ran 2026-11-07, steps 0-2 in run 44
 #else
 #define NEW_STEPS (1u << 19)   // legacy menu; never shipped for the speed trip
 #endif

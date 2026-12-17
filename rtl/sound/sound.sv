@@ -233,11 +233,11 @@ module sound #(
     assign e_fmt = e4 ? {1'b0, !ccnt[3]} : f_fmt;
     assign e_rep = e4 ? 2'b01 : f_rep;
 
-    // Multipliers: vp = volume x pan (mix steps 0 and 2, its own DSP
-    // half), and the shared one for sample x vp (steps 1 and 3) and the
-    // master volume (S_OUT); both registered.
+    // One multiplier, registered: vp = volume x pan in mix steps 0 and 2, sample x vp in steps 1 and 3 (vp is the
+    // product of the step before, still in mul_p), and the master volume in S_OUT. The mixer reads sample x vp at
+    // steps 2 and 4 (contrib), so steps 0 and 2 had the multiplier free: vp no longer has its own DSP multiplier
     logic        [7:0]  vp_b;
-    (* multstyle = "dsp" *) logic [19:0] vp;
+    logic        [19:0] vp;
     logic signed [27:0] mul_a;
     logic signed [19:0] mul_b;
     logic signed [47:0] mul_p;
@@ -787,12 +787,17 @@ module sound #(
     end
 
     assign vp_b = cnt[1] ? pan8 : 8'd128 - pan8;   // step 0: 128 - pan, step 2: pan
-    always_ff @(posedge clk) if (ce) vp <= vs * vp_b;
+`ifdef SND_VPM_MUT
+    assign vp = mul_p[20:1];                         // (mutant: the product's bits one off)
+`else
+    assign vp = mul_p[19:0];                         // vs x vp_b from the step before (< 2^19: vs <= 2048, vp_b <= 128)
+`endif
     always_comb begin
         mul_a = '0; mul_b = '0;
         case (st)
             // vs*(128-pan), cs*that, vs*pan, cs*that; products one cycle later
-            S_MIX: begin mul_a = {{12{f_cs[15]}}, f_cs}; mul_b = vp; end
+            S_MIX: if (!cnt[0]) begin mul_a = {16'd0, vs}; mul_b = {12'd0, vp_b}; end      // steps 0, 2 (and 4): vp
+                   else begin mul_a = {{12{f_cs[15]}}, f_cs}; mul_b = vp; end                 // steps 1, 3: cs x vp
             S_OUT: begin
                 mul_a = cap_acc;                // left in step 0, right in step 1
                 mul_b = {12'b0, (soundcnt[6:0] == 7'd127) ? 8'd128 : {1'b0, soundcnt[6:0]}};

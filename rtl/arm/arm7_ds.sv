@@ -62,7 +62,8 @@ module arm7_ds import arm_pkg::*; #(
   logic        halted;
   logic        d_v, e_v;
   logic [31:0] d_ins, ins;                 // ARM encoding (Thumb expanded; a Thumb branch has its offset in [21:0])
-  logic [2:0]  d_tk, tk;                   // Thumb branch kind
+  logic [2:0]  d_tk;                       // Thumb branch kind
+  logic        tk0;                        // E's kind, bit 0: at K_TBL (kinds BL1 = 2, BL2 = 3 only) 0 is BL1, 1 BL2
   logic        d_pcal, tpcal;              // Thumb: r15 reads as (PC+4) & ~3
   logic [3:0]  k;                          // E's kind
   logic        e_mem, e_blk, e_mul, e_mull, e_swp, e_sr, e_rs0, b_usr;
@@ -74,7 +75,7 @@ module arm7_ds import arm_pkg::*; #(
   logic [31:0] addr;                       // memory address / block cursor
   logic [15:0] rl;                         // block: registers left
   logic        first;
-  logic [2:0]  wcnt;                       // multiply: wait cycles left
+  logic [1:0]  wcnt;                       // multiply: wait cycles left (mwait - 1: 0..3, ES_WAIT only for mwait 1..4)
   logic        mc;                         // long multiply: the low word's carry
   logic [63:0] prod_q;
   logic [31:0] rf_wd;                      // the last result, for Z
@@ -152,7 +153,7 @@ module arm7_ds import arm_pkg::*; #(
   wire [3:0] rn = ins[19:16], rd = ins[15:12], rs = ins[11:8], rm = ins[3:0];
   wire       is_load = ins[20];
   wire       e_ok    = cond_pass(ins[31:28], nzcv);            // (E's first cycle; a later one has passed)
-  wire       e_bimm  = k == K_B || k == K_TB || (k == K_TBL && tk == TK_BL1);
+  wire       e_bimm  = k == K_B || k == K_TB || (k == K_TBL && !tk0);
   wire       alu_wr  = (ins[24:23] != 2'b10);                   // not TST TEQ CMP CMN
 
   // block transfer
@@ -435,11 +436,11 @@ module arm7_ds import arm_pkg::*; #(
   wire        dp_pc   = e_end && k == K_DP && rd == 4'hF && alu_wr;      // MOV pc, ... / ADD pc, ...: a branch
   wire        psr_rt  = e_end && k == K_DP && rd == 4'hF && ins[20] && has_spsr;  // MOVS pc, ...; "TSTP": CPSR <= SPSR
   wire        msr     = (e_pass && k == K_MSR) || (e_end && k == K_DP && rd == 4'hF && ins[20] && !alu_wr);   // (also "TSTP") refetch the rest
-  wire        brt     = dp_pc || (e_pass && (k == K_B || k == K_TB || k == K_BX || (k == K_TBL && tk == TK_BL2)));
+  wire        brt     = dp_pc || (e_pass && (k == K_B || k == K_TB || k == K_BX || (k == K_TBL && tk0)));
   wire        exc     = e_pass && (k == K_SWI || k == K_UND);
   wire        irq_f   = fiq && !cpsr[6];
   wire        irq_take = irq_f || (irq && !cpsr[7]);
-  wire        link    = e_pass && ((k == K_B && ins[24]) || (k == K_TBL && tk == TK_BL2));
+  wire        link    = e_pass && ((k == K_B && ins[24]) || (k == K_TBL && tk0));
   wire        ld_pc_a = es == ES_MEM && d_ok && (e_ldpc || (e_blk && is_load && br == 4'hF));   // the loaded word is the target
   wire        w_t15   = es == ES_0 && (e_sr || ((e_mem || e_blk) && !is_load));    // PC + 12 to index 15
 
@@ -557,12 +558,12 @@ module arm7_ds import arm_pkg::*; #(
             if (e_blk) first <= 1'b1;
             if (e_sr) es <= ES_LAST;
             else if (e_mul || e_mull) begin
-              wcnt <= mwait - 3'd1;
+              wcnt <= 2'(mwait - 3'd1);
               es <= mwait != 3'd0 ? ES_WAIT : e_mull ? ES_LO : ES_LAST;
             end else es <= (e_blk && ins[24] == ins[23]) ? ES_BLK0 : ES_MEM;
           end
           ES_BLK0: es <= ES_MEM;
-          ES_WAIT: if (wcnt == 3'd0) es <= e_mull ? ES_LO : ES_LAST; else wcnt <= wcnt - 3'd1;
+          ES_WAIT: if (wcnt == 2'd0) es <= e_mull ? ES_LO : ES_LAST; else wcnt <= wcnt - 2'd1;
           ES_LO: begin mc <= s33[32]; z_lo <= ins[20]; es <= ES_LAST; end
           ES_MEM: if (d_ok) begin
             if (e_blk) begin
@@ -598,7 +599,7 @@ module arm7_ds import arm_pkg::*; #(
         end else begin
           // D -> E, F -> D
           e_v <= d_v;
-          ins <= d_ins; k <= dk; tk <= d_tk; tpcal <= d_pcal; {s_imm_q, s_pass_q, iv_q} <= kctl(dk, d_ins);
+          ins <= d_ins; k <= dk; tk0 <= d_tk[0]; tpcal <= d_pcal; {s_imm_q, s_pass_q, iv_q} <= kctl(dk, d_ins);
           e_mem <= dk == K_SDT || dk == K_HW; e_blk <= dk == K_BLK; e_mul <= dk == K_MUL; e_mull <= dk == K_MULL;
           e_swp <= dk == K_SWP; e_sr <= dk == K_DP && !d_ins[25] && d_ins[4];   // shift by register: Rs first
           e_irot <= (dk == K_DP || dk == K_MSR) && d_ins[25];

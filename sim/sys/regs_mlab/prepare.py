@@ -64,5 +64,5 @@ extra=r'''
     if(!top->arb_stalls||!top->collisions||!top->dma_loads||top->imports!=1)exit(93);
 '''
 cpp=cpp.replace('    if (unit_count) printf(',extra+'\n    if (unit_count) printf(');(D/'tb_sys.cpp').write_text(cpp)
-vendor=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v');shutil.copy2(vendor,D/'altera_mf.v')
+vendor=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v');shutil.copy2(vendor,D/'altera_mf.v')
 m={'baseline':BASE,'source_parent':subprocess.check_output(['git','rev-parse','HEAD'],cwd=R,text=True).strip(),'cap_bytes':150*1024*1024,'free_floor':1024*1024*1024,'sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest()for p in D.iterdir()if p.is_file()and p.name!='input.json'}};(D/'input.json').write_text(json.dumps(m,indent=2)+'\n');print('PREPARED',D)

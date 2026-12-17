@@ -2,9 +2,13 @@
 // own firmware memory port (same contents, random latency up to LAT clocks), each byte waited for on
 // both. Every read of SPIDATA and SPICNT with busy low must agree, and the transfer's busy time must be
 // the same while the new one's firmware fetch is inside it (LAT < 64). The reference runs with the
-// calibration the boot program now writes: k = 16.0 (0x1000), o = 8, the new raw = pixel * 16 + 8.
-// Touch samples are taken with the pen and cursor held; `move` steps them between transfers.
-module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter int LAT = 40);
+// calibration given to both: random per command (KO=1, k 0..0x3FFF and o -8192..8191, the new one's
+// whole range, so the clamps are reached), or fixed at k = 16.0 (0x1000), o = 8 (KO=0). Touch samples are taken with the pen,
+// cursor and calibration held; they change only between transfers.
+// HALF (the 128 KiB firmware mirror, nds_spi fw_half): the new one reads a 128 KiB image (words past 0x20000 read
+// FFFFFFFF, nothing loaded there) with fw_half set; the reference, without the mirror, reads that image repeated over
+// the 256 KiB, as a DSi/3DS's DS-mode flash answers. Every 16th flash command reads at 0x3FE00 (the user settings).
+module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter int LAT = 40, parameter int KO = 1, parameter int HALF = 0);
     logic clk = 1'b0;
     always #5 clk = !clk;
     logic rst = 1'b1, tick = 1'b0;
@@ -18,11 +22,13 @@ module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter
     logic [31:0] fd_a = 32'd0, fd_b = 32'd0;
     logic pen = 1'b0;
     logic [7:0] tx = 8'd0, ty = 8'd0;
+    logic [15:0] kx = 16'h1000, ky = 16'h1000, ox = 16'd8, oy = 16'd8;
     nds_spi_ref u_ref (.clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd_a), .irq(irq_a), .pwr_off(off_a),
         .fw_req(freq_a), .fw_addr(fa_a), .fw_ack(fack_a), .fw_rdata(fd_a), .pen, .tx, .ty,
-        .kx(16'h1000), .ky(16'h1000), .ox(16'd8), .oy(16'd8), .pen_down(pd_a));
+        .kx, .ky, .ox, .oy, .pen_down(pd_a));
     nds_spi u_new (.clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd_b), .irq(irq_b), .pwr_off(off_b),
-        .fw_req(freq_b), .fw_addr(fa_b), .fw_ack(fack_b), .fw_rdata(fd_b), .pen, .tx, .ty, .pen_down(pd_b));
+        .fw_req(freq_b), .fw_addr(fa_b), .fw_half(HALF != 0), .fw_ack(fack_b), .fw_rdata(fd_b), .pen, .tx, .ty,
+        .kx(kx[13:0]), .ky(ky[13:0]), .ox(ox[13:0]), .oy(oy[13:0]), .pen_down(pd_b));
     function automatic logic [31:0] fw_word(input logic [17:2] a);
         return {a, a[7:0], 8'h5A} ^ ({a, a} * 32'h9E3779B1);
     endfunction
@@ -36,10 +42,10 @@ module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter
     always_ff @(posedge clk) begin
         fack_a <= 1'b0; fack_b <= 1'b0;
         if (freq_a && !fack_a) begin
-            if (la == 0) begin fack_a <= 1'b1; fd_a <= fw_word(fa_a); la <= int'(rnd() % LAT); end else la <= la - 1;
+            if (la == 0) begin fack_a <= 1'b1; fd_a <= HALF != 0 ? fw_word({1'b0, fa_a[16:2]}) : fw_word(fa_a); la <= int'(rnd() % LAT); end else la <= la - 1;
         end
         if (freq_b && !fack_b) begin
-            if (lb == 0) begin fack_b <= 1'b1; fd_b <= fw_word(fa_b); lb <= int'(rnd() % LAT); end else lb <= lb - 1;
+            if (lb == 0) begin fack_b <= 1'b1; fd_b <= HALF != 0 && fa_b[17] ? 32'hFFFF_FFFF : fw_word(fa_b); lb <= int'(rnd() % LAT); end else lb <= lb - 1;
         end
     end
     // tick every second clock, as the DS bus
@@ -53,6 +59,7 @@ module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter
     logic was_diff = 1'b0;
     function automatic void pick();
         int k = int'(rnd() % 8), a = int'(rnd() % 262144);
+        if (rnd() % 16 == 0) begin a = 32'h3FE00 + int'(rnd() % 256); k = 0; end
         cdev = rnd() % 8 < 6 ? 2'd1 : 2'(rnd() % 3);
         seqn = 1;
         if (cdev == 2'd1) begin
@@ -88,6 +95,10 @@ module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter
                     pick();
                     baud = 2'(rnd() % 2);
                     pen <= rnd() % 4 != 0; tx <= 8'(rnd()); ty <= 8'(rnd() % 192);
+                    if (KO != 0) begin
+                        kx <= 16'(rnd() % 16384); ky <= 16'(rnd() % 16384);
+                        ox <= 16'(int'(rnd() % 16384) - 8192); oy <= 16'(int'(rnd() % 16384) - 8192);
+                    end
                     wt = 3;
                 end else begin
                     logic [7:0] b;

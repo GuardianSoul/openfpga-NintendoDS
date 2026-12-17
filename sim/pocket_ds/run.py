@@ -26,13 +26,13 @@ RTL = ['arm/arm_pkg.sv', 'arm/arm_regfile.sv', 'arm/arm_mul.sv', 'arm/arm_thumb.
        'gpu2d/gpu2d_obj.sv', 'gpu2d/gpu2d.sv', 'sound/sound_ram.sv', 'sound/sound.sv',
        'ds/nds_ram.sv', 'ds/nds_lcache.sv', 'ds/nds_arm7_port.sv', 'ds/nds_arm7_port_min.sv', 'ds/nds_fabric.sv', 'ds/nds_vram.sv', 'ds/nds_io.sv', 'ds/nds_disp_refs.sv', 'ds/nds_disp.sv',
        'gpu3d/gpu3d_pkg.sv', 'gpu3d/gpu3d_div4.sv', 'gpu3d/gpu3d_ram.sv', 'gpu3d/gpu3d_edge.sv', 'gpu3d/gpu3d_front.sv', 'gpu3d/gpu3d_fpass.sv', 'gpu3d/gpu3d_raster.sv',
-       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
-       'ds/nds_cart.sv', 'ds/nds_spi.sv', 'ds/nds_rtc.sv', 'ds/nds_wifi.sv', 'ds/nds_wifi_mc.sv', 'ds/nds_top.sv',
+       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxrom_up3mc.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
+       'ds/nds_cart.sv', 'ds/nds_spi.sv', 'ds/nds_rtc.sv', 'ds/nds_rtc_fw.sv', 'ds/nds_wifi.sv', 'ds/nds_wifi_mc.sv', 'ds/nds_top.sv',
        'pocket/nds_sig.sv', 'pocket/nds_cdc.sv', 'pocket/nds_sdram_mc.sv', 'pocket/nds_sdram_bus.sv', 'pocket/nds_apf_host.sv', 'pocket/nds_save_read.sv',
        'pocket/nds_cart_cache.sv', 'pocket/nds_cart_scpu.sv', 'pocket/nds_bport_share.sv', 'pocket/nds_diag.sv', 'pocket/nds_diag_lat.sv', 'pocket/nds_diag_xmem.sv', 'pocket/nds_bus_tests.sv', 'pocket/nds_log.sv', 'pocket/psx_pocket_pad_combo.sv',
-       'pocket/nds_controls.sv', 'pocket/nds_x2b.sv', 'pocket/nds_psram.sv', 'pocket/nds_video.sv', 'pocket/nds_audio_interp.sv', 'pocket/nds_sram.sv', 'pocket/core_top_ds.sv',
+       'pocket/nds_controls.sv', 'pocket/nds_x2b.sv', 'pocket/nds_psram.sv', 'pocket/nds_psb.sv', 'pocket/nds_video.sv', 'pocket/nds_audio_interp.sv', 'pocket/nds_sram.sv', 'pocket/core_top_ds.sv',
        'mem/psx_sdram_ctrl.sv', 'mem/psx_psram_pair.sv', 'mem/psx_pq_psram.sv',
-       'apf/core_bridge_cmd_lean.v', 'apf/common.v', 'apf/sound_i2s.sv'] + \
+       'apf/nds_dt_sdp.sv', 'apf/core_bridge_cmd_lean.v', 'apf/common.v', 'apf/sound_i2s.sv'] + \
     ['serv/' + f + '.v' for f in ('serv_aligner serv_alu serv_bufreg2 serv_bufreg serv_compdec serv_csr serv_ctrl serv_debug '
                                   'serv_decode serv_immdec serv_mem_if serv_rf_if serv_rf_ram_if serv_rf_ram serv_rf_top serv_state serv_top').split()]
 SIM = ['sim/probe/mf_datatable_model.sv', 'sim/phase1/sim_prims.sv', 'sim/pocket_ds/sim_prims_ds.sv',
@@ -120,6 +120,7 @@ def main():
     ap.add_argument('--sav-out', help='at the end, quit as the Pocket does and write the exported save here')
     ap.add_argument('--diag-out', help='DIAG=1 builds: at the end, read the NDSDiag log (slot 11) as the Pocket does into this .ndg')
     ap.add_argument('--diag-words', type=int, help='... only its first N words')
+    ap.add_argument('--diag-in', help='slot 11\'s file, loaded at the start as the Pocket does (the PSRAM probe card, PSB=1)')
     ap.add_argument('--wwatch', help='hex byte address: log main-RAM writes to its 64-byte window')
     ap.add_argument('--core-param', action='append', default=[], metavar='NAME=V',
                     help='a core_top_ds parameter for this build (e.g. --core-param RING=1); repeatable, own obj directory')
@@ -165,13 +166,16 @@ def main():
     boot = (ROOT / 'sw/boot/bootrom.bin').read_bytes()
     scpu = (ROOT / 'sw/scpu/cache.bin').read_bytes()
     # the boot ROM slot (ID 12, nds_boot.bin as tools/ds/package.py: the boot ROM, then SERV's firmware)
-    write_hex(out / 'boot.hex', boot + bytes(8192 - len(boot)) + scpu + bytes(4096 - len(scpu)))
+    write_hex(out / 'boot.hex', boot + bytes(8192 - len(boot)) + scpu + bytes(8192 - len(scpu)))
     plus = [f'+rom={out / "rom.hex"}', f'+romsize={len(rom)}', f'+bios9={out / "bios9.hex"}',
             f'+bios7={out / "bios7.hex"}', f'+fw={out / "firmware.hex"}', f'+boot={out / "boot.hex"}',
             f'+fwsize={(rd / "firmware.bin").stat().st_size}', f'+frames={a.frames}']
     if a.sav:
         write_hex(out / 'sav.hex', Path(a.sav).read_bytes())
         plus += [f'+sav={out / "sav.hex"}', f'+savsize={Path(a.sav).stat().st_size}']
+    if a.diag_in:
+        write_hex(out / 'diagin.hex', Path(a.diag_in).read_bytes())
+        plus += [f'+diagin={out / "diagin.hex"}', f'+diaginsize={Path(a.diag_in).stat().st_size}']
     if a.diag_out:
         plus.append(f'+diagout={Path(a.diag_out).resolve()}')
         if a.diag_words:

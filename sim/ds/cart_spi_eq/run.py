@@ -20,12 +20,12 @@ ap.add_argument('--out', default=str(ROOT / 'build/cart_spi_eq'))
 a = ap.parse_args()
 out = Path(a.out).resolve(); out.mkdir(parents=True, exist_ok=True)
 ref = subprocess.run(['git', '-C', str(ROOT), 'show', f'{a.ref}:rtl/ds/nds_cart.sv'], capture_output=True, text=True, check=True).stdout
-(out / 'nds_cart_ref.sv').write_text(ref.replace('module nds_cart (', 'module nds_cart_ref (', 1))
+(out / 'nds_cart_ref.sv').write_text(__import__('re').sub(r'\bmodule nds_cart\b', 'module nds_cart_ref', ref, count=1))
 dut = Path(a.mutant) if a.mutant else ROOT / 'rtl/ds/nds_cart.sv'
 vl = os.environ.get('VERILATOR', str(ROOT / 'tools/verilator-locked'))
 r = subprocess.run([vl, '--binary', '-j', '8', '-Wno-fatal', '-Wno-lint', '-Wno-style', '--top-module', 'tb_cart_spi_eq',
                     '--Mdir', str(out / 'obj'), str(HERE / 'tb_cart_spi_eq.sv'), str(out / 'nds_cart_ref.sv'), str(dut),
-                    str(ROOT / 'rtl/ds/nds_dsp_add.sv')], capture_output=True, text=True)
+                    str(ROOT / 'rtl/ds/nds_dsp_add.sv'), str(ROOT / 'rtl/gpu3d/gpu3d_ram.sv')], capture_output=True, text=True)
 if r.returncode:
     sys.exit(r.stdout[-3000:] + r.stderr[-3000:])
 

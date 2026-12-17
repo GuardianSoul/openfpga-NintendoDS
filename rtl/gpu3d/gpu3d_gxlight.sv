@@ -40,7 +40,10 @@ module gpu3d_gxlight #(
     // LT_ONE (with LT_M10K): the three tables in one 256 x 23 M10K (1 block for 3): the schedule reads at most one of
     // them a cycle (S_NT: VEC; S_LT: the light table, but SHIN at t11), each consumed the next cycle (s2), so one
     // read port serves all three: SHIN at 0..127, the light table at 128..191, VEC at 192..207
-    parameter bit LT_ONE = 1
+    parameter bit LT_ONE = 1,
+    // P2 (gpu3d_gxeng RF_W2's LU2): the CURCOL writes go on the register file's second write, which nothing else
+    // takes while the unit is in S_FIN: one a cycle, without waiting for a cycle without we
+    parameter bit P2 = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -48,13 +51,14 @@ module gpu3d_gxlight #(
     input  logic [10:0] wa,
     input  logic [31:0] wd,
     input  logic        start,             // a NORMAL entry popped
+    input  logic        quiet,             // ... with no register-file write to the copies in flight: no S_DLY
     input  logic [29:0] nrm,               // its parameter
     input  logic        hold,              // a speculative start not yet confirmed: no CURCOL writes
     input  logic        abort,             // drop a speculative start (nothing written)
     output logic        busy,
     output logic        fin,               // S_FIN: its CURCOL writes are due (the split's front yields the write slot)
     output logic [29:0] nr,                // the normal it works on (taken at start)
-    output logic        cw,                // a CURCOL write, done in a cycle without we
+    output logic        cw,                // a CURCOL write, done in a cycle without we (P2: in any cycle)
     output logic [10:0] cwa,
     output logic [31:0] cwd
 );
@@ -175,7 +179,9 @@ module gpu3d_gxlight #(
         if (rst || abort) begin
             st <= S_IDLE; cnt <= 4'd0;
         end else case (st)
-            S_IDLE: if (start) begin st <= S_DLY; cnt <= 4'd0; nr <= nrm; rm <= 4'd0; end
+            S_IDLE: if (start) begin
+                        st <= quiet ? S_NT : S_DLY; cnt <= 4'd0; nr <= nrm; rm <= quiet ? lmask : 4'd0; nc <= 2'd0; nk <= 2'd0;
+                    end
             // three cycles for the register-file writes before the NORMAL to land in the copies
             S_DLY:  begin
                         cnt <= cnt + 4'd1; nc <= 2'd0; nk <= 2'd0;
@@ -305,6 +311,14 @@ module gpu3d_gxlight #(
     end
 `ifndef SYNTHESIS
     // synthesis translate_off
+    // no write to the snooped words from the clock after a quiet start on (lmask: from that clock itself), or from
+    // S_NT's first clock after S_DLY, until the last read (S_FIN)
+    wire sn_hit = lt_hit || sh_hit || vec_hit || wa == A_USETAB || (wa >= A_MEMI && wa < A_MEMI + 11'd3);
+    always_ff @(posedge clk)
+        if (!rst && we && (((st == S_NT || st == S_LT) && (sn_hit || wa == A_CATTR)) || (st == S_IDLE && start && quiet && wa == A_CATTR)))
+            $error("gpu3d_gxlight: a write to a snooped word (%03x) under a running NORMAL", wa);
+    // synthesis translate_on
+    // synthesis translate_off
     always_ff @(posedge clk)
         for (int c = 0; c < 3; c++)
             if (!rst && 2'(vb_ld[c]) + 2'(vb_al[c]) + 2'(vb_pr[c]) > 2'd1)
@@ -319,6 +333,6 @@ module gpu3d_gxlight #(
     assign cwd = {15'd0, vt > 10'd31 ? 5'd31 : vt[4:0], 12'hFFF};
     always_ff @(posedge clk) begin
         if (st != S_FIN) wn <= 3'd0;
-        else if (cw && !we) wn <= wn + 3'd1;
+        else if (cw && (P2 || !we)) wn <= wn + 3'd1;
     end
 endmodule

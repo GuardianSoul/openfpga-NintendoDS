@@ -746,6 +746,8 @@ module nds_g3d_store #(
         end
     end
 `ifndef ALTERA_RESERVED_QIS
+    // y_lim is asked about lines 0-191 only (nds_g3d_ring with LEAD >= 192 gives the written lines' limit alone)
+    always_ff @(posedge clk) if (!rst && fst == F_WAIT && fy > 8'd191) $error("nds_g3d_store: line %0d waits on y_lim", fy);
     int ab_n = 0;           // abandoned frames (the first ones are logged)
     always_ff @(posedge clk)
         if (!rst && (so_we || so_done) && f_live && !frame_go) begin

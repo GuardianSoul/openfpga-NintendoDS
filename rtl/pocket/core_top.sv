@@ -231,7 +231,7 @@ module core_top #(
         .clk(clk_74a), .reset(rst_74), .allcomplete(dataslot_allcomplete),
         .bridge_wr(bridge_wr), .bridge_addr(bridge_addr), .bridge_wr_data(bridge_wr_data),
         .save_type(save_type), .save_loaded(save_loaded), .save_info(save_info), .save_bytes(save_bytes),
-        .dt_addr(dt_addr), .dt_wren(dt_wren), .dt_data(dt_data), .dt_q(dt_q),
+        .dt_addr(dt_addr), .dt_wren(dt_wren), .dt_data(dt_data), .dt_q(dt_q), .dt_hold(1'b0),
         .tgt_read(tgt_read), .tgt_offset(tgt_offset), .tgt_bridge(tgt_bridge), .tgt_length(tgt_length),
         .tgt_ack(tgt_ack), .tgt_done(tgt_done), .tgt_err(tgt_err),
         .f_wr(f_wr), .f_data(f_wdata), .fc_recv(fc_recv), .fc_data(fc_data74),
@@ -355,11 +355,9 @@ module core_top #(
     wire save_sel, s_valid;
     wire [31:0] save_rd;
     wire [23:0] s_addr;
-    wire [15:0] save_runs, save_errors;
     nds_save_read #(.BASE_W(SAVE_BASE_W)) save_read (.clk(clk_74a), .reset(rst_74),
         .rq(rq), .rq_id(rq_id), .rq_ack(rq_ack), .words(save_bytes[20:2]),
         .bridge_rd(bridge_rd), .bridge_addr(bridge_addr), .selected(save_sel), .bridge_data(save_rd),
-        .runs(save_runs), .errors(save_errors),
         .clk_bus(clk_bus), .reset_bus(rst_bus), .m_valid(s_valid), .m_addr(s_addr),
         .m_ready(c_ready[5]), .m_rvalid(r_valid[5]), .m_rdata(r_data));
     assign c_valid[5] = s_valid, c_write[5] = 1'b0, c_quad[5] = 1'b0;
@@ -515,9 +513,10 @@ module core_top #(
     // ---------------- controls and video (clk_bus) ----------------
     nds_controls controls (.clk(clk_bus), .reset(rst_bus), .apf_keys(cont1_key[15:0]), .apf_type(4'd0), .toggle(2'd0),
         .apf_joy(32'h8080_8080), .cursor(), .frame(frame_pulse),
-        .combo_sel(2'd0), .gest(12'h001), .speed(2'd1), .rotation(2'd0), .layout_set(2'd0), .set_new(1'b0),
+        .combo_sel(2'd0), .gest(12'h001), .dpad(2'd2), .setup_t(1'b0), .rotation(2'd0), .layout_set(2'd0), .set_new(1'b0),
         .layout(layout_sel), .touch(touch), .pen(pen), .cur_x(cur_x), .cur_y(cur_y), .pen_x(), .pen_y(), .ds_keys(ds_keys),
-        .io_we0(1'b0), .io_we1(1'b0), .io_take(1'b0), .io_wd(32'd0), .io_pend(), .io_r0(), .io_st(), .io_set());
+        .setup(), .card(), .cur_col(), .pip_on(1'b0), .pip_main(1'b0), .pip_pos(),
+        .pen_take(1'b0), .io_we1(1'b0), .io_take(1'b0), .io_sel(1'b0), .io_wd(32'd0), .io_pend(), .io_r0(), .io_pen());
     // display-only status from clk_74a
     wire [35:0] disp;
     nds_sync #(.W(36)) s_disp (.clk(clk_bus), .d({prog_b, prog_a, boxes}), .q(disp));

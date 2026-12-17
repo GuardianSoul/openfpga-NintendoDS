@@ -58,7 +58,7 @@ module nds_arm7_port #(
     // fetch and 1,497 data fills a frame at 40). No store goes between a burst's words
     parameter bit XB = 1'b0,
     // 1 (with XB): critical word first and early restart. A fill starts at its missed word (the burst wraps in the line:
-    // nds_sram), marks each word as it lands (fl_wv), and a fetch of a landed word of the line being filled is answered
+    // nds_sram), knows each word that has landed (fl_ws and fl_k), and a fetch of a landed word of the line being filled is answered
     // from the filling way (not once a store or another master's write has touched the line: fl_bad / fl_kill)
     parameter bit ER = 1'b0,
     // 1: the store FIFO reads its next entry at the clock its head's store is done (raddr looks ahead), so the next
@@ -164,7 +164,13 @@ module nds_arm7_port #(
     logic [17:4]  fl_a;
     logic [1:0]   fl_k;                 // words landed
     logic [1:0]   fl_ws;                // ER: the fill's first word (the missed one)
-    logic [3:0]   fl_wv;                // ER: the words landed so far
+    // ER: word w of the line being filled has landed: the fill lands fl_ws, fl_ws + 1, ... in order and fl_k counts them
+    // (read only while fl_v, when fl_k <= 3); was 4 flags set as each landed
+`ifdef A7P_FLW_MUT
+    function automatic logic fl_landed(input logic [1:0] w, input logic [1:0] ws, input logic [1:0] k); fl_landed = 2'(w - ws) <= k; endfunction   // (mutant)
+`else
+    function automatic logic fl_landed(input logic [1:0] w, input logic [1:0] ws, input logic [1:0] k); fl_landed = 2'(w - ws) < k; endfunction
+`endif
     logic         ia_er;                // ER: the last lookup is answered from the filling line
     logic         da_er;                // ERD: the last load is answered from the filling data line
     logic [1:0]   dm_w;                 // ERD: the remembered data miss's word
@@ -461,7 +467,15 @@ module nds_arm7_port #(
         // the next clock; the matching ways' valid bits cleared then on port B, unless a fill writes that word in the
         // read's or the compare's clock (its line replaces the checked one)
         logic [2:0]  qv;
-        logic [17:2] qa [3];
+        // the queue's head in a register (it addresses port B and feeds the compare: no RAM read on that path); the
+        // two entries behind it in an MLAB ring (asynchronous read, into the head's register only): qm[rp] is the
+        // second, qm[rp + 1] the third
+        logic [17:2] qh;
+        (* ramstyle = "MLAB, no_rw_check" *) logic [17:2] qm [0:3];
+        logic [1:0]  rp;
+        logic        qm_we;
+        logic [1:0]  qm_wa;
+        wire  [17:2] q1 = qm[rp];
         logic [17:IS+4] c2t;
         logic [3:0]  c2m;
         wire  [17:2] pa = {cki_a, cki_w};
@@ -482,26 +496,43 @@ module nds_arm7_port #(
         assign itd_cl = itd_c2 && |itd_clw;
 `endif
         assign itd_go = qv[0] && !itd_cl && !itd_scr && (!(i_req && ireg == 2'd2) || qv[1]);
-        assign itd_ra = qa[0][IS+3:2];
+        assign itd_ra = qh[IS+3:2];
+        // the ring's write (one a clock): with a pop the places move up a step
+        always_comb begin
+            qm_we = 1'b0; qm_wa = rp;
+            if (!rst && push && !itd_scr) begin
+                if (itd_go) begin
+                    if (qv[1] && !qv[2]) begin qm_we = 1'b1; qm_wa = rp + 2'd1; end
+`ifdef A7P_QM_MUT
+                    else if (qv[2]) begin qm_we = 1'b1; qm_wa = rp + 2'd1; end           // (mutant: the third's place a step short)
+`else
+                    else if (qv[2]) begin qm_we = 1'b1; qm_wa = rp + 2'd2; end
+`endif
+                end else if (qv[0] && !qv[1]) begin qm_we = 1'b1; qm_wa = rp; end
+                else if (qv[1] && !qv[2]) begin qm_we = 1'b1; qm_wa = rp + 2'd1; end
+            end
+        end
+        always_ff @(posedge clk) if (qm_we) qm[qm_wa] <= pa;
         always_ff @(posedge clk) begin
-            itd_c2 <= itd_go; itd_c2a <= itd_ra; c2t <= qa[0][17:IS+4];
+            itd_c2 <= itd_go; itd_c2a <= itd_ra; c2t <= qh[17:IS+4];
             c2m <= (ic_we && fwa == itd_ra) ? fw1h : 4'd0;
             if (rst) begin
-                qv <= '0; itd_c2 <= 1'b0; itd_scr <= 1'b1; itd_sca <= '0;
+                qv <= '0; rp <= 2'd0; itd_c2 <= 1'b0; itd_scr <= 1'b1; itd_sca <= '0;
             end else begin
                 if (itd_scr) begin itd_sca <= itd_sca + 1'b1; if (&itd_sca) itd_scr <= 1'b0; end
-                // the queue: pop the head when it goes, push the new check behind what stays
+                // the queue: pop the head when it goes (the second moves up: the ring steps), push the new check behind
+                // what stays (into the head, or the ring at the second's or the third's place)
                 if (itd_go) begin
-                    qa[0] <= qa[1]; qa[1] <= qa[2]; qv <= {1'b0, qv[2:1]};
+                    qh <= q1; rp <= rp + 2'd1; qv <= {1'b0, qv[2:1]};
                     if (push) begin
-                        if (!qv[1]) begin qa[0] <= pa; qv[0] <= 1'b1; end
-                        else if (!qv[2]) begin qa[1] <= pa; qv[1] <= 1'b1; end
-                        else begin qa[2] <= pa; qv[2] <= 1'b1; end
+                        if (!qv[1]) begin qh <= pa; qv[0] <= 1'b1; end
+                        else if (!qv[2]) qv[1] <= 1'b1;
+                        else qv[2] <= 1'b1;
                     end
                 end else if (push) begin
-                    if (!qv[0]) begin qa[0] <= pa; qv[0] <= 1'b1; end
-                    else if (!qv[1]) begin qa[1] <= pa; qv[1] <= 1'b1; end
-                    else if (!qv[2]) begin qa[2] <= pa; qv[2] <= 1'b1; end
+                    if (!qv[0]) begin qh <= pa; qv[0] <= 1'b1; end
+                    else if (!qv[1]) qv[1] <= 1'b1;
+                    else if (!qv[2]) qv[2] <= 1'b1;
                 end
             end
         end
@@ -603,14 +634,14 @@ module nds_arm7_port #(
 `ifdef A7P_ER_MUT
         ia_er <= ER && !ITD && i_req && ireg == 2'd2 && fl_v && fl_i && !fl_bad && !fl_kill && ixa[17:4] == fl_a;   // (mutant: any word)
 `else
-        ia_er <= ER && !ITD && i_req && ireg == 2'd2 && fl_v && fl_i && !fl_bad && !fl_kill && ixa[17:4] == fl_a && fl_wv[ixa[3:2]];
+        ia_er <= ER && !ITD && i_req && ireg == 2'd2 && fl_v && fl_i && !fl_bad && !fl_kill && ixa[17:4] == fl_a && fl_landed(ixa[3:2], fl_ws, fl_k);
 `endif
         da_v <= d_req; da_r <= dreg; da_ok <= 1'b0; da_xa <= dxa;
         // ERD: this load's word of the data line being filled has landed (written by last clock: the read sees it)
 `ifdef A7P_ERD_MUT
         da_er <= ERD && d_req && !d_we && dreg == 2'd2 && fl_v && !fl_i && !fl_bad && !fl_kill && dxa[17:4] == fl_a;   // (mutant: any word)
 `else
-        da_er <= ERD && d_req && !d_we && dreg == 2'd2 && fl_v && !fl_i && !fl_bad && !fl_kill && dxa[17:4] == fl_a && fl_wv[dxa[3:2]];
+        da_er <= ERD && d_req && !d_we && dreg == 2'd2 && fl_v && !fl_i && !fl_bad && !fl_kill && dxa[17:4] == fl_a && fl_landed(dxa[3:2], fl_ws, fl_k);
 `endif
         da_w <= d_we; da_x <= 1'b0;
         prot_q <= dreg == 2'd2 && d_addr[31:14] == 18'd0 && lf_hi;
@@ -630,7 +661,7 @@ module nds_arm7_port #(
         fd_mm <= !fl_i && (dm_set ? dx_fl : fl_a == dm_a);
         if (rst) begin
             wb_v <= 1'b0; rp_v <= 1'b0; busy <= 1'b0; busy_w <= 1'b0; d_blk <= 1'b0;
-            rb_v <= 1'b0; il_v <= 2'b00; il_new <= 1'b0; ia_v <= 1'b0; da_v <= 1'b0; ia_er <= 1'b0; da_er <= 1'b0; fl_wv <= 4'd0; d_rr <= 1'b0; fl_dw <= 1'b0; fl_ws <= 2'd0;
+            rb_v <= 1'b0; il_v <= 2'b00; il_new <= 1'b0; ia_v <= 1'b0; da_v <= 1'b0; ia_er <= 1'b0; da_er <= 1'b0; d_rr <= 1'b0; fl_dw <= 1'b0; fl_ws <= 2'd0;
             lf_hi <= 1'b0; fl_rr <= 2'd0;
             fl_v <= 1'b0; xs_busy <= 1'b0; dm_v <= 1'b0; sf_rp <= 2'd0; sf_wp <= 2'd0; sf_n <= 3'd0;
         end else begin
@@ -641,7 +672,7 @@ module nds_arm7_port #(
                 xs_busy <= 1'b0;
                 if (xs_w) begin sf_rp <= sf_rp + 2'd1; end
                 else begin
-                    fl_k <= fl_k + 2'd1; fl_wv[fl_wi] <= 1'b1;
+                    fl_k <= fl_k + 2'd1;
                     if (fl_k == 2'd3) begin
                         fl_v <= 1'b0; fd_v <= 1'b1;
                         // (the line valid unless fl_good is low: nds_lcache)
@@ -668,7 +699,7 @@ module nds_arm7_port #(
             end
             if (fs_go) begin
                 fl_v <= 1'b1; fl_i <= !fs_dm && i_miss; fl_a <= fs_dm ? dm_a : i_miss ? ia_xa[17:4] : da_xa[17:4];
-                fl_k <= 2'd0; fl_bad <= 1'b0; fl_wv <= 4'd0;
+                fl_k <= 2'd0; fl_bad <= 1'b0;
                 fl_ws <= !ER ? 2'd0 : fs_dm ? (ERD ? dm_w : 2'd0) : i_miss ? ia_xa[3:2] : da_xa[3:2];
                 // DW 2: a data fill's way: an invalid one as the miss's lookup saw it (a remembered miss: the round-robin's), else
                 // the round-robin's, which steps
@@ -686,8 +717,13 @@ module nds_arm7_port #(
             // a fetch fill's set: its way, the lookup's ways and the checks of the set since the lookup (issued last
             // cycle or before, not yet in what it read)
             if (ISA && fs_go && !fs_dm && i_miss) begin
-                fl_w <= fl_wn; fl_snap <= SNW'(iv_q ? itq : '0);
-                fl_sinv <= (cki_v && cki_a[IS+3:4] == ia_xa[IS+3:4]) || ck1_s;
+                fl_w <= fl_wn;
+                // (the snapshot and its set check feed only the fetch tag store's set word: not built with ITD, and
+                // a data fill loads both again before it reads them; fog room)
+                if (!ITD) begin
+                    fl_snap <= SNW'(iv_q ? itq : '0);
+                    fl_sinv <= (cki_v && cki_a[IS+3:4] == ia_xa[IS+3:4]) || ck1_s;
+                end
                 fl_rr <= fl_rr + 2'd1;
             end
             // a store (accepted last cycle) into the FIFO; the fetch cache
@@ -709,7 +745,7 @@ module nds_arm7_port #(
 `else
             ck1_s <= cki_v && cki_a[IS+3:4] == ixa[IS+3:4];
 `endif
-            if (ISA && fl_v && fl_i && fl_sck) fl_sinv <= 1'b1;
+            if (ISA && !ITD && fl_v && fl_i && fl_sck) fl_sinv <= 1'b1;
             ck1d_s <= ckd_v && ckd_a[DL+3:4] == dxa[DL+3:4];
             if (DPK && fl_v && !fl_i && fl_dsck) fl_sinv <= 1'b1;
             ck_h <= su_v && (inv || ck_h); if (su_v && inv) begin ck_ha <= inv_addr[17:4]; ck_hw <= inv_addr[3:2]; end

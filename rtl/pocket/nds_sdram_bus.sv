@@ -38,7 +38,9 @@ module nds_sdram_bus #(parameter integer N = 6,
     // RV: port RV's waiting flag is a register, m_valid & ~m_take a clock late:
     // its request is seen one clk_mem later, its take at once (RC8p4 #2314:
     // m_take[6] / x_rg take_t -> g_rb -0.511 ns); -1: none
-    parameter integer RV = -1) (
+    parameter integer RV = -1,
+    // HOT (nds_sdram_mc HOT): bw_hot lets the write chain go before waiting ports, unless the video port (0) waits
+    parameter integer HOT = 0) (
     input  wire [N-1:0]      m_hurry,       // HURRY: the port's client is near its deadline (clk_mem, synchronised)
     input  wire [N-1:0]      m_cut,         // HURRY: ... and a waiting request of it ends a write chain early
     input  wire [N-1:0]      m_first,       // HURRY: a hurried port here goes before the other hurried ports
@@ -56,6 +58,7 @@ module nds_sdram_bus #(parameter integer N = 6,
     output wire [31:0]       w_data,
     // the controller's write chain and pins
     output wire              ref_late,      // (diagnostics) nds_sdram_mc ref_owed > 1
+    input  wire              bw_hot,       // HOT: the chain goes first (clk_mem, synchronised)
     input  wire              bw_valid,
     input  wire [23:0]       bw_addr,
     input  wire [31:0]       bw_data,
@@ -153,7 +156,7 @@ module nds_sdram_bus #(parameter integer N = 6,
     wire [31:0] r_data;
     // g_rb's D (the always block below), for the controller's open-row RAM read (OB_M10K)
     wire [14:0] g_rb_d = !c_ready && !g_v && any ? g_rb_n : g_rb;
-    nds_sdram_mc #(.OPEN(OPEN), .OUT_REG(OUT_REG), .OB_M10K(OB_M10K)) mc (.clk, .init, .ready,
+    nds_sdram_mc #(.OPEN(OPEN), .OUT_REG(OUT_REG), .OB_M10K(OB_M10K), .HOT(HOT)) mc (.clk, .init, .ready, .bw_hot(bw_hot && !wait_p[0]),
         .c_valid(g_v && !c_ready), .c_hurry(wait_p[0] || (HURRY != 0 && (wait_p & m_hurry & m_cut) != 0)),
         .c_we, .c_wrap, .c_addr({col[8], g_rb, col[7:0]}), .c_rb(g_rb), .c_rb_nx(g_rb_d[14:13]), .c_n,
         .c_wdata(c_data), .c_be, .c_ready,

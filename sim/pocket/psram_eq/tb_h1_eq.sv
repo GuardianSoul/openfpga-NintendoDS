@@ -6,16 +6,16 @@
 // the chip clock enable on every clk_mem edge.
 `timescale 1ps/1ps
 `default_nettype none
-module h1_chips #(parameter NAME = "s") (
+module h1_chips #(parameter NAME = "s", parameter integer W_ADJ = 0) (   // W_ADJ: cram_model's (the Pocket's chips: 1)
     input wire clk_mem, clk_cram, clk_en,
     input wire [21:16] c0a, c1a, inout wire [15:0] c0dq, c1dq, output wire c0w, c1w,
     input wire c0adv, c1adv, c0cre, c1cre, c0ce0, c0ce1, c1ce0, c1ce1, c0oe, c1oe, c0we, c1we, c0ub, c0lb, c1ub, c1lb);
     wire [1:0] cclk;
     altddio_out #(.width(2)) ck (.datain_h({2{clk_en}}), .datain_l(2'b0), .outclock(clk_cram), .dataout(cclk),
         .aclr(1'b0), .aset(1'b0), .oe(1'b1), .outclocken(1'b1), .sclr(1'b0), .sset(1'b0));
-    cram_model #(.NAME({NAME, "0"})) m0 (.sclk(clk_mem), .clk(cclk[0]), .a(c0a), .dq(c0dq), .wait_o(c0w),
+    cram_model #(.NAME({NAME, "0"}), .W_ADJ(W_ADJ)) m0 (.sclk(clk_mem), .clk(cclk[0]), .a(c0a), .dq(c0dq), .wait_o(c0w),
         .adv_n(c0adv), .cre(c0cre), .ce0_n(c0ce0), .ce1_n(c0ce1), .oe_n(c0oe), .we_n(c0we), .ub_n(c0ub), .lb_n(c0lb));
-    cram_model #(.NAME({NAME, "1"})) m1 (.sclk(clk_mem), .clk(cclk[1]), .a(c1a), .dq(c1dq), .wait_o(c1w),
+    cram_model #(.NAME({NAME, "1"}), .W_ADJ(W_ADJ)) m1 (.sclk(clk_mem), .clk(cclk[1]), .a(c1a), .dq(c1dq), .wait_o(c1w),
         .adv_n(c1adv), .cre(c1cre), .ce0_n(c1ce0), .ce1_n(c1ce1), .oe_n(c1oe), .we_n(c1we), .ub_n(c1ub), .lb_n(c1lb));
 endmodule
 

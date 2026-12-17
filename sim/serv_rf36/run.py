@@ -11,7 +11,7 @@ import time
 from prepare import ROOT, OUT, prepare
 
 TOOLS = Path("build/tools/oss-cad-suite/bin")
-VENDOR = Path("build/tools/quartus-lite/25.1/quartus/eda/sim_lib")
+VENDOR = Path("/home/user/altera/25.1std/quartus/eda/sim_lib")
 STATUS = Path("/home/user/Git/NDS_Pocket/build/coordinator/units/Geometry.json")
 
 

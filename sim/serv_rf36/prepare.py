@@ -94,7 +94,7 @@ def prepare():
     # The only new fault is in the actual native read-address binding.
     fault = change(mlab, ".rdaddress(i_raddr)", ".rdaddress(i_raddr ^ 9'd1)")
     (OUT / "fault.v").write_text(fault)
-    vendor = Path("build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v")
+    vendor = Path("/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v")
     build = (ROOT / "scripts/build_ds.sh").read_text()
     block = build[build.index("  # Main defaults to its qualified donor."):build.index("  echo 'set_global_assignment -name PROJECT_OUTPUT_DIRECTORY")]
     public = {}

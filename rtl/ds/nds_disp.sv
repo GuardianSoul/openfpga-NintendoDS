@@ -43,6 +43,14 @@ module nds_disp
     // HBlank; a DMA still pending at the next HBlank starts then
     parameter bit HBD = 1'b1,
     parameter bit WH_RAM = 1,         // with AR_RAM: WIN0H/WIN1H in u_ar (above)
+    // WYZ (with WH_RAM): the state words 13/14 carry no window Y bytes (bits 31:16 are 0). The engine reads only
+    // the X bytes (gpu2d_bg: win0/win1 [0], [1]); the lines a window covers reach it as w0act/w1act (word 16),
+    // which this module computes from its own Y registers. So only the X bytes go, from u_ar's word 6
+`ifdef DISP_WYZ_OFF
+    parameter bit WYZ = 0,              // (simulation: the version before, for the equivalence check)
+`else
+    parameter bit WYZ = 1,
+`endif
     parameter bit WST_RF = 1,         // gpu2d: per-pass state words read from its register file
     parameter int TEX_IDXW = 6,       // gpu2d: log2 blocks in the BG texel cache
     parameter int OTEX_IDXW = 6,      // gpu2d: log2 blocks in the OBJ texel cache
@@ -171,6 +179,7 @@ module nds_disp
     logic [7:0]  win0     [2][4];   // Win0Coords: x1, x2, y1, y2
     logic [7:0]  win1     [2][4];
     localparam bit WH = AR_RAM && WH_RAM;
+    localparam bit WZ = WH && WYZ;
     logic        w0x [2], w1x [2];  // (WH) X1 > X2 of WIN0H / WIN1H
     logic [7:0]  wincnt   [2][4];
     logic [3:0]  bgmos    [2][2];   // BGMosaicSize
@@ -545,8 +554,8 @@ module nds_disp
             5'd2:  return {bgcnt[x][3], bgcnt[x][2]};
             5'd3, 5'd4, 5'd5, 5'd6, 5'd11, 5'd12: return 32'd0;   // from u_pr
             5'd7, 5'd8, 5'd9, 5'd10: return 32'd0;                 // from u_refs (into ld_d in Q_LOAD)
-            5'd13: return {win0[x][3], win0[x][2], WH ? 16'd0 : {win0[x][1], win0[x][0]}};
-            5'd14: return {win1[x][3], win1[x][2], WH ? 16'd0 : {win1[x][1], win1[x][0]}};
+            5'd13: return {WZ ? 16'd0 : {win0[x][3], win0[x][2]}, WH ? 16'd0 : {win0[x][1], win0[x][0]}};
+            5'd14: return {WZ ? 16'd0 : {win1[x][3], win1[x][2]}, WH ? 16'd0 : {win1[x][1], win1[x][0]}};
             5'd15: return {wincnt[x][3], wincnt[x][2], wincnt[x][1], wincnt[x][0]};
             5'd16: return {12'd0, objmos[x][0], bgmos[x][0], w1act[x], w0act[x], layer_en[x], obj_en[x], fblank[x], eng_en(x)};
             5'd17: return MOSAIC ? {8'd0, objmosline[x][7:0], 7'd0, bgmosline[x]} : 32'd0;
@@ -558,7 +567,11 @@ module nds_disp
     endfunction
     assign st_data = ((ld_word >= 5'd3 && ld_word <= 5'd6) || ld_word == 5'd11 || ld_word == 5'd12 || ar_word(ld_word))
                    ? pr_q    // words 3-6, 11, 12 and u_ar's: u_pr
-                   : wh_word(ld_word) ? {ld_d[31:16], ld_word[0] ? {pr_q[7:0], pr_q[15:8]} : {pr_q[23:16], pr_q[31:24]}}
+`ifdef DISP_WYZ_MUT
+                   : wh_word(ld_word) ? {WZ ? 16'd0 : ld_d[31:16], ld_word[0] ? pr_q[15:0] : pr_q[31:16]}   // (mutant: X1/X2 not swapped)
+`else
+                   : wh_word(ld_word) ? {WZ ? 16'd0 : ld_d[31:16], ld_word[0] ? {pr_q[7:0], pr_q[15:8]} : {pr_q[23:16], pr_q[31:24]}}
+`endif
                    : ld_d;
 
     // ---------------------------------------------------------------- main

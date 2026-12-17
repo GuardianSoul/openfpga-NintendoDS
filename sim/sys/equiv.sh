@@ -23,7 +23,7 @@ if [ -n "${MUTATE_FILE:-}" ]; then
     [ "$before" != "$(md5sum "$work/new/$MUTATE_FILE")" ] || { echo "mutation did not change $MUTATE_FILE" >&2; exit 2; }
 fi
 "$verilator" --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
-    -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -GPUMP=${PUMP:-0} -GFAST=${FAST:-0} --top-module sys_equiv \
+    -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -GPUMP=${PUMP:-0} -GFAST=${FAST:-0} -GFILL1=${FILL1:-0} --top-module sys_equiv \
     --Mdir "$work/obj" $(for f in $files; do echo "$work/old/$f.sv $work/new/$f.sv"; done) \
     "$root/rtl/ds/nds_dsp_add.sv" "$root/sim/sys/equiv_top.sv" "$root/sim/sys/equiv.cpp" > "$work/verilator.log" 2>&1 ||
     { tail -20 "$work/verilator.log"; exit 2; }

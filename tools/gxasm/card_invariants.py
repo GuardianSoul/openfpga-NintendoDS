@@ -9,7 +9,7 @@ words with a call-stack walk (asm.py's Prog):
 import importlib, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-os.environ.update(GX_USORT="1", GX_LUNIT="1", GX_VFIN="2", GX_FF="1", GX_PAR="3", GX_MS="1")
+os.environ.update(GX_USORT="1", GX_LUNIT="1", GX_VFIN="2", GX_FF="1", GX_PAR="3", GX_MS="1", GX_CM="1")
 ucode = importlib.import_module("ucode")
 asm = importlib.import_module("asm")
 E = asm.E
@@ -79,6 +79,12 @@ for a in sorted(P.reached):
         bad += 1
     if tg == SUBPR or (falls and a + 1 == SUBPR):
         print(f"2: {a:#x} reaches SUBPR other than by a return")
+        bad += 1
+# 3: the operations gpu3d_gxeng CMX builds no logic for
+gone = {E["AOP"][k] for k in ("MAX", "MIN", "SX11", "MABS", "K4", "FSH")}
+for a in sorted(P.reached):
+    if P.at[a].f.get("aop", 0) in gone:
+        print(f"3: {a:#x} uses an operation CMX leaves out")
         bad += 1
 print("PASS" if not bad else f"FAIL ({bad})")
 sys.exit(1 if bad else 0)

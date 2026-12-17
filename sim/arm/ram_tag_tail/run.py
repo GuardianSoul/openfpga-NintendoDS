@@ -11,7 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 OSS = Path('build/tools/oss-cad-suite/bin')
-VENDOR = Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+VENDOR = Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 
 
 def sha(p):

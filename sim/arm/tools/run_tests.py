@@ -30,7 +30,8 @@ def tests(b, assets):
         # branch prediction and Thumb BL in PD; the cycle limits sit between
         # the cycles with them (13,079 / 15,717) and without either
         # (13,879+ / 16,613+), so they also check that both work
-        ("bpred7", [f"+img1={b}/bpred7.hex", "+pc1=02000000", "+run=2", "+maxcycles=13500"],
+        # arm7_ds (A7_DS, the DS's ARM7TDMI: no predictor) passes in 14,262: its own limit just above
+        ("bpred7", [f"+img1={b}/bpred7.hex", "+pc1=02000000", "+run=2", "+maxcycles=13500", "+maxcycles_a7ds=14400"],
          "ARM7: branch predictor, Thumb BL pairs in PD (with a cycle limit)"),
         ("bpred9", [f"+img0={b}/bpred9.hex", "+pc0=02000000", "+run=1", "+maxcycles=16150"],
          "ARM9 cached: the same plus BLX both ways (with a cycle limit)"),

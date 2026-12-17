@@ -16,7 +16,7 @@ a=p.parse_args();os.setpriority(os.PRIO_PROCESS,0,10)
 resource.setrlimit(resource.RLIMIT_CPU,(120,120));resource.setrlimit(resource.RLIMIT_AS,(4*1024**3,4*1024**3));resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 D=a.output.resolve();D.mkdir(parents=True,exist_ok=False)
 oss=Path('build/tools/oss-cad-suite/bin')
-vendor=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+vendor=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 shutil.copyfile(vendor,D/'altera_mf.v');shutil.copyfile(a.tb,D/a.tb.name)
 sources=[]
 for f in a.source:

@@ -2,7 +2,7 @@
 """Real Quartus altdpram, portable backend, and old FF consumer oracle."""
 import datetime,hashlib,json,os,re,resource,subprocess
 from pathlib import Path
-R=Path(__file__).resolve().parents[3];B=R/'build/cull-mlab25/native';B.mkdir(parents=True,exist_ok=True);S=Path('/home/user/Git/NDS_Pocket/build/coordinator/units/Geometry.json');T=Path('build/tools/oss-cad-suite/bin');Q=Path('build/tools/quartus-lite/25.1/quartus');vendor=Q/'eda/sim_lib/altera_mf.v'
+R=Path(__file__).resolve().parents[3];B=R/'build/cull-mlab25/native';B.mkdir(parents=True,exist_ok=True);S=Path('/home/user/Git/NDS_Pocket/build/coordinator/units/Geometry.json');T=Path('build/tools/oss-cad-suite/bin');Q=Path('/home/user/altera/25.1std/quartus');vendor=Q/'eda/sim_lib/altera_mf.v'
 os.setpriority(os.PRIO_PROCESS,0,10);resource.setrlimit(resource.RLIMIT_CORE,(0,0));full=(R/'rtl/gpu3d/gpu3d_gxeng.sv').read_text();cache=re.search(r'(?ms)^module gpu3d_gxcull_cache\b.*?^endmodule',full)[0];mem=re.search(r'(?ms)^module gpu3d_gxcull_mlab32\b.*?^endmodule',full)[0]
 rec={'controller_PID':os.getpid(),'vendor':str(vendor),'vendor_SHA256':hashlib.sha256(vendor.read_bytes()).hexdigest(),'cache_SHA256':hashlib.sha256(cache.encode()).hexdigest(),'mem_SHA256':hashlib.sha256(mem.encode()).hexdigest(),'cases':{}}
 def run(label,cmd,log):

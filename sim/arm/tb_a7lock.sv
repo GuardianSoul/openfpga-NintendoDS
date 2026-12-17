@@ -15,11 +15,17 @@ module tb_a7lock;
     logic wen; logic [4:0] wa; logic [31:0] wd; logic ret; logic [31:0] pc, cpsr; logic halted;
   } out_t;
   out_t a, b;
-  arm7_ref u_ref (.clk, .rst, .run, .reset_pc, .hivecs(1'b0), .irq, .fiq, .wake,
+`ifdef A7_RHW
+  localparam bit RHW = 1'b1;
+`else
+  localparam bit RHW = 1'b0;
+`endif
+  logic hs_a, hs_b;
+  arm7_ref #(.RHW(RHW)) u_ref (.i_hs(hs_a), .i_rhw(hs_a ? i_rdata[31:16] : i_rdata[15:0]), .clk, .rst, .run, .reset_pc, .hivecs(1'b0), .irq, .fiq, .wake,
     .i_req(a.i_req), .i_addr(a.i_addr), .i_rdata, .i_ok, .d_req(a.d_req), .d_we(a.d_we), .d_be(a.d_be), .d_addr(a.d_addr),
     .d_wdata(a.d_wdata), .d_rdata, .d_ok, .dbg_wen(a.wen), .dbg_wa(a.wa), .dbg_wd(a.wd), .dbg_retire(a.ret),
     .dbg_pc(a.pc), .dbg_cpsr(a.cpsr), .dbg_halted(a.halted));
-  arm7_ds u_new (.clk, .rst, .run, .reset_pc, .hivecs(1'b0), .irq, .fiq, .wake,
+  arm7_ds #(.RHW(RHW)) u_new (.i_hs(hs_b), .i_rhw(hs_b ? i_rdata[31:16] : i_rdata[15:0]), .clk, .rst, .run, .reset_pc, .hivecs(1'b0), .irq, .fiq, .wake,
     .i_req(b.i_req), .i_addr(b.i_addr), .i_rdata, .i_ok, .d_req(b.d_req), .d_we(b.d_we), .d_be(b.d_be), .d_addr(b.d_addr),
     .d_wdata(b.d_wdata), .d_rdata, .d_ok, .dbg_wen(b.wen), .dbg_wa(b.wa), .dbg_wd(b.wd), .dbg_retire(b.ret),
     .dbg_pc(b.pc), .dbg_cpsr(b.cpsr), .dbg_halted(b.halted));
@@ -91,7 +97,7 @@ module tb_a7lock;
     end
     if (a.ret) rets <= rets + 1;
     if (a.d_req) reqs <= reqs + 1;
-    st_cnt[int'(u_ref.st)] <= st_cnt[int'(u_ref.st)] + 1;
+    st_cnt[int'(u_ref.es)] <= st_cnt[int'(u_ref.es)] + 1;
     if (n >= cycles) begin
       $write("states:"); for (int i = 0; i < 19; i++) $write(" %0d", st_cnt[i]); $write("\n");
       $display("cycles %0d, %0d retired, %0d data requests, %0d writes, %0d differences", n, rets, reqs, wrs, errs);
@@ -108,7 +114,7 @@ module tb_a7lock;
     if (d) begin
       errs <= errs + 1;
       if (errs < 3) begin
-        $display("DIFF clk %0d: st %0d/%0d ins %h k %0d", n, u_ref.st, u_new.st, u_ref.ins, u_ref.k);
+        $display("DIFF clk %0d: st %0d/%0d ins %h k %0d", n, u_ref.es, u_new.es, u_ref.ins, u_ref.k);
         $display("  ref %h\n  new %h", a, b);
       end
       if (errs > 20) begin $display("TEST FAILED (stopped)"); $finish; end

@@ -19,9 +19,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 mut = sys.argv[sys.argv.index('--mutate') + 1] if '--mutate' in sys.argv else None
-text = (ROOT / 'rtl/gpu3d/gpu3d_gxrom_uf.sv').read_text()
-old, new = text.split('\nmodule gpu3d_gxrom_ufd')
-new = 'module gpu3d_gxrom_ufd' + new
+# --rom up3m: another image's file (D5: MS's three dictionaries); default the FF image uf
+rom = sys.argv[sys.argv.index('--rom') + 1] if '--rom' in sys.argv else 'uf'
+text = (ROOT / f'rtl/gpu3d/gpu3d_gxrom_{rom}.sv').read_text()
+old, new = text.split(f'\nmodule gpu3d_gxrom_{rom}d')
+new = f'module gpu3d_gxrom_{rom}d' + new
 H = lambda s: int(s, 16)
 ra = {int(i): H(v) for i, v in re.findall(r"ra\[(\d+)\] = 70'h([0-9a-f]+);", old)}
 rb = {int(i): H(v) for i, v in re.findall(r"rb\[(\d+)\] = 35'h([0-9a-f]+);", old)}
@@ -97,6 +99,10 @@ for name, pc in (('reset', 40), ('dparam', 38),
                  ('subv', int(re.search(r"assign k_subv = .*// pc 0x([0-9a-f]+)", new).group(1), 16)),
                  ('sv1', int(re.search(r"assign k_sv1 = .*// pc 0x([0-9a-f]+)", new).group(1), 16))):
     check(name, pc, k[name], pc)
+for name in ('subp', 'subpc', 'subpr'):   # SPLIT's polygon-job entries (the PAR images)
+    m = re.search(rf"assign k_{name} = .*// pc 0x([0-9a-f]+)", new)
+    if m:
+        check(name, int(m.group(1), 16), k[name], int(m.group(1), 16))
 print('checks', ' '.join(f'{x} {c}' for x, c in n.items()), '; t_imm table equal (128)')
 if bad:
     print(f'FAIL: {len(bad)} wrong, first {bad[:3]}')

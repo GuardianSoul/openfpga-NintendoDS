@@ -17,7 +17,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "04cecc678a5fce5274021a1ee453234902085d64"
 TOOLS = Path("build/tools/oss-cad-suite/bin")
-MODEL = Path("build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v")
+MODEL = Path("/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v")
 STATUS = Path("/home/user/Git/NDS_Pocket/build/coordinator/units/DirectionReview.json")
 
 

@@ -33,13 +33,24 @@ import sys
 # A/B/X/Y Button, then Screen Rotation. The RTL names stay (TAGS). 0.5.1 :
 # Screen Rotation first, and the gesture option Button is "None" (the button
 # reaches the game).
+# Touch Point (8) is gone from the list (2026-12-15): which buttons carry a point is the Mark Points
+# mask's choice now, and a point is where a gesture starts from rather than a mode of its own. 3 bits a button
 GESTURES = [(0, 'None'), (1, 'Touch'), (2, 'Circle'), (3, 'Big Circle'), (4, 'Swipe Up'),
-            (5, 'Swipe Left'), (6, 'Swipe Down'), (7, 'Swipe Right')]
+            (5, 'Swipe Left'), (6, 'Swipe Down'), (7, 'Swipe Right'), (8, 'Rub')]
+# Rub (the maintainer 2026-12-15) is code 8, which needs a 4th bit per button: the gesture field goes 3 -> 4 bits wide
+GEST_W = 4
 SETTINGS = [
-    # Rotation (2026-10-28, docs/screen-orientation.md): the stacked layout through the APF scaler's
-    # rotated modes 2 (Left) and 3 (Right) for book-style games
-    ('Screen Rotation', 8, 0x5000_0010, 4, 2, 0, [
-        (0, 'Off'), (1, 'Left'), (2, 'Right')]),
+    # Screen Mode (2026-12-15): one list for the four settings it replaces — Screen Rotation (id 8,
+    # 2026-10-28, docs/screen-orientation.md), Screen Gap (id 18, 2026-12-14, the NDS Plus fork), Picture in
+    # Picture (id 22, 2026-12-14, issue #19) and PiP: Entry Corner (id 23). They were already mutually
+    # exclusive in the RTL (core_top_ds pip_on: PiP only unrotated, and it outranks Fill Single Screen; the gap and the rotation are
+    # stacked-layout only), so the menu says so too. Rotate CW is the old Right (clockwise), Rotate CCW the
+    # old Left. Ids 8, 18, 22 and 23 are not reused; a saved Screen Rotation / Gap / PiP choice does not
+    # carry over (the Pocket keys saved settings by id). The corner the small screen starts in is gone with
+    # Entry Corner: the Screen Toggle combo walks a fixed ring (nds_controls pip_pos)
+    ('Screen Mode', 25, 0x5000_0040, 4, 3, 0, [
+        (0, 'Default'), (1, 'Show Screen Gap'), (2, 'PiP: Bottom Screen'), (3, 'PiP: Top Screen'),
+        (4, 'Rotate CW'), (5, 'Rotate CCW')]),
     # Fill Single Screen (2026-11-14 as "Aspect Ratio: Original / Fill Screen"; a checkbox since 2026-12-01, as
     # openfpga-PlayStation's "Fill Screen" of 2026-11-29; same id, address and bit, so saved choices carry over): single-screen
     # layouts only (top only, bottom only) go through video.json mode 6 at the Pocket's 10:9, 16:9 docked. Stacked
@@ -56,29 +67,41 @@ SETTINGS = [
     # 2026-11-27; main 94c836cb6 had moved the combo first as a workaround)
     ('Screen Toggle', 16, 0x5000_0014, 18, 2, 0, [
         (1, 'Off'), (0, 'SELECT + L/R')]),
-    ('Cursor Toggle', 17, 0x5000_0018, 1, 1, 0, [
+    # "Touch Toggle" (2026-12-15; was "Cursor Toggle"): the same id, address and bit
+    ('Touch Toggle', 17, 0x5000_0018, 1, 1, 0, [
         (1, 'Off'), (0, 'SELECT + A/B/X/Y')]),
-    # Cursor Speed: Slow 1, Normal 3, Fast 6 px/frame (the maintainer wants it faster;
-    # ids 3 and 5 were earlier speed sets, so a new id resets saved positions)
-    ('Touch: Cursor Speed', 6, 0x5000_0008, 2, 2, 1, [
-        (0, 'Slow'), (1, 'Normal'), (2, 'Fast')]),
+    # "Touch: D-Pad Cursor" (2026-12-15; was "Touch: Cursor Speed"), listed above the buttons. None lets
+    # the D-pad reach the game instead of moving the cursor; Slow 1, Normal 3, Fast 6 px/frame as before, and
+    # Normal stays the default. The old values shift: 0 was Slow, 2 was Fast
+    ('Touch: D-Pad Cursor', 6, 0x5000_0008, 2, 2, 2, [
+        (0, 'None'), (1, 'Slow'), (2, 'Normal'), (3, 'Fast')]),
     # A/B/X/Y in touch mode (2026-11-06, nds_controls.sv): a game button, the pen, or a gesture drawn
     # from the cursor; A is the pen and B/X/Y reach the game by default, as before. Named "Touch: A
     # Button" etc. (2026-11-06); the RTL keeps the SET_A_IN_TOUCH_MODE_* names (TAGS)
-] + [(f'Touch: {b} Button', vid, addr, bit, 3, dv, GESTURES)
-     for b, vid, addr, bit, dv in [('A', 11, 0x5000_001C, 6, 1), ('B', 12, 0x5000_0020, 9, 0),
-                                   ('X', 13, 0x5000_0024, 12, 0), ('Y', 14, 0x5000_0028, 15, 0)]]
-PACKET_BITS = 20
+] + [(f'Touch: {b} Button', vid, addr, bit, GEST_W, dv, GESTURES)   # 4 bits for Rub (packet bits 20-35)
+     for b, vid, addr, bit, dv in [('A', 11, 0x5000_001C, 20, 1), ('B', 12, 0x5000_0020, 24, 0),
+                                   ('X', 13, 0x5000_0024, 28, 0), ('Y', 14, 0x5000_0028, 32, 0)]] + [
+    # Touch: Mark Points (2026-12-16), last, under the buttons it marks: a check. Turned on it starts setup: the firmware (sw/scpu/cache.c)
+    # asks in turn for every button above that isn't None; that button places its point at the cursor, START leaves
+    # it without one. Turned off it forgets the points. Saved on, a launch changes nothing. (Id 24 at 0x5000003C was a 16-option mask of the buttons until then)
+    ('Touch: Mark Points', 26, 0x5000_0044, 7, 1, 0, [
+        (0, 'Off'), (1, 'On')]),
+]
+PACKET_BITS = 36
 MAX_LABEL = 19   # 18 until "Touch: Cursor Speed" (2026-11-06); the menu showed 19 in #217
 # RTL names of settings renamed in the menu, so the header's localparams stay put
-TAGS = {f'Touch: {b} Button': f'{b}_IN_TOUCH_MODE' for b in 'ABXY'} | {'Touch: Cursor Speed': 'CURSOR_SPEED',
-        'Screen Toggle': 'SELECT_LR', 'Cursor Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO'}
-CHECKS = {15}    # APF 'check' variables (ids): Fill Single Screen
+TAGS = {f'Touch: {b} Button': f'{b}_IN_TOUCH_MODE' for b in 'ABXY'} | {'Touch: D-Pad Cursor': 'DPAD_CURSOR',
+        'Screen Toggle': 'SELECT_LR', 'Touch Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO', 'Touch: Mark Points': 'SETUP_POINTS'}
+ACTIONS = set()   # APF 'action' variables (ids): a write each press, the value ignored
+CHECKS = {15, 26} # APF 'check' variables (ids): Fill Single Screen, Touch: Mark Points (Screen Gap joined Screen Mode, 2026-12-15)
 
 
 def interact_variables():
     out = []
     for name, vid, addr, _, _, default, options in SETTINGS:
+        if vid in ACTIONS:
+            out.append({'name': name, 'id': vid, 'type': 'action', 'enabled': True, 'address': f'0x{addr:08X}', 'value': 1})
+            continue
         if vid in CHECKS:
             assert sorted(v for v, _ in options) == [0, 1], name
             out.append({'name': name, 'id': vid, 'type': 'check', 'enabled': True, 'persist': True,
@@ -111,8 +134,8 @@ def main():
     ap.add_argument('--svh')
     ap.add_argument('--check')
     a = ap.parse_args()
-    for name, _, addr, bit, width, dv, options in SETTINGS:
-        assert addr >> 8 == 0x500000 and bit + width <= PACKET_BITS and dv in [v for v, _ in options], name
+    for name, vid, addr, bit, width, dv, options in SETTINGS:
+        assert addr >> 8 == 0x500000 and bit + width <= PACKET_BITS and (vid in ACTIONS or dv in [v for v, _ in options]), name
         assert all(v < 1 << width for v, _ in options), name
         for label in [name] + [t for _, t in options]:
             assert len(label) <= MAX_LABEL, f'menu label too long ({len(label)} > {MAX_LABEL}): {label!r}'

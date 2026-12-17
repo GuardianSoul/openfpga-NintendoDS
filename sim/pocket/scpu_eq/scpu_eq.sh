@@ -20,7 +20,7 @@ if [ -n "${MUTATE_FILE:-}" ]; then
     case "$MUTATE_FILE" in
     *.sv) sed -i -e "$MUTATE_EXPR" "$out/new.sv"; cmp -s rtl/pocket/nds_cart_scpu.sv "$out/new.sv" && { echo "mutation did not change it"; exit 2; } ;;
     *.c)  cp sw/scpu/cache.c "$out/cache.c"; sed -i -e "$MUTATE_EXPR" "$out/cache.c"; cmp -s sw/scpu/cache.c "$out/cache.c" && { echo "mutation did not change it"; exit 2; }
-          clang --target=riscv32 -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -fno-builtin -fuse-ld=lld -Wl,--relax-gp -Wl,-T,sw/scpu/link.ld sw/scpu/start.s "$out/cache.c" -o "$out/cache.elf"
+          clang --target=riscv32 -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -fno-builtin -Isw/scpu -fuse-ld=lld -Wl,--relax-gp -Wl,-T,sw/scpu/link.ld sw/scpu/start.s "$out/cache.c" -o "$out/cache.elf"
           llvm-objcopy -O binary "$out/cache.elf" "$out/new.bin" ;;
     esac
 fi

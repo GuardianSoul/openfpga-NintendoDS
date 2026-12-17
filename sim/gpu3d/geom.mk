@@ -6,7 +6,7 @@
 GEOM_BUILD ?= build/geom
 GEOM_G     ?=                        # extra -G parameters (e.g. -GDIV_R4=1; use with GEOM_BUILD=...)
 GEOM_RTL   := rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_ram.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv \
-              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
+              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
               rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv
 # GEOM_DSCLIP 0: gpu3d_gxeng's clipper rules as the core has them since the plan-next section 18 relax (DS_STRIPCLIP,
 # DS_FARREJ, DS_CLIPRED 0, melonDS's clipping), against a census build with melonDS's clipping (tools/melonds-census/
@@ -30,7 +30,7 @@ GEOM_TRACE ?= build/census/kh358/gx.bin
 
 .PHONY: geom-ucode test-geom geom-trace
 
-rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
+rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
 	$(PYTHON) tools/gxasm/ucode.py
 
 # register-file addresses for the test bench (written with the control store)

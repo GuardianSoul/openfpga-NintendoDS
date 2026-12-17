@@ -21,4 +21,4 @@ verilator --binary -j 8 -O3 --x-assign fast --x-initial fast -Wno-fatal -Wno-WID
     --top-module tb_snd_eq --Mdir "$work/obj" "$work"/old/*.sv "$work"/new/*.sv "$root/rtl/ds/nds_dsp_add.sv" "$root/sim/sound/equiv/tb_snd_eq.sv" \
     > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 2; }
 echo "rtl/sound against $(git -C "$root" rev-parse --short "$ref")${MUTATE_FILE:+ (new side mutated: $MUTATE_FILE: $MUTATE_EXPR)}"
-"$work/obj/Vtb_snd_eq" +cycles=$cycles +seed=$seed +half=$half | grep -E "^(EQUIVALENT|DIFFER|cycle)"
+"$work/obj/Vtb_snd_eq" +cycles=$cycles +seed=$seed +half=$half | grep -E "^(EQUIVALENT|DIFFER|cycle|cov)"

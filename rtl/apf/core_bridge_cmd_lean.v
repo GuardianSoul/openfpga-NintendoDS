@@ -16,7 +16,9 @@
 // because it should report PLL lock status
 //
 
-module core_bridge_cmd_lean (
+// DT_SDP (core_top_ds): the data table in one simple-dual-port M10K (nds_dt_sdp: the bridge's accesses first, the
+// core's reads report datatable_hold); 0: mf_datatable, a true-dual-port pair of blocks, as the template
+module core_bridge_cmd_lean #(parameter DT_SDP = 0) (
 
 input   wire            clk,
 output  reg             reset_n,
@@ -96,7 +98,8 @@ input   wire    [31:0]  target_buffer_resp_struct,  // bus address of the memory
 input   wire    [9:0]   datatable_addr,
 input   wire            datatable_wren,
 input   wire    [31:0]  datatable_data,
-output  wire    [31:0]  datatable_q
+output  wire    [31:0]  datatable_q,
+output  wire            datatable_hold     // DT_SDP: the core's read of the last two clocks was the bridge's
 
 );
 
@@ -555,6 +558,16 @@ end
     reg     [9:0]   b_datatable_addr;
     reg             b_datatable_wren;
 
+generate if (DT_SDP) begin : g_dts
+    // the bridge's window: its address (registered with b_datatable_addr) in the table (0xF8xx2xxx)
+    reg b_dt_own = 0;
+    always @(posedge clk) b_dt_own <= bridge_addr[31:24] == 8'hF8 && bridge_addr[15:12] == 4'h2;
+    nds_dt_sdp idt (
+        .clk(clk), .b_addr(b_datatable_addr[7:0]), .b_own(b_dt_own), .b_wren(b_datatable_wren), .b_data(bridge_wr_data_in),
+        .b_q(b_datatable_q), .a_addr(datatable_addr[7:0]), .a_wren(datatable_wren), .a_data(datatable_data),
+        .a_q(datatable_q), .a_hold(datatable_hold));
+end else begin : g_dtt
+    assign datatable_hold = 1'b0;
 mf_datatable idt (
     .address_a      ( datatable_addr ),
     .address_b      ( b_datatable_addr ),
@@ -567,6 +580,7 @@ mf_datatable idt (
     .q_a            ( datatable_q ),
     .q_b            ( b_datatable_q )
 );
+end endgenerate
 
 
 endmodule

@@ -2,14 +2,14 @@
 // include path; sim/gpu3d/eng_eq/build.sh). gpu3d_gxeng_r0 is the base's gpu3d_gxeng, renamed; it runs open loop
 // beside u_eng on the same inputs, and every output, the test-result word included, is compared at every clock.
     logic        r0_e_pop, r0_swap_ack, r0_oc_valid, r0_oc_rej, r0_oc_quad, r0_boxres, r0_test_done, r0_ovf_set;
-    logic [8:0]  r0_e_addr, r0_dp;
+    logic [EAW-1:0] r0_e_addr; logic [$bits(dp)-1:0] r0_dp;
     logic [11:0] r0_npoly; logic [12:0] r0_nvert;
     logic        r0_mrd_ack, r0_mrd_cap; logic [31:0] r0_mrd_data, r0_tst_q;
     logic        r0_po_valid, r0_po_type, r0_po_wv; logic [127:0] r0_po_data; logic [10:0] r0_po_index;
     logic [1:0]  r0_po_wk; logic [31:0] r0_po_wd;
     logic        r0_ks_we, r0_sort_go, r0_sort_manual; logic [10:0] r0_ks_idx; logic [16:0] r0_ks_key; logic [11:0] r0_sort_n;
     logic        r0_so_we, r0_so_done; logic [10:0] r0_so_pos, r0_so_idx; logic [10:0] r0_dbg_upc; logic r0_idle;
-    gpu3d_gxeng_r0 #(.SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED),
+    gpu3d_gxeng_r0 #(.EAW(EAW), .RF_PUMP(RF_PUMP), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .SPLIT(SPLIT), .SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED),
                      .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .PAR(GX_PAR),
                      .VC_M10K(ENG_TM10K), .STK_M10K(ENG_M10K), .VOC_M10K(ENG_TM10K)) u_eng_r0 (
         .clk, .clk_2x, .rst, .e_addr(r0_e_addr), .e_data, .mx, .e_avail, .e_pop(r0_e_pop), .e_more, .dp(r0_dp), .zerodot,

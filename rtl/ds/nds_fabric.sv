@@ -298,6 +298,11 @@ module nds_fabric #(
     // ---------------------------------------------------------------- line buffers
     logic [1:0]   cls;           // 0 ARM9, 1 ARM7 and sound, 2 DMA (3: DMA_RA's second DMA line)
     logic         dsl;           // DMA_RA: the DMA's line is slot 3
+    // BIT5 (DMA_RA with 32-byte lines): a DMA line sits in slot 2 + its address bit 5, so a unit's line and the
+    // read-ahead's (the next one) are always in different slots and the slot needs no choosing: d3 is the source's bit 5,
+    // the read-ahead's slot its own line's. Tags keep bits 21:6. Differs from the free choice only when DMA channels
+    // that preempt each other use two lines with the same bit 5 (one more line fill; core-vs-ds R130 row)
+    localparam bit BIT5 = DMA_RA != 0 && DMA_B8 != 0;
     assign cls = mst == 2'd0 ? {1'b1, dsl} : mst == 2'd1 ? 2'd0 : 2'd1;
     logic [3:0]   lb_v;
     logic [21:4]  lb_tag [4];
@@ -314,7 +319,8 @@ module nds_fabric #(
 `endif
     logic [3:0]   t_eq5, t_eq;
     always_comb for (int c = 0; c < 4; c++) begin
-        t_eq5[c] = lb_tag[c][21:5] == tag_compare_addr[21:5];
+        t_eq5[c] = BIT5 && c >= 2 ? lb_tag[c][21:6] == tag_compare_addr[21:6] && tag_compare_addr[5] == (c == 3)
+                                  : lb_tag[c][21:5] == tag_compare_addr[21:5];
         t_eq[c]  = t_eq5[c] && ((DMA_B8 != 0 && c >= 2) || lb_tag[c][4] == tag_compare_addr[4]);
     end
     wire          lb_hit = lb_v[cls] && t_eq[cls];
@@ -335,7 +341,7 @@ module nds_fabric #(
 `ifdef FAB_RASL_MUT
     wire          ra_sl = dsl;                                  // (mutant: the unit's own line)
 `else
-    wire          ra_sl = !dsl;
+    wire          ra_sl = BIT5 ? ra_q[5] : !dsl;
 `endif
     // DMA_B8: the two DMA lines hold 32 bytes each, words {1, slot, word}; the others keep 16 at {0, 0, class, word}
     generate if (DMA_B8 != 0) begin : g_lb8
@@ -403,10 +409,15 @@ module nds_fabric #(
     // selected slot. Only a read needs the source comparison for slot 3.
 `ifdef FAB_DMA_SLOT_MUT
     wire d3 = 1'b0;  // mutant: ignore a valid slot-3 source hit
+`elsif FAB_BIT5_MUT
+    wire d3 = BIT5 ? dm_src[4] : !dm_we && d3s;   // (mutant: the slot from bit 4)
 `else
-    wire d3 = !dm_we && d3s;
+    wire d3 = BIT5 ? dm_src[5] : !dm_we && d3s;
 `endif
-    wire dm_hit = !dm_we && dm_src[31:24] == 8'h02 && ((lb_v[2] && lb_tag[2][21:5] == dm_qs[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == dm_qs[4])) || d3s);
+    // (BIT5: each slot's compare against bits 21:6, the source's bit 5 picks the slot)
+    wire dh2 = BIT5 ? lb_v[2] && lb_tag[2][21:6] == dm_qs[21:6] && !dm_src[5] : lb_v[2] && lb_tag[2][21:5] == dm_qs[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == dm_qs[4]);
+    wire dh3 = BIT5 ? lb_v[3] && lb_tag[3][21:6] == dm_qs[21:6] && dm_src[5] : d3s;
+    wire dm_hit = !dm_we && dm_src[31:24] == 8'h02 && (dh2 || dh3);
     // synthesis translate_off
     always_ff @(posedge clk)
         if (!rst && dm_req && !dm_we && dm_src !== dm_addr)
@@ -513,7 +524,8 @@ module nds_fabric #(
 `ifdef FAB_RAHAS_MUT
     wire ra_has = (lb_v[2] && lb_tag[2] == uq) || (lb_v[3] && lb_tag[2] == uq);      // (mutant: slot 3 by slot 2's tag)
 `else
-    wire ra_has = (lb_v[2] && lb_tag[2][21:5] == uq[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == uq[4]))
+    wire ra_has = BIT5 ? (uq[5] ? lb_v[3] && lb_tag[3][21:6] == uq[21:6] : lb_v[2] && lb_tag[2][21:6] == uq[21:6])
+               : (lb_v[2] && lb_tag[2][21:5] == uq[21:5] && (DMA_B8 != 0 || lb_tag[2][4] == uq[4]))
                || (lb_v[3] && lb_tag[3][21:5] == uq[21:5] && (DMA_B8 != 0 || lb_tag[3][4] == uq[4]));
 `endif
     wire ra_start = DMA_RA != 0 && ra_st == RA_IDLE && sd_st == SD_IDLE && !(DMA_PW != 0 && pw_v) && !(sn_req && sn_addr[31:24] == 8'h02)
@@ -702,7 +714,7 @@ module nds_fabric #(
                 else st <= S_IDLE;
         endcase
         // DMA_RA: the read-ahead's line is invalid while it fills, then valid
-        if (ra_start) lb_v[{1'b1, !dsl}] <= 1'b0;
+        if (ra_start) lb_v[{1'b1, BIT5 ? ra_q[5] : !dsl}] <= 1'b0;
         if (ra_fill && mr_rvalid && fw == (DMA_B8 != 0 ? 3'd7 : 3'd3)) begin lb_v[{1'b1, ra_sl}] <= 1'b1; lb_tag[{1'b1, ra_sl}] <= ra_q; end
         // the sound side path's writes leave no stale line behind: they drop
         // every line (sound writes main RAM only for capture; a dropped line

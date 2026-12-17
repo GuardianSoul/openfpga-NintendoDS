@@ -1011,13 +1011,21 @@ endmodule
 // One copy of the GX register file. A and B read on the system edge.
 // The buffered write uses B at the intervening edge, with B read disabled
 // so qb keeps the previous read for the whole operand cycle.
-module gpu3d_gxrf (
+module gpu3d_gxrf #(
+    // W2 (gpu3d_gxeng RF_W2): a second write, through port A pumped as port B is: port A reads ra at the clk_sys-aligned
+    // clk_2x edge and writes the second registered write (we2, wa2, wd2) at the middle one. The two writes are of
+    // different words (gpu3d_gxeng: the front's vertex words on the second)
+    parameter bit W2 = 1'b0
+) (
     input  logic        clk, clk_2x,
     input  logic [10:0] ra,
-    input  logic [9:0]  rb,
+    input  logic [10:0] rb,        // (bit 10: gpu3d_gxeng CMX's pair copies alone)
     input  logic        we,
     input  logic [10:0] wa,
     input  logic [31:0] wd,
+    input  logic        we2,
+    input  logic [10:0] wa2,
+    input  logic [31:0] wd2,
     output logic [31:0] qa, qb
 );
     // These clocks also feed pumped caches. Keep the RF phase registers
@@ -1028,25 +1036,44 @@ module gpu3d_gxrf (
     logic [10:0] wa_q;
     logic [31:0] wd_q;
 
+    logic we2_q = 1'b0;
+    logic [10:0] wa2_q;
+    logic [31:0] wd2_q;
     always_ff @(posedge clk) begin
         sys_phase <= ~sys_phase;
         we_q <= we;
         wa_q <= wa;
         wd_q <= wd;
+        if (W2) begin we2_q <= we2; wa2_q <= wa2; wd2_q <= wd2; end
     end
     always_ff @(posedge clk_2x) phase_q <= sys_phase;
+    // W2: port A's select is a register of its own, mid as of this half (the middle-edge write half after a clk_sys
+    // edge): at each clk_2x edge it takes the coming half's value, !mid as the edge finds it. Port B keeps mid; port A
+    // on mid as well doubled phase_q's load onto both ports' address, enable and data selects (block fit #3734: clk_2x
+    // -0.901 ns). After the first clk_sys edge mid_a equals mid
+    (* preserve, dont_merge *) logic mid_a = 1'b0;
+    always_ff @(posedge clk_2x) if (W2) mid_a <= sys_phase == phase_q;
 
     wire mid = sys_phase != phase_q;
-    wire [10:0] b_addr = mid ? wa_q : {1'b0, rb};
+    wire [10:0] b_addr = mid ? wa_q : rb;
     wire b_write = mid && we_q;
 `ifdef GX_RF_READ_MUT
     wire b_read = 1'b1;
 `else
     wire b_read = !mid;
 `endif
+    // W2: port A as port B, the second write at the middle edge
+    wire [10:0] a_addr = (W2 && mid_a) ? wa2_q : ra;
+    wire a_write = W2 && mid_a && we2_q;
+`ifdef GX_RF_W2_READ_MUT
+    wire a_read = 1'b1;                                  // (mutant: port A reads during the second write)
+`else
+    wire a_read = !(W2 && mid_a);
+`endif
 `ifdef ALTERA_RESERVED_QIS
     wire [34:0] a_result, b_result;
     wire [34:0] write_data = {3'd0, wd_q};
+    wire [34:0] write_data2 = {3'd0, wd2_q};
     assign qa = a_result[31:0];
     assign qb = b_result[31:0];
 
@@ -1062,13 +1089,14 @@ module gpu3d_gxrf (
                 .outdata_reg_a("UNREGISTERED"), .outdata_reg_b("UNREGISTERED"),
                 .address_reg_b("CLOCK1"), .indata_reg_b("CLOCK1"),
                 .wrcontrol_wraddress_reg_b("CLOCK1"),
+                .read_during_write_mode_port_a("NEW_DATA_NO_NBE_READ"),
                 .read_during_write_mode_port_b("NEW_DATA_NO_NBE_READ"),
                 .read_during_write_mode_mixed_ports("DONT_CARE"),
                 .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
             ) u_ram (
-                .clock0(clk), .clock1(clk_2x),
-                .rden_a(1'b1), .rden_b(b_read),
-                .address_a(ra), .data_a(5'd0), .wren_a(1'b0),
+                .clock0(W2 ? clk_2x : clk), .clock1(clk_2x),
+                .rden_a(a_read), .rden_b(b_read),
+                .address_a(a_addr), .data_a(W2 ? write_data2[5*lane +: 5] : 5'd0), .wren_a(a_write),
                 .q_a(a_result[5*lane +: 5]),
                 .address_b(b_addr), .data_b(write_data[5*lane +: 5]),
                 .wren_b(b_write), .q_b(b_result[5*lane +: 5])
@@ -1078,10 +1106,27 @@ module gpu3d_gxrf (
 `else
     logic [31:0] mem [0:2047];
     initial for (int k = 0; k < 2048; k++) mem[k] = '0;
-    always_ff @(posedge clk) qa <= mem[ra];
-    always_ff @(posedge clk_2x) begin
-        if (b_write) mem[b_addr] <= wd_q;
-        if (b_read) qb <= b_write ? wd_q : mem[b_addr];
-    end
+    // synthesis translate_off
+    bit seen_sys = 1'b0;
+    always_ff @(posedge clk) seen_sys <= 1'b1;
+    // synthesis translate_on
+    generate if (W2) begin : g_a2
+        always_ff @(posedge clk_2x) begin
+            if (a_write) mem[a_addr] <= wd2_q;
+            if (b_write) mem[b_addr] <= wd_q;
+            if (a_read) qa <= a_write ? wd2_q : mem[a_addr];
+            if (b_read) qb <= b_write ? wd_q : mem[b_addr];
+            // synthesis translate_off
+            if (a_write && b_write && a_addr == b_addr) $error("gpu3d_gxrf: both ports write %03x", a_addr);
+            if (seen_sys && mid_a != mid) $error("gpu3d_gxrf: port A's select %0d, the phase's %0d", mid_a, mid);
+            // synthesis translate_on
+        end
+    end else begin : g_a1
+        always_ff @(posedge clk) qa <= mem[ra];
+        always_ff @(posedge clk_2x) begin
+            if (b_write) mem[b_addr] <= wd_q;
+            if (b_read) qb <= b_write ? wd_q : mem[b_addr];
+        end
+    end endgenerate
 `endif
 endmodule

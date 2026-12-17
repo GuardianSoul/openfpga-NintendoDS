@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse,importlib.util,json,time
 R=Path(__file__).resolve().parents[3];ap=argparse.ArgumentParser();ap.add_argument('--out',required=True);B=R/ap.parse_args().out;assert not B.exists();B.mkdir()
 sp=importlib.util.spec_from_file_location('runner',R/'sim/gpu3d/edge_span_service/runner.py');run=importlib.util.module_from_spec(sp);sp.loader.exec_module(run)
-V=Path('build/tools/oss-cad-suite/bin');vendor=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+V=Path('build/tools/oss-cad-suite/bin');vendor=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 s=(R/'rtl/gpu3d/gpu3d_front_records.sv').read_text();n='.byteena_a({we_late,we_late,we_early,we_early})';bad='.byteena_a({we_late,we_late,we_early ^ 1\'($test$plusargs("wrong_native_byte")),we_early})';assert s.count(n)==1;probe=s.replace(n,bad);assert probe.replace(bad,n)==s
 native=probe.replace('gpu3d_front_record_slice','native_slice').replace('gpu3d_front_records','native_records')
 (B/'actual.sv').write_text('`define ALTERA_RESERVED_QIS\n'+native+'\n`undef ALTERA_RESERVED_QIS\n'+s)

@@ -50,3 +50,18 @@
     ldr     r0, =CP15_CTRL_ON
     mcr     p15, 0, r0, c1, c0, 0
 .endm
+
+@ D_GEOM ls, w, t: the D-cache's shape from the testbench's marker at 0x0203FFF8 ("GE", log2 of a way's size, ways),
+@ else the DS's (1 KB ways, 4 ways): ls = log2 of the stride between the lines of one set, w = the ways. CP15's cache
+@ type reports the DS's geometry whatever the build has (core-vs-ds R94), so the tests that fill a set read this.
+.macro D_GEOM ls, w, t
+    ldr     \t, =0x0203FFF8
+    ldr     \t, [\t]
+    ldr     \w, =0x4745
+    cmp     \w, \t, lsr #16
+    movne   \ls, #10
+    movne   \w, #4
+    andeq   \w, \t, #0xFF
+    moveq   \ls, \t, lsr #8
+    andeq   \ls, \ls, #0xFF
+.endm

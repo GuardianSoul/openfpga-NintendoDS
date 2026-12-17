@@ -16,6 +16,7 @@
 // vertex beats, gpu3d_raster's ps_* layout); at the swap the render order
 // follows as (position, polygon index) pairs (so_*).
 module gpu3d_geom #(
+    parameter int EAW = 9,             // gpu3d_gxfront EAW: the GX entry RAM's address bits
     parameter bit GAT_FE = 1'b0,       // gpu3d_gxfront GAT_FE (core_top_ds RAM_MOVE 4)
     parameter bit SMALL = 1'b1,        // see gpu3d_gxeng
     parameter bit DS_STRIPCLIP = 1'b0, // see gpu3d_gxeng (0 since the plan-next section 18 relax)
@@ -24,6 +25,7 @@ module gpu3d_geom #(
     parameter bit GX_CHEAP = 1'b1,     // gpu3d_gxfront CHEAP: GX cheap timing (2026-10-25); 0: melonDS's timing
     parameter bit DIV_R4 = 1'b1,       // gpu3d_gxeng: the divider two quotient bits per clock (#576/#577: +22 ALMs)
     parameter bit RF_PUMP = 1'b0,      // gpu3d_gxeng: one register-file copy, using clk_2x
+    parameter bit RF_W2 = 1'b0,        // gpu3d_gxeng (RF_PUMP, SPLIT): the front's vertex words on a second write
     parameter bit DIV_P2X = 1'b1,      // gpu3d_gxeng: those two bits from one subtractor on clk_2x (gpu3d_gxdiv P2X; clk_2x must run)
     parameter bit USORT = 1'b1,        // see gpu3d_gxeng: 1 sorts in the engine's microcode, no gpu3d_gxsort
     parameter bit LUNIT = 1'b0,        // see gpu3d_gxeng: 1 adds the lighting unit gpu3d_gxlight (with USORT)
@@ -36,6 +38,7 @@ module gpu3d_geom #(
     parameter bit FU_BG = 1'b0,        // see gpu3d_gxeng (GX_PAR 3): the finish unit's phase 1 in the background
     parameter bit MS = 1'b0,           // see gpu3d_gxeng (GX_PAR 3): the clip-matrix rebuild on the vector MAC
     parameter bit SPLIT = 1'b0,        // see gpu3d_gxeng (GX_PAR 3): the hardwired vertex front
+    parameter bit PU_CM = 1'b1,        // see gpu3d_gxeng (SPLIT with MS): the commit in the polygon unit
     parameter bit FF_TC1 = 1'b0,       // see gpu3d_gxeng (with FF)
     parameter int GX_PAR = 0,          // see gpu3d_gxeng PAR: the number of GX_PAR steps, cumulative (docs/geometry-engine-par.md); with FF
     parameter bit ENG_M10K = 1'b1,     // gpu3d_gxeng VC_M10K, STK_M10K, VOC_M10K: its three MLAB tables in M10K (+3 blocks, -4 MLAB LABs)
@@ -115,7 +118,7 @@ module gpu3d_geom #(
 );
     // ---- front
     logic [3:0]  tpend;
-    logic [8:0]  e_addr, mx, dp;
+    logic [EAW-1:0] e_addr, mx, dp;
     logic        dg_full, dg_exec;    // diagnostics from the front
     logic [39:0] e_data;
     logic        oc_valid, oc_rej, oc_quad, flush_req, test_exec;
@@ -133,7 +136,7 @@ module gpu3d_geom #(
     logic        e_avail, e_pop, e_more;
     logic        f_wack, f_rack, f_rvalid, f_wdrained;
     logic [31:0] f_rdata;
-    gpu3d_gxfront #(.GAT_FE(GAT_FE), .CHEAP(GX_CHEAP), .PRE(1'b1), .SPILL(SPILL), .SP_ON(SP_ON), .GATH16(GATH16), .SP_LEAN(SP_LEAN), .SP_AW(SP_AW)) u_front (
+    gpu3d_gxfront #(.EAW(EAW), .GAT_FE(GAT_FE), .CHEAP(GX_CHEAP), .PRE(1'b1), .SPILL(SPILL), .SP_ON(SP_ON), .GATH16(GATH16), .SP_LEAN(SP_LEAN), .SP_AW(SP_AW)) u_front (
         .clk, .rst, .tick, .geom_en, .vblank,
         .wr_req, .wr_be(io_be), .wr_addr(io_addr), .wr_data(io_wdata), .wr_pre, .wr_wait(io_wait),
         .gxstat, .zerodot, .flush_req, .irq(irq_gxfifo), .dma_low(dma_gx_low), .gx_stall,
@@ -282,7 +285,7 @@ module gpu3d_geom #(
     logic [11:0] sort_n;
     logic        e_so_we, e_so_done;
     logic [10:0] e_so_pos, e_so_idx;
-    gpu3d_gxeng #(.SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .RF_PUMP(RF_PUMP), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .SPLIT(SPLIT), .PAR(GX_PAR),
+    gpu3d_gxeng #(.EAW(EAW), .SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .RF_PUMP(RF_PUMP), .RF_W2(RF_W2), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .PU_CM(PU_CM), .SPLIT(SPLIT), .PAR(GX_PAR),
                   .VC_M10K(ENG_TM10K), .STK_M10K(ENG_M10K), .VOC_M10K(ENG_TM10K)) u_eng (
         .clk, .clk_2x, .rst, .e_addr, .e_data, .mx, .e_avail, .e_pop, .e_more, .dp, .zerodot,
         .swap_go, .swap_ack, .oc_valid, .oc_rej, .oc_quad,

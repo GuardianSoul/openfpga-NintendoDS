@@ -10,7 +10,7 @@ out=build/cart_eq; rm -rf "$out"; mkdir -p "$out"
 git show "$ref:rtl/ds/nds_cart.sv" | sed 's/^module nds_cart /module nds_cart_ref /' > "$out/cart_ref.sv"
 grep -q "module nds_cart_ref" "$out/cart_ref.sv"
 verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL \
-    --top-module tb_cart_eq --Mdir "$out/obj" "$dut" "$out/cart_ref.sv" sim/ds/cart_eq/tb_cart_eq.sv > "$out/build.log" 2>&1 \
+    --top-module tb_cart_eq --Mdir "$out/obj" "$dut" "$out/cart_ref.sv" rtl/ds/nds_dsp_add.sv rtl/gpu3d/gpu3d_ram.sv sim/ds/cart_eq/tb_cart_eq.sv > "$out/build.log" 2>&1 \
     || { grep -E "%Error" "$out/build.log" | head; exit 1; }
 pass=0
 for s in $(seq 1 "$seeds"); do

@@ -492,6 +492,10 @@ int main(int argc, char** argv)
         if (!only.empty() && sc.name != only) continue;
         run++;
         Frame g;
+        // G3D_FEATSAME (with --feat-off): the RTL renders the feature-off scene too. The raster's edge fill rule reads
+        // DISP3DCNT bits 4-5 as written (338aef059), so with the scene's own bits AA/edge scenes differ from the
+        // golden in their edges alone; with the same scene the comparison is exact
+        Scene fsame = sc;
         if (!feat_off.empty())
         {
             // the golden renders the scene with the switched-off features
@@ -511,11 +515,12 @@ int main(int argc, char** argv)
                 f.polys.push_back(p);
             }
             golden_set_nolower(off("lower"));
+            if (getenv("G3D_FEATSAME")) fsame = f;
             g = render_golden(f);
             golden_set_nolower(false);
         }
         else g = render_golden(sc);
-        RtlResult r = render_rtl(sc, maxlat, all_polys, 1234 + si);
+        RtlResult r = render_rtl(fsame, maxlat, all_polys, 1234 + si);
         int bad = 0;
         for (int i = 0; i < 256 * 192; i++)
             if (g[i] != r.f[i])

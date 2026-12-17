@@ -69,7 +69,8 @@ module nds_cart #(
     logic [15:0] spc;               // AUXSPICNT but bit 7 (busy: spicnt below)
     logic [7:0]  spidata;
     logic        ro_start;          // ROMCTRL bit 31 (bit 23, ro_drq: below)
-    logic [39:0] cmd;               // byte 0 (the command) in [7:0]
+    logic [39:8] cmd;               // bytes 1-4 (the address); byte 0 (the command) only as its kind:
+    logic [1:0]  cmd_k;             // ROMCTRL's transfer kind from byte 0: B7 0, B8 1, any other 2 (taken at the write)
     // the last byte's 4 KiB page (bits 28:12 of rom_size - 1; the low bits are not used): the static size's page less
     // the borrow, in a DSP block (nds_dsp_add; D1: blocks freed in gpu2d_bg)
     logic [17:0] rl_s;
@@ -117,7 +118,25 @@ module nds_cart #(
 `else
     wire         sp_sel = sp_pos != 4'd0;
 `endif
-    logic [7:0]  sp_cmd, ir_cmd;
+    // the SPI command bytes only as the classes they are tested for (taken at the byte): sp_c 0 any other, 1 01, 2 02,
+    // 3 03, 4 05, 5 0A, 6 0B, 7 9F, 8 D8, 9 DB; the IR byte as 00 / 08 (+spitrace keeps the bytes: simulation)
+    logic [3:0]  sp_c;
+    logic        ir_z, ir_8;
+`ifndef ALTERA_RESERVED_QIS
+    logic [7:0]  sp_cmd, ir_cmd;    // (simulation: the bytes themselves, for +spitrace)
+`endif
+    function automatic logic [3:0] spc_of(input logic [7:0] v);
+        case (v)
+            8'h01: spc_of = 4'd1; 8'h02: spc_of = 4'd2; 8'h03: spc_of = 4'd3; 8'h05: spc_of = 4'd4; 8'h0A: spc_of = 4'd5;
+`ifdef CART_SPC_MUT
+            8'h0B: spc_of = 4'd3;                                   // (mutant: FAST READ taken as READ)
+`else
+            8'h0B: spc_of = 4'd6;
+`endif
+            8'h9F: spc_of = 4'd7; 8'hD8: spc_of = 4'd8; 8'hDB: spc_of = 4'd9; default: spc_of = 4'd0;
+        endcase
+    endfunction
+    wire         sp_c3 = sp_c == 4'd5 || sp_c == 4'd6;   // bit 3 of 0A/0B (only read for 02/03/0A/0B)
     logic [3:0]  sp_st;             // status register: [3:2] WP bits, [1] write enable
     logic [19:0] sp_a;              // address of the command
     logic [7:0]  pf;                // the byte a read returns next
@@ -136,12 +155,12 @@ module nds_cart #(
         logic [3:0] sq;
         logic       pass, adr, rdc, wrc;
         sq   = ir ? sb_p - 4'd1 : sb_p;
-        pass = !ir || (sb_p != 4'd0 && ir_cmd == 8'h00);
+        pass = !ir || (sb_p != 4'd0 && ir_z);
         adr  = sq <= {1'b0, sv_ab};
-        rdc  = sp_cmd == 8'h03 || (sv_kind == 2'd1 && sp_cmd == 8'h0B) || (sv_kind == 2'd3 && sp_cmd == 8'h0B && sq != 4'd4);
-        wrc  = sp_cmd == 8'h02 || (sv_kind != 2'd3 ? sv_kind == 2'd1 && sp_cmd == 8'h0A : sp_cmd == 8'h0A);
-        sb_so = sb_go && pass && sv_kind != 2'd0 && sq != 4'd0 && sp_cmd != 8'h05 && !(sp_cmd == 8'h01 && sv_kind != 2'd3) &&
-                sp_cmd != 8'h9F && ((rdc && (sq == {1'b0, sv_ab} || !adr)) || (wrc && !adr && sp_st[1]));
+        rdc  = sp_c == 4'd3 || (sv_kind == 2'd1 && sp_c == 4'd6) || (sv_kind == 2'd3 && sp_c == 4'd6 && sq != 4'd4);
+        wrc  = sp_c == 4'd2 || (sv_kind != 2'd3 ? sv_kind == 2'd1 && sp_c == 4'd5 : sp_c == 4'd5);
+        sb_so = sb_go && pass && sv_kind != 2'd0 && sq != 4'd0 && sp_c != 4'd4 && !(sp_c == 4'd1 && sv_kind != 2'd3) &&
+                sp_c != 4'd7 && ((rdc && (sq == {1'b0, sv_ab} || !adr)) || (wrc && !adr && sp_st[1]));
     end
     // save memory accesses: one SPI access (so_*) and the erase engine
     typedef enum logic [1:0] { O_RD, O_WR, O_PRG } op_t;
@@ -235,7 +254,7 @@ module nds_cart #(
     always_ff @(posedge clk) begin
         irq <= 1'b0;
         if (rst) begin
-            rs <= R_IDLE; ro_start <= 1'b0; spc <= 16'h8000; cmd <= 40'd0;
+            rs <= R_IDLE; ro_start <= 1'b0; spc <= 16'h8000; cmd <= 32'd0; cmd_k <= 2'd2;
         end else begin
             // register writes
             if (wr) case (io_reg)
@@ -258,11 +277,14 @@ module nds_cart #(
                         if (!raw && a < 29'h8000) a = 29'h8000 | (a & 29'h1FF);
                         raddr <= {a[28:2], 2'b00};
                         left <= n;
-                        kind <= cmd[7:0] == 8'hB7 ? 2'd0 : cmd[7:0] == 8'hB8 ? 2'd1 : 2'd2;
+                        kind <= cmd_k;
                         rs <= n == 14'd0 ? R_END : R_FETCH;
                     end
                 end
-                3'd2: for (int b = 0; b < 4; b++) if (io_be[b]) cmd[b*8 +: 8] <= io_wdata[b*8 +: 8];
+                3'd2: begin
+                    if (io_be[0]) cmd_k <= io_wdata[7:0] == 8'hB7 ? 2'd0 : io_wdata[7:0] == 8'hB8 ? 2'd1 : 2'd2;
+                    for (int b = 1; b < 4; b++) if (io_be[b]) cmd[b*8 +: 8] <= io_wdata[b*8 +: 8];
+                end
                 3'd3: if (io_be[0]) cmd[39:32] <= io_wdata[7:0];
                 default: ;
             endcase
@@ -297,7 +319,10 @@ module nds_cart #(
         // ---- save chip
         if (rst) begin
             sp_cq <= 10'd0; sp_pos <= 4'd0; spidata <= 8'd0; sp_st <= 4'd0;
-            sp_cmd <= 8'd0; ir_cmd <= 8'd0; sp_a <= 20'd0;
+            sp_c <= 4'd0; ir_z <= 1'b1; ir_8 <= 1'b0; sp_a <= 20'd0;
+`ifndef ALTERA_RESERVED_QIS
+            sp_cmd <= 8'd0; ir_cmd <= 8'd0;
+`endif
             so_v <= 1'b0; sv_req <= 1'b0; er_k <= 2'd0; st_q <= 3'd0; sb_go <= 1'b0;
         end else begin
             if (tick && sp_cnt != 11'd0 && !(sp_cnt == 11'd1 && (so_v || (sv_req && !sv_er)))) begin
@@ -360,8 +385,13 @@ module nds_cart #(
                     // never reaches the save chip and answers 0x00 (melonDS leaves
                     // that answer undefined; 0 reads as "nothing received")
                     sq = p - 4'd1;
-                    if (p == 4'd0) begin ir_cmd <= v; r = 8'h00; pass = 1'b0; end
-                    else if (ir_cmd != 8'h00) begin r = ir_cmd == 8'h08 ? 8'hAA : 8'h00; pass = 1'b0; end
+                    if (p == 4'd0) begin
+                        ir_z <= v == 8'h00; ir_8 <= v == 8'h08; r = 8'h00; pass = 1'b0;
+`ifndef ALTERA_RESERVED_QIS
+                        ir_cmd <= v;
+`endif
+                    end
+                    else if (!ir_z) begin r = ir_8 ? 8'hAA : 8'h00; pass = 1'b0; end
                 end
                 if (pass) begin
                     a = sp_a;
@@ -369,32 +399,37 @@ module nds_cart #(
                     else if (sq == 4'd0) begin
                         if (v == 8'h04) begin sp_st[1] <= 1'b0; r = 8'h00; end
                         else if (v == 8'h06) begin sp_st[1] <= 1'b1; r = 8'h00; end
-                        else begin sp_cmd <= v; sp_a <= 20'd0; end
+                        else begin
+                            sp_c <= spc_of(v); sp_a <= 20'd0;
+`ifndef ALTERA_RESERVED_QIS
+                            sp_cmd <= v;
+`endif
+                        end
                     end else begin
                         // address bytes, then data; reads return the byte fetched ahead
                         logic adr, rdc, wrc;
                         adr = sq <= {1'b0, sv_ab};
-                        rdc = sp_cmd == 8'h03 || (sv_kind == 2'd1 && sp_cmd == 8'h0B) ||
-                              (sv_kind == 2'd3 && sp_cmd == 8'h0B && sq != 4'd4);
-                        wrc = sp_cmd == 8'h02 || (sv_kind != 2'd3 ? sv_kind == 2'd1 && sp_cmd == 8'h0A : sp_cmd == 8'h0A);
-                        if (sp_cmd == 8'h05) r = {sv_kind == 2'd1 ? 4'hF : 4'h0, sp_st[3:1], er_k != 2'd0};
-                        else if (sp_cmd == 8'h01 && sv_kind != 2'd3) begin
+                        rdc = sp_c == 4'd3 || (sv_kind == 2'd1 && sp_c == 4'd6) ||
+                              (sv_kind == 2'd3 && sp_c == 4'd6 && sq != 4'd4);
+                        wrc = sp_c == 4'd2 || (sv_kind != 2'd3 ? sv_kind == 2'd1 && sp_c == 4'd5 : sp_c == 4'd5);
+                        if (sp_c == 4'd4) r = {sv_kind == 2'd1 ? 4'hF : 4'h0, sp_st[3:1], er_k != 2'd0};
+                        else if (sp_c == 4'd1 && sv_kind != 2'd3) begin
                             if (sq == 4'd1) sp_st[3:2] <= v[3:2];
                             r = 8'h00;
-                        end else if (sp_cmd == 8'h9F) r = 8'hFF;
-                        else if (rdc || wrc || (sv_kind == 2'd3 && (sp_cmd == 8'hD8 || sp_cmd == 8'hDB || sp_cmd == 8'h0B))) begin
+                        end else if (sp_c == 4'd7) r = 8'hFF;
+                        else if (rdc || wrc || (sv_kind == 2'd3 && (sp_c == 4'd8 || sp_c == 4'd9 || sp_c == 4'd6))) begin
                             r = 8'h00;
                             if (adr) begin
-                                a = (sv_kind == 2'd1) ? {11'd0, sp_cmd[3], v} : {sp_a[11:0], v};
+                                a = (sv_kind == 2'd1) ? {11'd0, sp_c3, v} : {sp_a[11:0], v};
                                 sp_a <= a;
-                            end else if (sv_kind == 2'd3 && sp_cmd == 8'h0B && sq == 4'd4) ;   // dummy byte
+                            end else if (sv_kind == 2'd3 && sp_c == 4'd6 && sq == 4'd4) ;   // dummy byte
                             else if (rdc) begin
                                 r = pf;
                                 a = sp_a1;
                                 sp_a <= a;
                             end else if (wrc) begin
                                 if (sp_st[1]) begin
-                                    so_v <= 1'b1; so_op <= (sv_kind == 2'd3 && sp_cmd == 8'h02) ? O_PRG : O_WR;
+                                    so_v <= 1'b1; so_op <= (sv_kind == 2'd3 && sp_c == 4'd2) ? O_PRG : O_WR;
                                     so_d <= v;
                                 end
                             end
@@ -403,7 +438,7 @@ module nds_cart #(
                                 so_v <= 1'b1; so_op <= O_RD;
                             end
                             // erases: 64 KiB sector / 256-byte page from the address (filled with 0xFF)
-                            if (sq == 4'd3 && sp_st[1] && (sp_cmd == 8'hD8 || sp_cmd == 8'hDB)) begin
+                            if (sq == 4'd3 && sp_st[1] && (sp_c == 4'd8 || sp_c == 4'd9)) begin
                                 // (only FLASH takes D8/DB, so sv_ab is 3 and this byte is the last address
                                 // byte: a is {sp_a[11:0], v}, without the choices above)
 `ifdef CART_ERA_MUT
@@ -411,7 +446,7 @@ module nds_cart #(
 `else
                                 er_a <= {sp_a[11:0], v[7:2]} & sz_w;
 `endif
-                                er_k <= sp_cmd == 8'hD8 ? 2'd2 : 2'd1;
+                                er_k <= sp_c == 4'd8 ? 2'd2 : 2'd1;
                             end
                         end else r = 8'hFF;
                     end

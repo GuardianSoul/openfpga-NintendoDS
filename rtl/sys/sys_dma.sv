@@ -314,26 +314,30 @@ module sys_dma #(
                     e_fv <= 1'b0;
                     est <= E_MRD;
                 end
-                E_MRD: if (m_ack && unit) begin
-                    // FAST: the unit's read and write are both done
-                    // (a unit's source is main RAM: its low 22 bits, mirrors beyond)
-                    if (UALL) e_src <= {4'd0, e_src[27:0] + sstep}; else e_src[21:2] <= e_src[21:2] + 20'd1;
-                    e_dst <= {4'd0, anext};
-                    e_rem <= rem_dec; e_chunk <= chk_dec;
-                    if (rem_last)            begin e_why <= 2'd2; est <= E_SAVE; end
-                    else if (gx && chk_last)  begin e_why <= 2'd1; est <= E_SAVE; end
-                    else if (higher)                 begin e_why <= 2'd0; est <= E_SAVE; end
-                end else if (m_ack) begin
-                    e_data <= m_rdata; e_src <= {4'd0, anext}; est <= E_MWR;
-                    e_fv <= FILL1 && sctl[ek] == 2'd2 && e_src[27:4] == 24'h40000E;
-                end
-                E_MWR: if (m_ack) begin
-                    e_dst <= {4'd0, anext};
-                    e_rem <= rem_dec; e_chunk <= chk_dec;
-                    if (rem_last)            begin e_why <= 2'd2; est <= E_SAVE; end
-                    else if (gx && chk_last)  begin e_why <= 2'd1; est <= E_SAVE; end
-                    else if (higher)                 begin e_why <= 2'd0; est <= E_SAVE; end
-                    else est <= FILL1 && e_fv ? E_MWR : E_MRD;
+                // a word's read (E_MRD), or a unit's end: the write (E_MWR) or, FAST, a unit read and written at once (E_MRD
+                // with unit). One end-of-unit branch for both (fog room: the same assignments; an E_MRD unit that goes on
+                // stays in E_MRD, as the fall-through below gives)
+                E_MRD, E_MWR: if (m_ack) begin
+`ifndef DMA_MRG_MUT
+                    if (est == E_MRD && !unit) begin
+`else               // mutant (simulation): a FAST unit read taken as a plain read
+                    if (est == E_MRD) begin
+`endif
+                        e_data <= m_rdata; e_src <= {4'd0, anext}; est <= E_MWR;
+                        e_fv <= FILL1 && sctl[ek] == 2'd2 && e_src[27:4] == 24'h40000E;
+                    end else begin
+                        // FAST: the unit's read and write are both done
+                        // (a unit's source is main RAM: its low 22 bits, mirrors beyond)
+                        if (est == E_MRD) begin
+                            if (UALL) e_src <= {4'd0, e_src[27:0] + sstep}; else e_src[21:2] <= e_src[21:2] + 20'd1;
+                        end
+                        e_dst <= {4'd0, anext};
+                        e_rem <= rem_dec; e_chunk <= chk_dec;
+                        if (rem_last)            begin e_why <= 2'd2; est <= E_SAVE; end
+                        else if (gx && chk_last)  begin e_why <= 2'd1; est <= E_SAVE; end
+                        else if (higher)                 begin e_why <= 2'd0; est <= E_SAVE; end
+                        else est <= est == E_MWR && FILL1 && e_fv ? E_MWR : E_MRD;
+                    end
                 end
                 E_SAVE: if (save_go) begin
                     case (e_why)

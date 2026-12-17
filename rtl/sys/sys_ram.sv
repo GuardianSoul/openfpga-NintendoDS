@@ -100,6 +100,9 @@ module sys_ram64be #(
     output logic [63:0]   rdata
 );
     (* ramstyle = "M10K" *) logic [7:0][7:0] mem [0:(1<<AW)-1];
+    // zeros at power-up (an M10K without a file powers up 0; stated, so the simulation matches): nds_sys's TMCNT_H
+    // rows rely on their never-written byte 3
+    initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0;
     always_ff @(posedge clk) begin
         if (we) begin
             if (be[0]) mem[waddr][0] <= wdata[7:0];

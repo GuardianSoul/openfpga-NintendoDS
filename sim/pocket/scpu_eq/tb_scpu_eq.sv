@@ -29,7 +29,7 @@ module tb_scpu_eq #(parameter integer SLOTS = 24, parameter integer CTL = 0) (
         .stat_clear(1'b0), .tick_ms(1'b0), .st_lookups(), .st_cmds(), .st_blocks(), .st_wait(), .dg_wait(dg_wait_``sfx), .dg_cmd()
     reg c_pend = 0;
     reg [31:0] c_cnt = 0, c_r0 = 32'h5A5A_1234;
-    wire c_take;
+    wire c_take, c_sel;
     always @(posedge clk) begin
         c_cnt <= c_cnt + 1;
         if (CTL != 0 && c_cnt % CTL == CTL - 1) begin
@@ -37,6 +37,7 @@ module tb_scpu_eq #(parameter integer SLOTS = 24, parameter integer CTL = 0) (
         end else if (c_take) c_pend <= 0;
     end
     nds_cart_scpu #(.SLOTS(SLOTS)) u_new (`SCPU_PORTS(n), .fc_sel(fc_sel_n), .fc_slot(fc_slot_n),
-        .ctl_we0(), .ctl_we1(), .ctl_take(c_take), .ctl_pend(c_pend), .ctl_r0(c_r0), .ctl_st(c_r0[2:0]), .ctl_set(c_r0[13:0]));
-    nds_cart_scpu_ref #(.SLOTS(SLOTS)) u_ref (`SCPU_PORTS(r), .fc_sel(fc_sel_r), .fc_slot(fc_slot_r));
+        .ctl_we1(), .rtc_we(), .ctl_take(c_take), .ctl_sel(c_sel), .ctl_pend(c_pend), .ctl_pen(c_r0[2]),
+        .ctl_r0(c_sel ? {9'd0, c_r0[22:19], 1'b0, c_r0[17:0]} : c_r0));     // (no setup, the DS clock's port idle)
+    nds_cart_scpu_ref #(.SLOTS(SLOTS)) u_ref (`SCPU_PORTS(r), .fc_sel(fc_sel_r), .fc_slot(fc_slot_r), .ctl_pend(1'b0), .ctl_r0(32'd0), .ctl_pen(1'b0));
 endmodule

@@ -13,7 +13,7 @@ from pathlib import Path
 R=Path(__file__).resolve().parents[3];B=R/'build/geometry-clip-pump16'
 S=Path('/home/user/Git/NDS_Pocket/build/coordinator/units/Geometry.json')
 T=Path('build/tools/oss-cad-suite/bin')
-V=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+V=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 p=argparse.ArgumentParser();p.add_argument('--mutant',action='store_true');a=p.parse_args()
 os.setpriority(os.PRIO_PROCESS,0,10);resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 out=B/('native-mutant'if a.mutant else'native');out.mkdir(parents=True,exist_ok=True)

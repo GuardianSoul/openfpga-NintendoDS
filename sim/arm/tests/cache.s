@@ -126,30 +126,33 @@ _start:
     cmp     r1, #0x55
     bne     fail
 
-    @ 6: a dirty line is written back when the set overflows (4 ways): eight
-    @ dirty lines in one set evict the first whatever else shares the set
+    @ 6: a dirty line is written back when the set overflows: twice the ways
+    @ of dirty lines in one set evict the first whatever else shares the set
+    @ (the DS: 4 ways, lines of a set 1 KB apart; the build's shape: D_GEOM)
     mov     r11, #6
-    ldr     r4, =WBDATA + 0x100             @ lines in one set, 1 KB apart
+    D_GEOM  r8, r9, r10                     @ r8: log2 of the set stride, r9: ways
+    mov     r9, r9, lsl #1
+    ldr     r4, =WBDATA + 0x100             @ lines in one set
     mov     r6, #0
-2:  add     r7, r4, r6, lsl #10
+2:  add     r7, r4, r6, lsl r8
     ldr     r1, [r7]                        @ allocate
     add     r0, r6, #0x60
     str     r0, [r7]                        @ dirty
     add     r6, r6, #1
-    cmp     r6, #8
+    cmp     r6, r9
     bne     2b
     ldr     r5, =WBDATA + 0x100 + UNC       @ the first line was evicted: in memory now
     ldr     r1, [r5]
     cmp     r1, #0x60
     bne     fail
-    mov     r6, #0                          @ all eight still read back right
-3:  add     r7, r4, r6, lsl #10
+    mov     r6, #0                          @ all of them still read back right
+3:  add     r7, r4, r6, lsl r8
     ldr     r1, [r7]
     add     r0, r6, #0x60
     cmp     r1, r0
     bne     fail
     add     r6, r6, #1
-    cmp     r6, #8
+    cmp     r6, r9
     bne     3b
 
     @ 7: self-modifying code needs an I-cache invalidate
@@ -207,6 +210,15 @@ _start:
     @ 9: MPU: user mode cannot touch the privileged page, nobody writes the
     @ read-only one; data aborts come back with LR = PC + 8
     mov     r11, #9
+    @ (a build without MPU permission checks and aborts, core-vs-ds B12, says so
+    @ with "NOAB" at 0x0203FFF4: steps 9 and 10 are skipped, the handler count
+    @ left where step 10 leaves it)
+    ldr     r0, =0x0203FFF4
+    ldr     r0, [r0]
+    ldr     r1, =0x4E4F4142
+    cmp     r0, r1
+    moveq   r8, #4
+    beq     step11
     ldr     r4, =PRIV
     ldr     r1, [r4]                        @ privileged: fine
     mov     r8, #0
@@ -237,6 +249,7 @@ pabt_back:
     bne     fail
 
     @ 11: DTCM: data at the DTCM base, then the base moves
+step11:
     mov     r11, #11
     ldr     r4, =DTCM
     ldr     r0, =0xCAFE0001
@@ -308,34 +321,37 @@ pabt_back:
     cmp     r1, #0xA2
     bne     fail
 
-    @ 15: round-robin replacement: four dirty lines in one fresh set take the
-    @ four ways (none written back yet); a fifth evicts the oldest only
+    @ 15: round-robin replacement: one dirty line per way in one fresh set
+    @ take the ways (none written back yet); one more evicts the oldest only
+    @ (the DS: four ways 1 KB apart; the build's shape: D_GEOM)
     mov     r11, #15
+    D_GEOM  r8, r9, r10                     @ r8: log2 of the set stride, r9: ways
     ldr     r4, =WBDATA + 0x2C0
     ldr     r5, =UNC
     mov     r6, #0
-6:  add     r7, r4, r6, lsl #10
+6:  add     r7, r4, r6, lsl r8
     ldr     r1, [r7]                        @ allocate
     add     r0, r6, #0x70
     str     r0, [r7]                        @ dirty
     add     r6, r6, #1
-    cmp     r6, #4
+    cmp     r6, r9
     bne     6b
     mov     r6, #0
-7:  add     r7, r4, r6, lsl #10
+7:  add     r7, r4, r6, lsl r8
     ldr     r1, [r7, r5]                    @ memory: not written back yet
     add     r0, r6, #0x70
     cmp     r1, r0
     beq     fail
     add     r6, r6, #1
-    cmp     r6, #4
+    cmp     r6, r9
     bne     7b
-    add     r7, r4, #0x1000                 @ a fifth line in the set
+    add     r7, r4, r9, lsl r8              @ one more line in the set
     ldr     r1, [r7]
     ldr     r1, [r4, r5]                    @ the first line went back
     cmp     r1, #0x70
     bne     fail
-    add     r7, r4, #0x400
+    mov     r0, #1
+    add     r7, r4, r0, lsl r8
     ldr     r1, [r7, r5]                    @ the second did not
     cmp     r1, #0x71
     beq     fail

@@ -35,7 +35,17 @@ RING_EV = ['r_ring_rd', 'r_ring_unsafe', 'r_ring_skip', 'r_nx2_hit']
 EVENTS53 = EVENTS[:42] + RING_EV + EVENTS[42:]
 
 
+# NDSDiagPkg (slim, Burnout's many-car frames on NDSDevGeoDMA; CONFIG bit 23): 12 events
+EVENTS12P = ['g_swap', 'g_busy', 'g_exec', 'g_stall_full', 'g_store_hold', 'g_fetch_wait', 'a9_halt', 'a9_wait_gx',
+             'a9_wait_main', 'r_late', 'r_restart', 'd_late']
+CFG_SEEN = [0]                         # the open log's CONFIG word (set as a log is read)
+
+
 def event_names(ne):
+    if ne == 12 and CFG_SEEN[0] >> 23 & 1:
+        return EVENTS12P
+    if ne == 10 and CFG_SEEN[0] >> 23 & 1:
+        return EVENTS12P[:10]     # the lean NDSDiagStoreC card: r_restart and d_late out
     return EVENTS47 if ne == 47 else EVENTS53 if ne == 53 else EVENTS
 
 
@@ -50,6 +60,7 @@ def config_str(c):
     return ' '.join(on) + f' TCWAYS={c >> 15 & 3} TXD={c >> 24 & 15} TL={c >> 28 & 15}'
 VALUES = [('r_first_late', 'r_min_lead'), ('g_polys', 'g_verts'), ('g_used_max', 'i_wfifo_max'),
           ('d_bgbusy_max', 'i_underruns'), ('ds_frame', None), (None, None)]
+VALUES3 = [('r_first_late', 'r_min_lead'), ('g_polys', 'g_verts'), ('ds_frame', None)]   # the lean recorder (NDSDiagStoreC)
 HISTS = ['texel block (log2)', 'VRAM block (16-43 by 2)', 'PSRAM main RAM (4 clk)', '2D VRAM (0-47 by 4, 48/64/128/256)']
 LINES = ['late 3D lines', 'late 2D lines']
 HDR, HIST, LHIST, SECR, FRR = 0x0, 0x40, 0x100, 0x400, 0x4400
@@ -77,11 +88,13 @@ class Log:
         self.w = w
         self.ne, self.nv, self.nh, self.nl = (w[2] >> 24) & 255, (w[2] >> 16) & 255, (w[2] >> 8) & 255, w[2] & 255
         self.config, self.frames, self.seconds = w[3], w[4], w[5]
+        CFG_SEEN[0] = self.config
         self.fslots, self.sslots, self.lost = w[6], w[7], w[10]
         self.hist = [w[HIST + 16 * h: HIST + 16 * h + 16] for h in range(self.nh)]
         self.lines = [w[LHIST + 32 * l: LHIST + 32 * l + 32] for l in range(self.nl)]
         self.frame_recs = self.records(FRR, self.fslots, extend=True)
-        self.sec_recs = self.records(SECR, self.sslots)
+        # (a LITE recorder writes no per-second records and says 0 seconds: its slots hold whatever the SDRAM had)
+        self.sec_recs = self.records(SECR, self.sslots) if self.seconds else []
 
     def records(self, base, n, extend=False):
         """the ring's records in frame order. The SDRAM is not cleared at power-up, so a slot may hold
@@ -116,7 +129,8 @@ class Log:
                 row[names[i] if i < len(names) else f'ev{i}'] = (b[1 + i] - a[1 + i]) & 0xFFFFFFFF
             for j in range(nv):
                 v = b[1 + ne + j]
-                hi, lo = VALUES[j] if j < len(VALUES) else (f'v{j}', None)
+                vt = VALUES3 if nv == 3 else VALUES
+                hi, lo = vt[j] if j < len(vt) else (f'v{j}', None)
                 if lo is None:
                     if hi: row[hi] = v
                 else:
@@ -152,8 +166,8 @@ def from_card():
     """copy every .ndg on the mounted Pocket SD card into build/diag/ and write each report beside it"""
     import contextlib, getpass, glob, os, shutil, time
     from pathlib import Path
-    logs = glob.glob(f'/run/media/{getpass.getuser()}/*/Saves/nds/common/*.ndg') + \
-        glob.glob(f'/media/{getpass.getuser()}/*/Saves/nds/common/*.ndg')
+    logs = [g for plat in ('nds', 'ds') for root in (f'/run/media/{getpass.getuser()}', f'/media/{getpass.getuser()}')
+            for g in glob.glob(f'{root}/*/Saves/{plat}/common/*.ndg')]   # (platform nds since 2026-11-06)
     if not logs:
         sys.exit('no Saves/nds/common/*.ndg on a mounted SD card (/run/media/$USER/*): insert the Pocket\'s card, '
                  'or give the .ndg')

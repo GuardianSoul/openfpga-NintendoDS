@@ -32,6 +32,11 @@ loop inside `generate ... endgenerate`. Also flags (nds-fit #350):
   Checked across the given files (all of rtl/ by default) where both widths
   evaluate from literal or parameter-default bounds; connect such a port
   explicitly or fix the width.
+- a net declaration assignment inside generate (`wire [2:0] x = c ? a : b;`) whose
+  net selects a `case`: Quartus 25.1std synthesised the consumers of exactly that
+  form wrong at the card's settings, with no warning (gpu3d_gxeng `ffk_v`, the C1
+  vertex decode: docs/results/ffvtx-hw-fault "Cause"; the RTL simulates right).
+  Declare it `logic [2:0] x;` and `assign x = ...;`.
 Exit 1 if anything is flagged.
 """
 import re
@@ -99,6 +104,20 @@ DECL_TYPES = {'logic', 'wire', 'reg', 'bit', 'int', 'integer', 'byte', 'shortint
               'genvar', 'localparam', 'parameter', 'real'}
 SCOPE_OPEN = {'begin', 'function', 'task', 'fork'}
 SCOPE_CLOSE = {'end', 'endfunction', 'endtask', 'join', 'join_any', 'join_none'}
+
+
+def generate_case_net_errors(source):
+    """A net declaration assignment inside generate/endgenerate used as a case selector (see the docstring)."""
+    blank = lambda m: re.sub(r'[^\n]', ' ', m[0])
+    src = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', blank, source, flags=re.S)
+    sel = set(re.findall(r'\bcase[xz]?\s*\(\s*([A-Za-z_]\w*)\s*\)', src))
+    depth = 0
+    for n, line in enumerate(src.split('\n'), 1):
+        depth += len(re.findall(r'\bgenerate\b', line))
+        m = re.match(r'\s*wire\s+(?:signed\s+)?(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)\s*=', line)
+        if depth > 0 and m and m[1] in sel:
+            yield n, f'net declaration assignment `wire ... {m[1]} = ...` inside generate selects a case (Quartus mis-synthesised this form: declare logic + assign)'
+        depth -= len(re.findall(r'\bendgenerate\b', line))
 
 
 def use_before_decl_errors(source):
@@ -321,6 +340,9 @@ for f, n, message in implicit_port_errors(files):
 for f in files:
     source = f.read_text(errors='replace')
     for n, message in module_header_import_errors(source):
+        print(f'{f}:{n}: {message}')
+        bad += 1
+    for n, message in generate_case_net_errors(source):
         print(f'{f}:{n}: {message}')
         bad += 1
     for n, message in generate_loop_errors(source):

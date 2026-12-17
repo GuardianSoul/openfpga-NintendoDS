@@ -228,9 +228,92 @@ static void TraceVram()
 // ---------------------------------------------------------------- hooks
 
 static void SnapTouch(u32 addr);
+// --io-census FILE (plan-next 22): the slow peripherals' accesses a frame, both CPUs: SPI bytes by device (SPICNT
+// bits 9:8 at the SPIDATA access: 0 power manager, 1 firmware, 2 touchscreen), the touchscreen's conversions by
+// channel (its last control byte, bits 6:4; 6 = AUX, the microphone), the RTC (0x138), WiFi (0x048xxxxx), the GBA
+// slot (0x08000000-0x0AFFFFFF), and per device the longest run of reads of one address (polling)
+static FILE* ioCensus = nullptr;
+struct IoFrame { u32 spi[3][2], tsc[8], rtc[2], wifi[2], gba[2], run[5]; };
+static IoFrame iof{};
+static u32 ioLastAddr = 0, ioRun = 0; static int ioLastDev = -1;
+struct TSCPeek : melonDS::TSC { static u8 Cb(const melonDS::TSC* t) { return static_cast<const TSCPeek*>(t)->ControlByte; } };
+static void IoAccess(int cpu, u32 kind, u32 addr)
+{
+    int dev = -1; bool rd = kind == Census::Read;
+    if (cpu == 1 && (addr & ~3u) == 0x040001C0 && (addr & 3) >= 2)
+    {
+        u16 cnt = nds->SPI.ReadCnt(); u32 d = (cnt >> 8) & 3; if (d > 2) d = 2;
+        iof.spi[d][rd ? 0 : 1]++; dev = (int)d;
+        if (d == 2 && !rd) iof.tsc[(TSCPeek::Cb(nds->SPI.GetTSC()) >> 4) & 7]++;
+    }
+    else if (cpu == 1 && (addr & ~3u) == 0x04000138) { iof.rtc[rd ? 0 : 1]++; dev = 3; }
+    else if (cpu == 1 && (addr >> 24) == 0x04 && (addr & 0x00800000)) { iof.wifi[rd ? 0 : 1]++; dev = 4; }
+    else if (addr >= 0x08000000 && addr < 0x0B000000) { iof.gba[rd ? 0 : 1]++; dev = 5; }
+    if (dev < 0) return;
+    int rdev = dev < 3 ? 0 : dev - 2;          // run slots: SPI, RTC, WiFi, GBA (+1 spare)
+    if (rd && dev == ioLastDev && addr == ioLastAddr) { if (++ioRun > iof.run[rdev]) iof.run[rdev] = ioRun; }
+    else ioRun = rd ? 1 : 0;
+    ioLastDev = dev; ioLastAddr = addr;
+}
+static void IoFrameEnd(u32 frame)
+{
+    if (!ioCensus) return;
+    fprintf(ioCensus, "%u", frame);
+    for (int d = 0; d < 3; d++) fprintf(ioCensus, ",%u,%u", iof.spi[d][0], iof.spi[d][1]);
+    for (int c = 0; c < 8; c++) fprintf(ioCensus, ",%u", iof.tsc[c]);
+    fprintf(ioCensus, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", iof.rtc[0], iof.rtc[1], iof.wifi[0], iof.wifi[1], iof.gba[0], iof.gba[1],
+            iof.run[0], iof.run[1], iof.run[2], iof.run[3]);
+    iof = IoFrame{};
+}
+
+// CENSUS_A7ST (env): the ARM7's data accesses to the memory the Pocket core keeps in its SRAM (ARM7 WRAM, shared
+// WRAM as WRAMCNT 3 maps it), for arm7-sram-stream-20261201's write-back question: stores and loads per frame, stores
+// per 1 KiB page, and a model of the core's 2 KiB ARM7 data cache (16-byte lines, 2-way LRU) run write-back with
+// write-allocate: store hits, store misses, dirty lines evicted. Printed at exit (A7ST lines).
+static const bool a7stOn = getenv("CENSUS_A7ST") != nullptr;
+static u64 a7st[8];            // 0 stores, 1 store bytes>2, 2 loads, 3 store hits, 4 store misses, 5 dirty evictions, 6 load hits, 7 load misses
+static u64 a7stPage[96];       // 0-63 ARM7 WRAM pages, 64-95 shared WRAM pages
+static u32 a7cTag[64][2]; static bool a7cV[64][2], a7cD[64][2]; static u8 a7cLru[64];
+static u32 a7nTag[64][2]; static bool a7nV[64][2], a7nD[64][2]; static u8 a7nLru[64];   // no write-allocate
+static u64 a7n[3];             // store hits, dirty evictions, store misses
+static void A7Access(u32 kind, u32 addr, u32 size)
+{
+    u32 x;
+    if ((addr >> 23) == (0x03800000u >> 23)) x = addr & 0xFFFF;
+    else if ((addr >> 24) == 3) x = 0x10000 | (addr & 0x7FFF);
+    else return;
+    bool w = kind == Census::Write;
+    if (w) { a7st[0]++; if (size > 16) a7st[1]++; a7stPage[x < 0x10000 ? x >> 10 : 64 + ((x >> 10) & 31)]++; }
+    else a7st[2]++;
+    u32 set = (x >> 4) & 63, tag = x >> 10;
+    int way = -1;
+    for (int k = 0; k < 2; k++) if (a7cV[set][k] && a7cTag[set][k] == tag) way = k;
+    if (way >= 0) { a7st[w ? 3 : 6]++; }
+    else {
+        a7st[w ? 4 : 7]++;
+        way = a7cLru[set];
+        if (a7cV[set][way] && a7cD[set][way]) a7st[5]++;
+        a7cV[set][way] = true; a7cD[set][way] = false; a7cTag[set][way] = tag;
+    }
+    if (w) a7cD[set][way] = true;
+    a7cLru[set] = way ^ 1;
+    // the same cache without write-allocate: a store miss goes to the SRAM, only loads fill
+    way = -1;
+    for (int k = 0; k < 2; k++) if (a7nV[set][k] && a7nTag[set][k] == tag) way = k;
+    if (way >= 0) { if (w) { a7n[0]++; a7nD[set][way] = true; } a7nLru[set] = way ^ 1; }
+    else if (w) a7n[2]++;
+    else {
+        way = a7nLru[set];
+        if (a7nV[set][way] && a7nD[set][way]) a7n[1]++;
+        a7nV[set][way] = true; a7nD[set][way] = false; a7nTag[set][way] = tag; a7nLru[set] = way ^ 1;
+    }
+}
+
 static void OnMemAccess(int cpu, u32 kind, u32 addr, u32 size)
 {
+    if (a7stOn && cpu == 1 && kind != Census::Code) A7Access(kind, addr, size);
     u32 bytes = size / 8;
+    if (ioCensus) IoAccess(cpu, kind, addr);
     if (cpu == 0) SnapTouch(addr);
     if (cpu == 0)
     {
@@ -521,9 +604,30 @@ static void VFlush(int unit)
     vLast[unit] = ~0u;
 }
 
+// --tex-trace FILE (plan-next 19): the 3D renderer's texture and palette reads as 32-byte block numbers, one u32 per
+// change of block per space: bits 31:30 = 0 texture (offset >> 5), 1 palette (offset >> 5), 2 frame mark
+// (bit 16: melonDS skipped an identical frame; 15:0 the frame; 0xA0000000: a VRAMCNT change), 3 the 3D line (15:0 y)
+static FILE* texTrace = nullptr;
+static u32 texLast[2] = {~0u, ~0u};
+static u32 texFirst = 0;
+static void TexRec(u32 v) { if (texTrace && curFrame >= texFirst) fwrite(&v, 4, 1, texTrace); }
+// the core flushes its 3D texture and palette caches on a VRAMCNT change (nds_top g3d_flush = vramcnt_chg): a flush
+// mark whenever the nine VRAMCNT bytes differ from the last check (each 3D line and frame)
+static u8 texCnt[9];
+static void TexFlushCheck()
+{
+    if (!texTrace) return;
+    if (memcmp(texCnt, nds->GPU.VRAMCNT, 9)) { memcpy(texCnt, nds->GPU.VRAMCNT, 9); TexRec(0xA0000000u); }
+}
+
 static void OnVRAMRead(int unit, u32 space, u32 off, u32 n)
 {
     GPU& g = nds->GPU;
+    if (texTrace && unit == 2 && (space == Census::Texture || space == Census::TexPal))
+    {
+        u32 sp = space == Census::TexPal, b = off >> 5;
+        if (b != texLast[sp]) { TexRec((sp << 30) | (b & 0x3FFFFFFF)); texLast[sp] = b; }
+    }
     switch (space)
     {
     case Census::BG:
@@ -729,11 +833,13 @@ static void OnLine2D(u32 line)
 static void OnFrame3D(bool identical)
 {
     VFlush(U3D);
+    TexFlushCheck();
+    TexRec(0x80000000u | (identical ? 0x10000u : 0u) | (curFrame & 0xFFFF));
     rendered3D = true;
     if (!identical) memset(vLines[U3D], 0, sizeof(vLines[U3D]));
 }
 
-static void OnLine3D(s32 y) { VFlush(U3D); vLine[U3D] = y; }
+static void OnLine3D(s32 y) { VFlush(U3D); vLine[U3D] = y; if (texTrace) { TexFlushCheck(); TexRec(0xC0000000u | (u32)(y & 0xFFFF)); texLast[0] = texLast[1] = ~0u; } }
 
 // ---------------------------------------------------------------- SPU trace
 // --spu-trace F --spu-first FRAME --spu-frames N: a snapshot of the SPU at the
@@ -1182,9 +1288,31 @@ static void SnapWrite(int cpu, u32 src, u32 addr, u32 val, u32 bytes)
     snapWr.push_back(w);
 }
 
+// CENSUS_IMIX (env): the ARM9's instruction mix for arm9-memtiming-20261201: ARM / Thumb, and ARM loads and stores
+// with base write-back (post-indexed or !), which the core's arm9_core issues as two micro-ops. Printed at exit.
+static const bool imixOn = getenv("CENSUS_IMIX") != nullptr;
+static u64 imix[8];   // 0 ARM, 1 Thumb, 2 ARM load wb, 3 of those right after another, 4 ARM load, 5 ARM store wb, 6 ARM LDM/STM
+static u64 imixBlk[16]; // ARM LDM/STM by the base register's region (address bits 27:24 after the instruction)
+static u64 imixBlkW[16]; // ... words moved
+static bool imixPrevLdwb;
+static void ImixCount(u32 cpsr, const u32* r)
+{
+    if (cpsr & 0x20) { imix[1]++; imixPrevLdwb = false; return; }
+    imix[0]++;
+    u32 i = nds->ARM9.CurInstr;
+    bool ld = false, wb = false, mem = false;
+    if ((i & 0x0C000000) == 0x04000000) { mem = true; ld = i & (1u << 20); wb = !(i & (1u << 24)) || (i & (1u << 21)); }
+    else if ((i & 0x0E000090) == 0x00000090 && (i & 0x60) != 0) { mem = true; ld = i & (1u << 20); wb = !(i & (1u << 24)) || (i & (1u << 21)); }
+    else if ((i & 0x0E000000) == 0x08000000) { imix[6]++; u32 reg = (r[(i >> 16) & 15] >> 24) & 15; imixBlk[reg]++; imixBlkW[reg] += __builtin_popcount(i & 0xFFFF); }
+    if (mem && ld) { imix[4]++; if (wb) { imix[2]++; if (imixPrevLdwb) imix[3]++; } }
+    if (mem && !ld && wb) imix[5]++;
+    imixPrevLdwb = mem && ld && wb;
+}
+
 static void OnRetire(int cpu, u32 pc, const u32* r, u32 cpsr)
 {
     fc.insns[cpu]++;
+    if (imixOn && !cpu) ImixCount(cpsr, r);
     if (!cpu && !snapPCs.empty()) SnapRetire(pc, r, cpsr);
     TraceCPU& t = tcpu[cpu];
     if (!traceOn || t.n >= traceMax) return;
@@ -1380,6 +1508,8 @@ static void Usage()
         "              [--trace-dir DIR [--trace-insns N=20000000] [--trace-from-frame F=0]\n"
         "               [--trace-perturb CYCLES] [--trace-op 1]] [--dump-boot DIR] [--export-state DIR] [--cache-ways N=4]\n"
         "              [--swap-log FILE] (3D swaps per frame, cumulative)\n"
+        "              [--tex-trace FILE [--tex-trace-first F=0]] (3D texture/palette 32-byte blocks read, plan-next 19)\n"
+        "              [--io-census FILE] (SPI by device, touchscreen channels, RTC, WiFi, GBA slot accesses a frame, plan-next 22)\n"
         "              [--final-bgx 1] [--export-clean DIR [--export-after N] [--export-runtime 1]]  (export where the geometry engine is idle; the run goes on)\n"
         "              [--snap-pcs A[,B...] --snap-dir DIR [--snap-max N=64] [--snap-from-frame F=0] [--snap-irq 1]\n"
         "               [--snap-cksum [*]ADDR:LEN]]\n"
@@ -1406,7 +1536,7 @@ int main(int argc, char** argv)
         fprintf(stdout,"{\n");PrintRuleMode(stdout);fprintf(stdout,"\n}\n");
         return RuleModeCoherent()?0:3;
     }
-    if(!RuleModeCoherent()) {
+    if(!RuleModeCoherent() && !getenv("CENSUS_IMIX")) {   // (CENSUS_IMIX: an instruction-mix count, any build)
         fprintf(stderr,"census declared/compiled rule mode mismatch\n");return 3;
     }
     std::map<std::string, std::string> opt;
@@ -1505,6 +1635,9 @@ int main(int argc, char** argv)
     if (opt.count("export-state")) { ExportState(nds, opt["export-state"]); return 0; }
     u32 saveAt = opt.count("save-state-at") ? atoi(opt["save-state-at"].c_str()) : ~0u;
     if (opt.count("swap-log")) swapLog = fopen(opt["swap-log"].c_str(), "w");
+    if (opt.count("tex-trace")) texTrace = fopen(opt["tex-trace"].c_str(), "wb");
+    if (opt.count("io-census")) { ioCensus = fopen(opt["io-census"].c_str(), "w"); fprintf(ioCensus, "frame,pm_r,pm_w,fw_r,fw_w,tsc_r,tsc_w,ch0,ch1,ch2,ch3,ch4,ch5,ch6,ch7,rtc_r,rtc_w,wifi_r,wifi_w,gba_r,gba_w,run_spi,run_rtc,run_wifi,run_gba\n"); }
+    if (opt.count("tex-trace-first")) texFirst = atoi(opt["tex-trace-first"].c_str());
     if (opt.count("export-clean")) { cleanDir = opt["export-clean"]; cleanAfter = opt.count("export-after") ? atoi(opt["export-after"].c_str()) : 0; }
 
     char gamecode[5] = {0};
@@ -1710,6 +1843,7 @@ int main(int argc, char** argv)
             break;
         }
         nds->RunFrame();
+        IoFrameEnd(curFrame);
         G2DFrameEnd();
         for (int u = 0; u < UCount; u++) VFlush(u);
         if (!rendered3D) memset(vLines[U3D], 0, sizeof(vLines[U3D]));
@@ -1803,6 +1937,18 @@ int main(int argc, char** argv)
                 (unsigned long long)fc.polyLines, fc.linePolysMax);
         fprintf(csv, ",%016llx,%llu,%llu\n", (unsigned long long)FramebufferHash(),
                 (unsigned long long)fc.insns[0], (unsigned long long)fc.insns[1]);
+    if (imixOn)
+        printf("IMIX arm %llu thumb %llu arm_load %llu arm_load_wb %llu arm_load_wb_b2b %llu arm_store_wb %llu arm_ldm_stm %llu\n",
+               (unsigned long long)imix[0], (unsigned long long)imix[1], (unsigned long long)imix[4], (unsigned long long)imix[2],
+               (unsigned long long)imix[3], (unsigned long long)imix[5], (unsigned long long)imix[6]);
+    if (a7stOn) {
+        printf("A7ST frames %u stores %llu (words %llu) loads %llu | wb2k store hit %llu miss %llu dirty_evict %llu load hit %llu miss %llu\n", curFrame,
+               (unsigned long long)a7st[0], (unsigned long long)a7st[1], (unsigned long long)a7st[2], (unsigned long long)a7st[3],
+               (unsigned long long)a7st[4], (unsigned long long)a7st[5], (unsigned long long)a7st[6], (unsigned long long)a7st[7]);
+        printf("A7STNA store hit %llu miss %llu dirty_evict %llu\n", (unsigned long long)a7n[0], (unsigned long long)a7n[2], (unsigned long long)a7n[1]);
+        printf("A7STPAGE"); for (int k = 0; k < 96; k++) if (a7stPage[k]) printf(" %s%X:%llu", k < 64 ? "w" : "s", k & 63, (unsigned long long)a7stPage[k]); printf("\n");
+    }
+    if (imixOn) { printf("IMIXBLK"); for (int k = 0; k < 16; k++) if (imixBlk[k]) printf(" %X:%llu/%llu", k, (unsigned long long)imixBlk[k], (unsigned long long)imixBlkW[k]); printf("\n"); }
 
         if (shotEvery && (curFrame % shotEvery == shotEvery - 1))
             WriteShot(Fmt("%s/shots/f%06u.ppm", out.c_str(), curFrame + 1));

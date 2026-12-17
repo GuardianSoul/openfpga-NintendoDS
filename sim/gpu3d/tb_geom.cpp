@@ -1217,7 +1217,12 @@ int run_synth(int nframes, u32 seed, bool verbose)
                 if (!rtl.wait_idle(200000)) { printf("write %llu: not idle\n", (unsigned long long)writes); return 2; }
                 auto* rr = rtl.m->rootp;
                 bool identok = true;
+#ifdef GEOM_RF_PUMP
+                // (RF_PUMP: the pumped file's one copy; build with -CFLAGS -DGEOM_RF_PUMP beside -GRF_PUMP=1)
+                auto RF = [&](u32 a) { return (u32)rr->gpu3d_geom__DOT__u_eng__DOT__g_rf_pump__DOT__u_rf__DOT__mem[a & 2047]; };
+#else
                 auto RF = [&](u32 a) { return (u32)rr->gpu3d_geom__DOT__u_eng__DOT__g_rf_copy__DOT__u_rfa__DOT__mem[a & 2047]; };
+#endif
                 for (int k = 0; k < 16; k++)
                     if (RF(RF_IDENT + k) != ((k % 5 == 0) ? 0x1000u : 0u)) identok = false;
                 if (!identok) printf("write %llu (%08X = %08X): IDENT rows changed\n", (unsigned long long)writes, a, v);

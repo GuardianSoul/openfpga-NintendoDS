@@ -46,7 +46,11 @@ module gpu3d_gxfront #(
     // (entries gathered, not block-written, 0..2^GA) and sq = sw - sr (spilled, not back on chip). inA = sq <= g, a block
     // ready g >= 4, the gather full g = 2^GA, a block read's drain test sq > g + 4 nb: no 16-bit subtracts or adder; sw
     // keeps only the gather's GA bits. The simulation also computes the pointer forms and stops on any difference
-    parameter bit SP_LEAN = 1'b0
+    parameter bit SP_LEAN = 1'b0,
+    // EAW: the entry RAM's address bits (9: 512 entries). A deeper RAM lets the timing model run further ahead of
+    // the engine before the GX writes wait (Burnout dev card: 11, docs/results/burnout-gx-intake-20261203); SPILL 0 only.
+    // The model's narrow copy stays 512 deep: the model never trails the writes by more than the FIFO and PIPE (260)
+    parameter int EAW = 9
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -68,10 +72,10 @@ module gpu3d_gxfront #(
     output logic        dma_low,       // FIFO under half full (DMA mode 7)
     output logic        gx_stall,      // staged entries wait for FIFO space (melonDS GXFIFOStall)
     // entry RAM read port for the engine
-    input  logic [8:0]  e_addr,
+    input  logic [EAW-1:0] e_addr,
     output logic [39:0] e_data,        // {cmd, param}, the cycle after e_addr
-    output logic [8:0]  mx,            // next entry the model executes
-    input  logic [8:0]  dp,            // next entry the engine runs
+    output logic [EAW-1:0] mx,         // next entry the model executes
+    input  logic [EAW-1:0] dp,         // next entry the engine runs
     // polygon outcomes from the engine, in submission order
     input  logic        oc_valid,
     input  logic        oc_rej,
@@ -380,12 +384,13 @@ module gpu3d_gxfront #(
     // ------------------------------------------------------------------
     // entry RAM {cmd, param} for the engine, narrow copy for the model
     // ------------------------------------------------------------------
-    logic [8:0]  wr;
-    logic [8:0]  mx_n;                 // mx next cycle (decoded RAM address)
-    wire  [8:0]  used = wr - dp;
+    logic [EAW-1:0] wr;
+    logic [EAW-1:0] mx_n;              // mx next cycle (decoded RAM address)
+    wire  [EAW-1:0] used = wr - dp;
+    wire         e_full = &used;          // 2^EAW - 1 entries the engine has not popped
     logic        sp_full;              // SPILL: no room for another entry (on chip, the gather, SDRAM)
     logic [12:0] sp_used;              // SPILL: occ + sq, for the diagnostics (used = wr - dp wraps at 512 once entries spill)
-    wire         ram_we = st_busy && st_w != st_n && (SPILL ? !sp_full : used != 9'd511);
+    wire         ram_we = st_busy && st_w != st_n && (SPILL ? !sp_full : !e_full);
     // the command byte as the engine dispatches on it (gpu3d_gxu_pkg gx_ecode: {multi-parameter, 0, handler entry})
     wire  [39:0] ram_wd = {gpu3d_gxu_pkg::gx_ecode(st_opcode), st_param};
 `ifndef ALTERA_RESERVED_QIS   // (Quartus rejects $value$plusargs)
@@ -409,11 +414,18 @@ module gpu3d_gxfront #(
     // and write. Without CHEAP (melonDS's timing, tests only) mx can count an entry in the clock it is
     // written, so the RAM keeps its read-during-write logic there.
     generate if (!SPILL) begin : g_ent
-        gpu3d_ram #(.W(40), .AW(9), .STYLE(CHEAP ? "M10K, no_rw_check" : "AUTO")) u_ent (
+`ifdef GXFRONT_EAW_MUT
+        // (mutant: the RAM half as deep as the full test, so the writes overwrite entries the engine has not read)
+        gpu3d_ram #(.W(40), .AW(EAW - 1), .STYLE(CHEAP ? "M10K, no_rw_check" : "AUTO")) u_ent (
+            .clk, .we(ram_we), .waddr(wr[EAW-2:0]), .wdata(ram_wd), .raddr(e_addr[EAW-2:0]), .rdata(e_data));
+`else
+        gpu3d_ram #(.W(40), .AW(EAW), .STYLE(CHEAP ? "M10K, no_rw_check" : "AUTO")) u_ent (
             .clk, .we(ram_we), .waddr(wr), .wdata(ram_wd), .raddr(e_addr), .rdata(e_data));
+`endif
         assign e_avail = dp != mx; assign e_more = dp != mx; assign sp_full = 1'b0; assign sp_used = '0;
         assign sp_wreq = 1'b0; assign sp_waddr = '0; assign sp_wdata = '0; assign sp_rreq = 1'b0; assign sp_raddr = '0;
     end else begin : g_spill
+        initial if (EAW != 9) $fatal(1, "gpu3d_gxfront: EAW %0d needs SPILL 0", EAW);
         // u_ent holds the engine's next entries in order (slot oc next): an entry written while nothing is
         // spilled and there is room goes straight in; otherwise into the gather (an 8-entry MLAB ring at sw, 16 with GATH16),
         // whose full 4-entry blocks go to SDRAM; refills come back from SDRAM (sr's block written) or straight
@@ -624,8 +636,8 @@ module gpu3d_gxfront #(
         // what the cheap model reads of an entry: 20 bits, one M10K (512 x 20)
         logic [19:0] nq;
         gpu3d_ram #(.W(20), .AW(9)) u_nar (
-            .clk, .we(ram_we), .waddr(wr), .wdata({wd_np7, wd.k[3:0], wd.flush, wd.pushpop, wd.ntest, wd.stk, wd.mmode, wd.hp}),
-            .raddr(mx_n), .rdata(nq));
+            .clk, .we(ram_we), .waddr(wr[8:0]), .wdata({wd_np7, wd.k[3:0], wd.flush, wd.pushpop, wd.ntest, wd.stk, wd.mmode, wd.hp}),
+            .raddr(mx_n[8:0]), .rdata(nq));
         always_comb begin
             hd = '0;
             hd.k = cheap_val(nq[19:15]); hd.flush = nq[14]; hd.pushpop = nq[13]; hd.ntest = nq[12:11];
@@ -633,7 +645,7 @@ module gpu3d_gxfront #(
         end
     end else begin : g_nar
         gpu3d_ram #(.W($bits(dec_t)), .AW(9)) u_nar (
-            .clk, .we(ram_we), .waddr(wr), .wdata(wd), .raddr(mx_n), .rdata(hd));
+            .clk, .we(ram_we), .waddr(wr[8:0]), .wdata(wd), .raddr(mx_n[8:0]), .rdata(hd));
     end endgenerate
     always_comb begin
         logic [7:0] c;
@@ -1220,9 +1232,9 @@ module gpu3d_gxfront #(
     assign irq = (irqm == 2'd1 && f < 9'd128) || (irqm == 2'd2 && f == 9'd0);
     assign dma_low = f < 9'd128;
     assign dg_full = f == 9'd256;
-    assign dg_used = SPILL ? sp_used : {4'd0, used};
+    assign dg_used = SPILL ? sp_used : 13'(used);
     assign dg_exec = do_exec;
-    assign gx_stall = st_busy && st_a != st_n && (f == 9'd256 || (SPILL ? sp_full : used == 9'd511));
+    assign gx_stall = st_busy && st_a != st_n && (f == 9'd256 || (SPILL ? sp_full : e_full));
     assign test_exec = do_exec && hd.ntest != 2'd0;
 endmodule
 

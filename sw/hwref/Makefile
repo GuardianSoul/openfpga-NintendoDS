@@ -20,9 +20,9 @@ LDFLAGS := -specs=$(CALICO)/share/ds9.specs $(ARCH) -L$(CALICO)/lib -L$(LIBNDS)/
 LIBS := -lfat -lnds9 -lcalico_ds9 -lm
 ARM7 := $(CALICO)/bin/ds7_maine.elf
 
-PROGS := gxtime cap3d rules3d memtime sndcap rand3d replay3d gxcount dmacpu cputime lat2d load3d vramcnt gxburst sndq late3d tmcnt wbuf cacheorg openq dmaslip
+PROGS := gxtime cap3d rules3d memtime sndcap rand3d replay3d gxcount dmacpu cputime lat2d load3d vramcnt gxburst sndq late3d tmcnt wbuf cacheorg openq dmaslip busload stress3d clipfac
 ifeq ($(SPEED_TRIP),1)
-PROGS := late3d rdtimeline gxlatency gxtest
+PROGS := late3d rdtimeline gxlatency gxtest gxread scaledoff
 CFLAGS += -DHWREF_SPEED_TRIP
 endif
 ALL := $(OUT)/hwref.nds
@@ -34,7 +34,11 @@ gxlatency_TITLE := hwref new GX timing;NDS_Pocket hw reference;new trip results
 rdtimeline_SRC := rdtimeline/main.c common/gxplay.c
 gxtest_SRC := gxtest/main.c gxtime/run.itcm.c
 gxtest_TITLE := hwref GX test costs;NDS_Pocket hw reference;results in /hwref/
+gxread_SRC := gxread/main.c gxread/read.itcm.c gxread/gxwait.itcm.c
+gxread_TITLE := hwref GX result reads;NDS_Pocket hw reference;results in /hwref/
 rdtimeline_TITLE := hwref render progress;NDS_Pocket hw reference;new trip results
+scaledoff_SRC := scaledoff/main.c
+scaledoff_TITLE := hwref ARM9 scaled offsets;NDS_Pocket hw reference;results in /hwref/
 cap3d_SRC := cap3d/main.c
 cap3d_EXTRA := $(OUT)/obj/font.o
 cap3d_TITLE := hwref 3D capture;NDS_Pocket hw reference;results in /hwref/
@@ -66,6 +70,12 @@ gxburst_TITLE := hwref GX DMA bursts;NDS_Pocket hw reference;results in /hwref/
 sndq_SRC := sndq/main.c
 sndq_TITLE := hwref sound questions;NDS_Pocket hw reference;results in /hwref/
 late3d_SRC := late3d/main.c common/gxplay.c
+busload_SRC := busload/main.c common/gxplay.c
+stress3d_SRC := stress3d/main.c common/gxplay.c
+stress3d_TITLE := hwref 3D worst cases;NDS_Pocket hw reference;results in /hwref/
+clipfac_SRC := clipfac/main.c
+clipfac_TITLE := hwref clip interpolation;NDS_Pocket hw reference;results in /hwref/
+busload_TITLE := hwref bus contention;NDS_Pocket hw reference;results in /hwref/
 late3d_TITLE := hwref late 3D lines;NDS_Pocket hw reference;results in /hwref/
 tmcnt_SRC := tmcnt/main.c
 tmcnt_TITLE := hwref TMCNT_H read-back;NDS_Pocket hw reference;results in /hwref/
@@ -106,6 +116,18 @@ $(OUT)/wramarb.elf: $(OUT)/obj/wramarb/main.o $(OUT)/obj/common/hwref.o
 $(OUT)/wramarb.nds: $(OUT)/wramarb.elf $(OUT)/wramarb7.elf
 	$(NDSTOOL) -c $@ -9 $< -7 $(OUT)/wramarb7.elf -b $(CALICO)/share/nds-icon.bmp "hwref WRAM arbitration;NDS_Pocket hw reference;results in /hwref/" >/dev/null
 -include $(OUT)/obj7/wramarb/arm7.d
+
+# sramtest: the ARM7's WRAM under store bursts (the Pocket SRAM's write sequence, results/arm7-sram-stream-20261201).
+# Own ARM7 in private WRAM (wramarb's linker script); screen only, no SD. Not part of the all-probe chain.
+$(OUT)/sramtest-ds7.ld: $(CALICO)/lib/ds7.ld wramarb/linker.py
+	python3 wramarb/linker.py $< $@
+$(OUT)/sramtest7.elf: $(OUT)/obj7/sramtest/arm7.o $(OUT)/sramtest-ds7.ld
+	$(CC) -specs=$(CALICO)/share/ds7.specs -mcpu=arm7tdmi -L$(CALICO)/lib -Wl,-T,$(OUT)/sramtest-ds7.ld -Wl,-Map,$@.map $(OUT)/obj7/sramtest/arm7.o -lcalico_ds7 -o $@
+$(OUT)/sramtest.elf: $(OUT)/obj/sramtest/main.o $(OUT)/obj/common/hwref.o
+	$(CC) $(LDFLAGS) -Wl,-Map,$@.map $^ $(LIBS) -o $@
+$(OUT)/sramtest.nds: $(OUT)/sramtest.elf $(OUT)/sramtest7.elf
+	$(NDSTOOL) -c $@ -9 $< -7 $(OUT)/sramtest7.elf -b $(CALICO)/share/nds-icon.bmp "sramtest;NDS_Pocket memory test;ARM7 WRAM stores" >/dev/null
+-include $(OUT)/obj7/sramtest/arm7.d
 
 # New-only four-case ordinary I/O phase probe; never part of the all-probe chain.
 IOPHASE_DEFS ?=
@@ -149,6 +171,8 @@ endef
 $(foreach p,$(PROGS),$(eval $(call prog,$(p))))
 # gxtest.nds standalone too (in hwref.nds only as the speed trip's step gxtest_v1)
 $(if $(filter gxtest,$(PROGS)),,$(eval $(call prog,gxtest)))
+# gxread.nds standalone too (in hwref.nds only as the speed trip's step gxread_v1)
+$(if $(filter gxread,$(PROGS)),,$(eval $(call prog,gxread)))
 
 # ITCM code: ARM state, long calls out to main RAM.
 $(OUT)/obj/%.itcm.o: %.itcm.c
@@ -200,3 +224,34 @@ clean:
 
 -include $(shell find $(OUT)/obj -name '*.d' 2>/dev/null)
 .PHONY: all clean
+
+# Jello's math and RTC probes (public PR 7) in the hwref format; new-only,
+# not part of the all-probe chain. mathprobe keeps calico's stock ARM7;
+# rtcprobe has its own (the raw RTC port; calico's RTC driver isn't started).
+$(OUT)/mathprobe.elf: $(OUT)/obj/mathprobe/main.o $(OUT)/obj/common/hwref.o
+	$(CC) $(LDFLAGS) $^ $(LIBS) -o $@
+$(OUT)/mathprobe.nds: $(OUT)/mathprobe.elf
+	$(NDSTOOL) -c $@ -9 $< -7 $(ARM7) -b $(CALICO)/share/nds-icon.bmp "hwref math v1;NDS_Pocket hw reference;results in /hwref/" >/dev/null
+$(OUT)/obj7/rtcprobe/arm7.o: rtcprobe/protocol.h ../tests/rtcprobe/probe.c ../tests/rtcprobe/probe.h
+$(OUT)/obj/rtcprobe/main.o: rtcprobe/protocol.h ../tests/rtcprobe/probe.h
+$(OUT)/rtcprobe7.elf: $(OUT)/obj7/rtcprobe/arm7.o
+	$(CC) -specs=$(CALICO)/share/ds7.specs -mcpu=arm7tdmi -L$(CALICO)/lib $^ -lcalico_ds7 -o $@
+$(OUT)/rtcprobe.elf: $(OUT)/obj/rtcprobe/main.o $(OUT)/obj/common/hwref.o
+	$(CC) $(LDFLAGS) $^ $(LIBS) -o $@
+$(OUT)/rtcprobe.nds: $(OUT)/rtcprobe.elf $(OUT)/rtcprobe7.elf
+	$(NDSTOOL) -c $@ -9 $< -7 $(OUT)/rtcprobe7.elf -b $(CALICO)/share/nds-icon.bmp "hwref RTC v1;NDS_Pocket hw reference;results in /hwref/" >/dev/null
+-include $(OUT)/obj7/rtcprobe/arm7.d
+
+# hdirty v1: the ARM9 D-cache's dirty granularity (half-line or whole line) with a real DMA3 behind the cache
+# (core-vs-ds B18); standalone, new-only, not in the all-probe chain. HDIRTY_HEADLESS=1: no SD (core sims).
+$(OUT)/hdirty.elf: $(OUT)/obj/hdirty/main.o $(OUT)/obj/common/hwref.o
+	$(CC) $(LDFLAGS) $^ $(LIBS) -o $@
+$(OUT)/hdirty.nds: $(OUT)/hdirty.elf
+	$(NDSTOOL) -c $@ -9 $< -7 $(ARM7) -b $(CALICO)/share/nds-icon.bmp "hwref dcache v1;NDS_Pocket hw reference;results in /hwref/" >/dev/null
+
+# gxwords v1: DMA3 main -> GXFIFO cost per word by FIFO entries (R130's 2- and 3-entry points, GX_EFLOOR);
+# standalone, new-only, not in the all-probe chain.
+$(OUT)/gxwords.elf: $(OUT)/obj/gxwords/main.o $(OUT)/obj/gxwords/run.itcm.o $(OUT)/obj/common/hwref.o
+	$(CC) $(LDFLAGS) $^ $(LIBS) -o $@
+$(OUT)/gxwords.nds: $(OUT)/gxwords.elf
+	$(NDSTOOL) -c $@ -9 $< -7 $(ARM7) -b $(CALICO)/share/nds-icon.bmp "hwref GX words v1;NDS_Pocket hw reference;results in /hwref/" >/dev/null

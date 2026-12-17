@@ -1,6 +1,7 @@
 // nds_sdram_mc equivalence: this tree's controller against REF's (nds_sdram_mc_ref), same requests, same chain
-// FIFO, same read data on DQ; every pin and client output compared each clock. REF's power-up wait is shortened and
-// its init released so that both start the chip's init sequence on the same clock.
+// FIFO, same read data on DQ; every pin and client output compared each clock. Both run the same power-up from the
+// same init (the reference's shortened power-up no longer lined the two up: the bench failed against itself at
+// fe483787a, cycle 2, A10). The new controller's bw_hot (HOT) toggles at random: with HOT 0 it must change nothing.
 `timescale 1ns/1ps
 module tb_mc_eq;
     logic clk = 0; always #5 clk = !clk;
@@ -11,21 +12,21 @@ module tb_mc_eq;
     logic [3:0] c_n = 1, c_be = 4'hF;
     logic [31:0] c_wdata = 0;
     logic bw_valid = 0;
+    logic bw_hot = 0;               // the new controller's HOT input, random: with HOT 0 it must change nothing
     logic [23:0] bw_addr = 0;
     logic [31:0] bw_data = 0;
     logic [15:0] drive = 0;
     wire [14:0] c_rb = c_addr[22:8];
     wire init_n = 1'b0;
-    wire init_r = !(u_new.power_done || (u_new.ref_timer == 0 && u_new.init_step == u_new.POWER_TICKS));
-    `define MC(M, NM, X, INIT, PARAMS) \
+    `define MC(M, NM, X, INIT, PARAMS, PORTS) \
         wire [15:0] dq_``X = NM.p_dq_oe ? 16'bz : drive; \
         wire ready_``X, c_ready_``X, r_valid_``X, r_last_``X, bw_read_``X, ref_late_``X, ldqm_``X, udqm_``X, we_``X, ras_``X, cas_``X, cke_``X, sclk_``X; \
         wire [31:0] r_data_``X; wire [12:0] a_``X; wire [1:0] ba_``X; \
         M #(.OPEN(1), .OUT_REG(1) PARAMS) NM (.clk, .init(INIT), .ready(ready_``X), .c_valid(c_valid && !c_ready_``X), .c_hurry, .c_we, .c_addr, .c_rb, .c_n, .c_wdata, .c_be, \
             .c_ready(c_ready_``X), .r_valid(r_valid_``X), .r_data(r_data_``X), .r_last(r_last_``X), .bw_valid, .bw_addr, .bw_data, .bw_read(bw_read_``X), .ref_late(ref_late_``X), \
-            .SDRAM_DQ(dq_``X), .SDRAM_A(a_``X), .SDRAM_BA(ba_``X), .SDRAM_DQML(ldqm_``X), .SDRAM_DQMH(udqm_``X), .SDRAM_nWE(we_``X), .SDRAM_nRAS(ras_``X), .SDRAM_nCAS(cas_``X), .SDRAM_CKE(cke_``X), .SDRAM_CLK(sclk_``X));
-    `MC(nds_sdram_mc, u_new, n, init_n, )
-    `MC(nds_sdram_mc_ref, u_ref, r, init_r, `COMMA .POWERUP_CYCLES(1))
+            .SDRAM_DQ(dq_``X), .SDRAM_A(a_``X), .SDRAM_BA(ba_``X), .SDRAM_DQML(ldqm_``X), .SDRAM_DQMH(udqm_``X), .SDRAM_nWE(we_``X), .SDRAM_nRAS(ras_``X), .SDRAM_nCAS(cas_``X), .SDRAM_CKE(cke_``X), .SDRAM_CLK(sclk_``X) PORTS);
+    `MC(nds_sdram_mc, u_new, n, init_n, , `COMMA .bw_hot(bw_hot))
+    `MC(nds_sdram_mc_ref, u_ref, r, init_n, , )
     wire [100:0] on = {ready_n, c_ready_n, r_valid_n, r_last_n, bw_read_n, ref_late_n, r_data_n, a_n, ba_n, ldqm_n, udqm_n, we_n, ras_n, cas_n, dq_n, 11'd0};
     wire [100:0] or_ = {ready_r, c_ready_r, r_valid_r, r_last_r, bw_read_r, ref_late_r, r_data_r, a_r, ba_r, ldqm_r, udqm_r, we_r, ras_r, cas_r, dq_r, 11'd0};
     // both controllers' first commands line up from the PRECHARGE on
@@ -55,6 +56,7 @@ module tb_mc_eq;
             last_c <= a; c_addr <= a; c_n <= w; c_we <= rnd(4) == 0; c_wdata <= {rnd(65536), rnd(65536)}; c_be <= 4'(rnd(16)); c_valid <= 1'b1;
         end
         // the chain's FIFO head: runs of consecutive words, some across a row's end; a new word now and then
+        if (rnd(8) == 0) bw_hot <= !bw_hot;     // long runs of each (HOT 0: ignored)
         if (bw_valid && bw_read_r) begin bw_valid <= 1'b0; n_ch++; end
         if ((!bw_valid || bw_read_r) && ready_r && rnd(3) != 0) begin
             logic [23:0] a;

@@ -1,0 +1,33 @@
+--- a/src/GPU3D.cpp	2026-11-27 22:58:45.602481916 +0100
++++ b/src/GPU3D.cpp	2026-11-27 22:58:45.603337326 +0100
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+     Copyright 2016-2026 melonDS team
+ 
+@@ -869,8 +870,25 @@
+         INTERPOLATE(Color[1]);
+         INTERPOLATE(Color[2]);
+ 
++        // hwref clipfac model (env CLIPFAC=kind,P; kind T: product truncated, F: floored, R: rounded factor)
++        static int cf_kind = -2, cf_p = 0;
++        if (cf_kind == -2) { const char* e = getenv("CLIPFAC"); cf_kind = -1;
++            if (e && e[0] && e[1] == ',') { char k = e[0] | 0x20; cf_kind = (k == 't' ? 0 : k == 'f' ? 1 : 2) | (e[0] >= 'a' ? 4 : 0); cf_p = atoi(e + 2); } }
++        if (cf_kind < 0) {
+         INTERPOLATE(TexCoords[0]);
+         INTERPOLATE(TexCoords[1]);
++        } else {
++            // upper case: the factor from vin (melonDS's end: the outside vertex); lower case: from vout (inside)
++            bool inb = cf_kind & 4; int kind = cf_kind & 3;
++            s64 n = inb ? (s64)factor_den - factor_num : factor_num, d = factor_den;
++            if (d < 0) { n = -n; d = -d; }
++            s64 num = n << cf_p, f = kind == 2 ? (num + d / 2) / d : num / d;
++            Vertex* a0 = inb ? vout : vin; Vertex* a1 = inb ? vin : vout;
++            for (int k = 0; k < 2; k++) {
++                s64 prod = (s64)(a1->TexCoords[k] - a0->TexCoords[k]) * f;
++                s64 q = kind == 1 ? (prod >> cf_p) : (prod >= 0 ? prod >> cf_p : -((-prod) >> cf_p));
++                outbuf->TexCoords[k] = a0->TexCoords[k] + q;
++            }
+         }
+     }
+ 

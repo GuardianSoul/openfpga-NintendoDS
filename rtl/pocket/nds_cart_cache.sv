@@ -105,12 +105,12 @@ module nds_cart_cache #(
     localparam integer SB = $clog2(SLOTS);
 
     // ---------------- reference bits ----------------
-    reg refmem [0:SLOTS-1];
+    reg refmem [0:SLOTS/2-1];               // one a pair of slots, looked at on the even one (as nds_cart_scpu's)
     reg ref_q = 0, ref_we = 0, ref_wd = 0;
     reg [SB-1:0] ref_raddr = 0, ref_waddr = 0;
     always @(posedge clk) begin
-        ref_q <= refmem[ref_raddr];
-        if (ref_we) refmem[ref_waddr] <= ref_wd;
+        ref_q <= refmem[ref_raddr[SB-1:1]];
+        if (ref_we) refmem[ref_waddr[SB-1:1]] <= ref_wd;
     end
 
     // ---------------- SDRAM access helper ----------------
@@ -314,9 +314,9 @@ module nds_cart_cache #(
             L_ALLOC: begin ref_raddr <= hand; ref_pending <= 1; st <= L_REF; end
             L_REF: if (ref_pending) ref_pending <= 0;
             else begin
-                if (ref_q) begin
+                if (ref_q && !hand[0]) begin
                     ref_we <= 1; ref_waddr <= hand; ref_wd <= 0;
-                    hand <= hand == SLOTS - 1 ? {SB{1'b0}} : hand + 1'b1;
+                    hand <= hand == SLOTS - 2 ? {SB{1'b0}} : hand + 2'd2;
                     st <= L_ALLOC;
                 end else begin
                     run_slot[run_k] <= hand;

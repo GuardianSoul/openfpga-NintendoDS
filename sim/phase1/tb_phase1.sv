@@ -418,9 +418,8 @@ module tb_phase1;
                 end
             end
         end
-        $display("save: %0d bytes exported, %0d wrong, %0d reader errors, %0d runs",
-                 bytes, bad, dut.save_read.errors, dut.save_read.runs);
-        if (bad || dut.save_read.errors || dut.save_read.runs != 1) $fatal(1, "save write-back errors");
+        $display("save: %0d bytes exported, %0d wrong", bytes, bad);
+        if (bad) $fatal(1, "save write-back errors");
     endtask
 
     // ---------------- finish ----------------

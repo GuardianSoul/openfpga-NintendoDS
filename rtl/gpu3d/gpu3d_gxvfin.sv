@@ -221,6 +221,11 @@ module gpu3d_gxfu
     input  logic [31:0]  wd,
     input  logic         run,               // the jc FRUN is in I this clock
     input  logic         xarg,              // its phase
+    // the snooped list words, for the polygon unit's commit (gpu3d_gxeng PU_CM): the first four groups, LN, CS
+    output logic [19:0]  l_la,
+    output logic [3:0]   l_ln,
+    output logic [1:0]   l_cs,
+    input  logic         kill,              // phase 0 is dropped (the polygon is rejected or clipped; ucode.py EFIN)
     input  logic         can,               // no engine write in flight (we_o, we_m): a phase may start
     output logic         cond,              // the jc's condition: the phase is not done
     output logic         busy,
@@ -258,6 +263,7 @@ module gpu3d_gxfu
     input  logic         dbusy,
     input  logic [31:0]  dq
 );
+    localparam bit BSM = BG && BG8;      // the beat store in one M10K (below)
     // ---------------- snooped words
     logic [4:0]  la [10];               // the list's groups (LA + k: 0x200 + 16 g)
     logic [3:0]  ln;
@@ -280,6 +286,9 @@ module gpu3d_gxfu
         if (wa == A_TRT) trt <= wd[0];
         if (wa == A_TRA) tra <= wd[0];
     end
+    assign l_la = {la[3], la[2], la[1], la[0]};
+    assign l_ln = ln;
+    assign l_cs = cs;
     function automatic [10:0] ga(input [4:0] g, input int w);   // a group's word
         return {2'b01, g, 4'(w)};
     endfunction
@@ -293,11 +302,21 @@ module gpu3d_gxfu
 
     // ---------------- phases
     logic p0, p1, fin;
+    wire  gx = run && xarg;             // the phase a go starts (a kept request is phase 0's)
     logic kdone;                        // phase 0: the key is queued (the phase ends once it is written)
 `ifdef GXFU_BG_ORD_MUT
-    wire  go = run && !p0 && !(p1 && !(BG && bgm && xarg == 1'b0)) && !fin && can;   // (mutant: phase 0 beside a background phase 1)
+    logic pend;
+    wire  go = (run || pend) && !p0 && !(p1 && !(BG && bgm && !gx)) && !fin && can;   // (mutant: phase 0 beside a background phase 1)
 `else
-    wire  go = run && !p0 && !p1 && !fin && can;
+    // a phase 0 asked for while it could not start (a background phase 1, a write in flight) is kept: the microcode
+    // may go on after its jc FRUN (ucode.py EFIN) and waits at VPORT's
+    logic pend;
+`ifdef GXFU_CAN_MUT
+    wire  go = (run || pend) && !p0 && !p1 && !fin;                 // (mutant: beside a write in flight, CS's)
+`else
+    // (ZSH: and the engine's divider idle: a dropped phase 0 leaves its Z running there)
+    wire  go = (run || pend) && !p0 && !p1 && !fin && can && !(ZSH && dbusy);
+`endif
 `endif
     assign cond = !fin;
     assign busy = p0 || p1;
@@ -364,36 +383,46 @@ module gpu3d_gxfu
     wire [4:0] read_group = (BG && bgm && p1) ? {2'd0, sla[list_index[1:0]]} : la[list_index];
 `endif
 
-    // the read addresses (registered: rd, ra, rb)
+    // the read addresses (registered: rd, ra, rb). A group's word (the header's CATTR and TEXP aside), the word from
+    // the phase's step; where no data are taken the word is whatever is cheapest, not zero: with rd low (outside the
+    // phases; the register file's ports follow ra and rb only with rd), a phase 0 entry's word past its last (rb at
+    // a new entry's ak 4 and a reused one's 1: their qb is not taken), and in phase 1 a header's step 0, step 5 and
+    // steps 6-7 with no beat to follow (the store's line at bsi(ra) is taken only at a beat's steps 2-6, from its
+    // steps 0-4 or the record before's 6-7; a header takes qa at steps 3-4 alone), and BSM's rb (the beats read the
+    // store, the header port A alone). t2's group is ra's, read only with t2.v (phase 0's issues)
     logic        rd_n;
     logic [10:0] ra_n, rb_n;
     always_comb begin
-        rd_n = 1'b0; ra_n = '0; rb_n = '0;
-        if (a_iss) begin
-            rd_n = 1'b1;
-            if (anew) case (ak)
-                3'd0: begin ra_n = ga(read_group, G_P + 3); rb_n = ga(read_group, G_P); end
-                3'd1: begin ra_n = ga(read_group, G_P + 1); rb_n = ga(read_group, G_P + 2); end
-                3'd2: begin ra_n = ga(read_group, G_C);     rb_n = ga(read_group, G_C + 1); end
-                3'd3: begin ra_n = ga(read_group, G_C + 2); rb_n = ga(read_group, G_T); end
-                default: ra_n = ga(read_group, G_T + 1);
-            endcase else if (ak == 3'd0) begin ra_n = ga(read_group, G_W); rb_n = ga(read_group, G_FX); end
-            else ra_n = ga(read_group, G_FY);
+        logic [3:0] wra, wrb;
+        if (anew) case (ak)
+            3'd0: begin wra = 4'(G_P + 3); wrb = 4'(G_P); end
+            3'd1: begin wra = 4'(G_P + 1); wrb = 4'(G_P + 2); end
+            3'd2: begin wra = 4'(G_C);     wrb = 4'(G_C + 1); end
+            3'd3: begin wra = 4'(G_C + 2); wrb = 4'(G_T); end
+            default: begin wra = 4'(G_T + 1); wrb = 4'(G_T); end
+        endcase else begin
+            wra = ak == 3'd0 ? 4'(G_W) : 4'(G_FY); wrb = 4'(G_FX);
         end
+        rd_n = a_iss;
         if (p1) begin
             // BG: a background phase 1 uses the ports only for its header's CATTR and TEXP (the microcode waits then)
             rd_n = !(BG && bgm) || hdr && (s == 3'd1 || s == 3'd2);
             case (s)
-                3'd0: if (!hdr) begin ra_n = ga(read_group, G_W); rb_n = ga(read_group, G_FX); end
-                3'd1: if (hdr) ra_n = A_CATTR; else begin ra_n = ga(read_group, G_FY); rb_n = ga(read_group, G_FZ); end
-                3'd2: ra_n = hdr ? A_TEXP : ga(read_group, G_W1);
-                3'd3: ra_n = ga(read_group, G_W1 + 1);
-                3'd4: ra_n = ga(read_group, G_W1 + 2);
-                3'd6: if (more) begin ra_n = ga(read_group, G_W); rb_n = ga(read_group, G_FX); end
-                3'd7: if (more) begin ra_n = ga(read_group, G_FY); rb_n = ga(read_group, G_FZ); end
-                default: ;
+                3'd0, 3'd6: wra = 4'(G_W);
+                3'd1, 3'd7: wra = 4'(G_FY);
+                3'd2:       wra = 4'(G_W1);
+                3'd3:       wra = 4'(G_W1 + 1);
+                default:    wra = 4'(G_W1 + 2);
             endcase
+            if (!BSM) wrb = s[0] ? 4'(G_FZ) : 4'(G_FX);
         end
+`ifdef GXFU_RDC_MUT
+        if (p1 && s == 3'd2) wra = 4'(G_W1 + 1);                                  // (mutant: a beat's step 2 reads W2)
+`endif
+        ra_n = ga(read_group, wra);
+        rb_n = ga(read_group, wrb);
+        if (p1 && hdr && s == 3'd1) ra_n = A_CATTR;
+        if (p1 && hdr && s == 3'd2) ra_n = A_TEXP;
     end
 
     // ---------------- stage A's data (t2), stage B
@@ -423,6 +452,7 @@ module gpu3d_gxfu
     logic        b_on;
     logic [2:0]  bc;                    // clocks since B took the entry (saturating at 4)
     logic [23:0] bw;
+    logic        bwz;                   // bw == 0, taken with it at B's take (from Z's start test on aw), read only with b_on
     logic        bzn;
     logic [24:0] bden;
     logic [3:0]  bi;
@@ -430,7 +460,8 @@ module gpu3d_gxfu
     logic [8:0]  ofx;
     logic [7:0]  ofy;
     logic [23:0] ofz;
-    wire         b_take = a_rdy && !b_on;
+    wire         b_fin;                 // B's entry is done
+    wire         b_take = a_rdy && (!b_on || b_fin);
     // the products' first operand, read by the engine only with mo: posX the clock after B's take (bc 0), posY the
     // clock after (bc 1); apx and apy hold the entry's until the next entry's words 0 and 1 come in, which wait for
     // a_hand, which B's take clears (3 and 4 clocks on at the earliest)
@@ -449,8 +480,8 @@ module gpu3d_gxfu
     logic        dbx, dby, dbz;
     logic [31:0] dqx, dqy, dqz;
     wire         dsz = b_take && aw != 24'd0 && !wbuf;
-    wire         dsx = b_on && bc == 3'd2 && bw != 24'd0;
-    wire         dsy = b_on && bc == 3'd3 && bw != 24'd0;
+    wire         dsx = b_on && bc == 3'd2 && !bwz;
+    wire         dsy = b_on && bc == 3'd3 && !bwz;
     generate if (!SHDIV) begin : g_div3
         if (XY1) begin : g_xy1
             // one own divider for X and Y: X starts with dsx; Y's product is held (jy) and starts once X's division
@@ -479,8 +510,14 @@ module gpu3d_gxfu
                 if (rst) begin jy <= 1'b0; ya <= 1'b0; xa <= 1'b0; end
             end
         end else begin : g_xy2
-            gpu3d_gxdiv_xy u_dx (.clk, .rst, .start(dsx), .num(pr[31:1]), .den(bden[24:1]), .busy(dbx), .q(dqx));
-            gpu3d_gxdiv_xy u_dy (.clk, .rst, .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .busy(dby), .q(dqy));
+            // the retry test of both (a quotient past 10 bits), on the product as each starts: X at bc 2, Y at bc 3
+            wire xy_ovf = {3'b0, pr[31:11]} >= bden[24:1];
+            gpu3d_gxdiv_xy u_dx (.clk, .rst(rst || kill), .start(dsx), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dbx), .q(dqx));
+`ifdef GXFU_XYOVF_MUT
+            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || kill), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(1'b0), .busy(dby), .q(dqy));   // (mutant: Y never retries)
+`else
+            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || kill), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dby), .q(dqy));
+`endif
         end
         if (ZSH) begin : g_zsh
             // Z starts when the engine divider is free. Stage B owns bw and
@@ -503,12 +540,13 @@ module gpu3d_gxfu
             assign dnum = {18'd0, anz};
 `endif
             assign dden = {8'd0, bw};
-            assign dbz  = jz || zact;
+            assign dbz  = jz || zact && dbusy;              // (zend's clock: the quotient is in dq)
             assign dqz  = dq;
             always_ff @(posedge clk) begin
                 if (zend) zact <= 1'b0;
                 if (ds) begin zact <= 1'b1; jz <= 1'b0; end
                 if (dsz) jz <= 1'b1;
+                if (kill) jz <= 1'b0;
                 if (rst) begin jz <= 1'b0; zact <= 1'b0; end
             end
 `ifndef SYNTHESIS
@@ -576,13 +614,13 @@ module gpu3d_gxfu
         z = (q[22:0] ^ {23{zn}}) + (zn ? 23'h4000 : 23'h3FFF);
         return z[22] ? 24'd0 : (|z[21:15]) ? 24'hFFFFFF : {z[14:0], 9'd0};
     endfunction
-    wire b_fin = b_on && (bw == 24'd0 || bc == 3'd4 && !dbx && !dby && !dbz) && !pfx && !pfy && !pfz;
+    assign b_fin = b_on && (bwz || bc == 3'd4 && !dbx && !dby && !dbz) && !pfx && !pfy && !pfz;
 
     // Reused entries precede the first new entry. Their A reads finish
     // before B can take a new entry, so there is only one bound update.
     wire       reuse_bound = t2.v && !t2.nw && t2.k != 3'd0;
-    wire [8:0] next_fx = bw == 24'd0 ? 9'd0 : 9'(dqx + {24'd0, vp0});
-    wire [7:0] next_fy = bw == 24'd0 ? 8'd0 : 8'(dqy + {24'd0, vp3});
+    wire [8:0] next_fx = bwz ? 9'd0 : 9'(dqx + {24'd0, vp0});
+    wire [7:0] next_fy = bwz ? 8'd0 : 8'(dqy + {24'd0, vp3});
     wire [7:0] bound_y = b_fin ? next_fy : qa[7:0];
     wire [8:0] bound_x = b_fin ? next_fx : rfx;
     wire [3:0] bound_index = b_fin ? bi : t2.i;
@@ -641,7 +679,6 @@ module gpu3d_gxfu
     wire [31:0] a_qs  = (qb ^ {32{a_zs}}) + {8'd0, qa[23:0] & {24{!t2.k[0]}}} + {31'd0, a_zs};
     // phase 1's read data: the ports, or (BG, a background beat) the beat store
     logic [31:0] p1a, p1b;
-    localparam bit BSM = BG && BG8;      // the beat store in one M10K (below)
     logic [39:0] bm_q;                   // BSM: the store's line
     // the beat's fields (BSM: from the store's line, which every non-header beat reads; else p1a / p1b)
     wire [23:0] bt_w   = BSM ? bm_q[39:16] : p1a[23:0];                               // step 2: W
@@ -739,21 +776,24 @@ module gpu3d_gxfu
     end endgenerate
 
     always_ff @(posedge clk) begin
-        logic [11:0] kt_n;
-        logic [20:0] kb_n;
-        logic [5:0] weight_nibbles_n;
-        logic        deg_n;
         // the bounds start a clock after phase 0's go (kclr): go comes from the control store's word (run), and no
-        // bound updates in the clock after it (the first read's data are 3 clocks on); the ROM -> kb path ends at kclr
-        kt_n = kclr ? 12'hC00 : kt;
-`ifdef GXFU_KCLR_MUT
-        kb_n = kb;                    // mutant: kb not reset
-`else
-        kb_n = kclr ? 21'd15 : kb;
+        // bound updates in the clock after it (the first read's data are 3 clocks on; a check below), so an update
+        // compares with the bounds as they are, not with a restart's values (no mux before the comparators); the
+        // ROM -> kb path ends at kclr
+        if (kclr) begin
+            kt <= 12'hC00;
+`ifndef GXFU_KCLR_MUT
+            kb <= 21'd15;             // (mutant: kb not reset)
 `endif
-        weight_nibbles_n = kclr ? '0 : weight_nibbles;
-        deg_n = kclr ? 1'b0 : deg;
-        kclr <= go && !xarg && !rst;
+            weight_nibbles <= '0; deg <= 1'b0;
+        end else if (reuse_bound || b_fin) begin
+            if ({bound_y, bound_index} < kt) kt <= {bound_y, bound_index};
+            if ({bound_y, bound_x, ~bound_index} > kb) kb <= {bound_y, bound_x, ~bound_index};
+            weight_nibbles <= weight_nibbles | bound_nibbles;
+            deg <= deg | (bound_nibbles == 6'd0);
+        end
+        kclr <= go && !gx && !rst;
+        pend <= !rst && !go && !kill && (pend || run && !xarg && !p0 && !fin);
         // the read tags and addresses
         rd <= rd_n; ra <= ra_n; rb <= rb_n[9:0];
         t1.v <= a_iss; t1.nw <= anew; t1.k <= ak; t1.i <= ai;
@@ -769,13 +809,13 @@ module gpu3d_gxfu
         end
         // ---- starts
         if (run && fin && !p0 && (!p1 || BG && bgm)) fin <= 1'b0;   // the jc falls through
-        if (go && !xarg) begin
+        if (go && !gx) begin
             p0 <= 1'b1; ai <= 4'd0; ak <= 3'd0; a_on <= ln != 4'd0;
         end
-        if (go && xarg) begin p1 <= 1'b1; r <= 4'd0; s <= 3'd0; end
+        if (go && gx) begin p1 <= 1'b1; r <= 4'd0; s <= 3'd0; end
         // BG: a list all in groups 0-3 goes to the background (phase 0 wrote their rows: a reused entry's group was a new
         // entry of the polygon before it); its list, LN and W-buffer bit taken
-        if (BG && go && xarg) begin
+        if (BG && go && gx) begin
             logic ok_;
             ok_ = ln <= 4'd4;
 `ifndef GXFU_BG_IDX_MUT
@@ -840,31 +880,28 @@ module gpu3d_gxfu
 `else
             bw <= aw; bzn <= azn; bden <= aden; bi <= a_i; bgr <= gw;
 `endif
+`ifdef GXFU_BWZ_MUT
+            bwz <= aw[23:12] == 12'd0;                  // (mutant: W below 4096 taken as 0)
+`else
+            bwz <= aw == 24'd0;
+`endif
             mo <= 1'b1;                                 // posX * Viewport[4]: pr at bc 2
         end
         if (b_on) begin
-            if (bc != 3'd4) bc <= bc + 3'd1;
+            if (bc != 3'd4 && !b_take) bc <= bc + 3'd1;
             if (bc == 3'd0) mo <= 1'b1;                 // posY * Viewport[5]: bc 3
         end
         if (b_fin) begin
-            ofx <= next_fx; ofy <= next_fy; ofz <= bw == 24'd0 ? 24'h7FFE00 : fzc(dqz, bzn);
-            pfx <= 1'b1; pfy <= 1'b1; pfz <= bw == 24'd0 || !wbuf; gb <= bgr;
-            b_on <= 1'b0;
+            ofx <= next_fx; ofy <= next_fy; ofz <= bwz ? 24'h7FFE00 : fzc(dqz, bzn);
+            pfx <= 1'b1; pfy <= 1'b1; pfz <= bwz || !wbuf; gb <= bgr;
+            b_on <= b_take;
         end
-        if (reuse_bound || b_fin) begin
-            if ({bound_y, bound_index} < kt_n) kt_n = {bound_y, bound_index};
-            if ({bound_y, bound_x, ~bound_index} > kb_n) kb_n = {bound_y, bound_x, ~bound_index};
-            weight_nibbles_n = weight_nibbles_n | bound_nibbles;
-            deg_n = deg_n | (bound_nibbles == 6'd0);
+        // ---- phase 0's end: everything read and finished: the key is queued behind B's last words; the phase ends as
+        // the key is written
+        if (p0 && !a_on && !a_hand && !t1.v && !t2.v && !b_on && !pw && !pw1 && !pw2 && !pw3 && !kdone) begin
+            pk <= 1'b1; kdone <= 1'b1;
         end
-        kt <= kt_n; kb <= kb_n; weight_nibbles <= weight_nibbles_n; deg <= deg_n;
-        // ---- phase 0's end: everything read, finished and written; then the key
-        if (p0 && !a_on && !a_hand && !t1.v && !t2.v && !b_on && !pw && !pw1 && !pw2 && !pw3 && !pfx && !pfy && !pfz) begin
-            if (!pk && !wt) begin
-                if (kdone) begin p0 <= 1'b0; fin <= 1'b1; kdone <= 1'b0; end
-                else begin pk <= 1'b1; kdone <= 1'b1; end
-            end
-        end
+        if (pk && wt && !(pw || pw1 || pw2 || pw3 || pfx || pfy || pfz)) begin p0 <= 1'b0; fin <= 1'b1; kdone <= 1'b0; end
         // ---- phase 1
         if (p1) begin
             s <= s + 3'd1;
@@ -901,18 +938,23 @@ module gpu3d_gxfu
                 default: ;
             endcase
         end
-        if (rst) begin
-            p0 <= 1'b0; p1 <= 1'b0; fin <= 1'b0; a_on <= 1'b0; a_hand <= 1'b0; a_rdy <= 1'b0; b_on <= 1'b0;
+`ifdef GXFU_KILL_MUT
+        if (rst) begin                              // (mutant: a dropped phase 0 runs on)
+`else
+        if (rst || kill) begin
+`endif
+            p0 <= 1'b0; fin <= 1'b0; a_on <= 1'b0; a_hand <= 1'b0; a_rdy <= 1'b0; b_on <= 1'b0;
             pw <= 1'b0; pw1 <= 1'b0; pw2 <= 1'b0; pw3 <= 1'b0; pfx <= 1'b0; pfy <= 1'b0; pfz <= 1'b0; pk <= 1'b0;
-            kdone <= 1'b0; t1.v <= 1'b0; t2.v <= 1'b0; rd <= 1'b0; mo <= 1'b0; ow <= 1'b0; opush <= 1'b0;
-            bgm <= 1'b0;
+            kdone <= 1'b0; t1.v <= 1'b0; t2.v <= 1'b0; mo <= 1'b0;
+            if (!p1 || rst) rd <= 1'b0;
         end
+        if (rst) begin p1 <= 1'b0; ow <= 1'b0; opush <= 1'b0; bgm <= 1'b0; end
     end
 `ifndef SYNTHESIS
     // synthesis translate_off
     always_ff @(posedge clk) if (!rst) begin
         if (p0 && p1) $error("gpu3d_gxfu: overlapping finish phases");
-        if (go && !xarg && (ln > 4'd10 || !(cs == 2'd0 || cs == 2'd2)))
+        if (go && !gx && (ln > 4'd10 || !(cs == 2'd0 || cs == 2'd2)))
             $error("gpu3d_gxfu: phase 0 with LN %0d CS %0d", ln, cs);
         if (wt && wa[10:9] == 2'b01 && wa[3:0] == 4'(G_FX) && wd > 32'h1FF) $error("gpu3d_gxfu: FX word %08x", wd);
         if (wt && wa[10:9] == 2'b01 && wa[3:0] == 4'(G_FY) && wd > 32'hFF) $error("gpu3d_gxfu: FY word %08x", wd);
@@ -933,7 +975,7 @@ module gpu3d_gxfu
         if (BG && p1 && bgm && rd && !hdr) $error("gpu3d_gxfu BG: a background beat on the ports");
         if (BG && p1 && bgm && hdr && we && (wa == A_TEXPAL || wa == A_FACING))
             $error("gpu3d_gxfu BG: a write to %03x before the background header read it", wa);
-        if (BG && go && xarg) for (int k = 0; k < 4; k++)
+        if (BG && go && gx) for (int k = 0; k < 4; k++)
             if (4'(k) < ln && la[k][4:BGG] == '0 && !bs_sim[la[k][2:0]]) $error("gpu3d_gxfu BG: group %0d's rows not written", la[k]);
         if (reuse_bound && b_fin) $error("gpu3d_gxfu: two bounds updates in one clock");
         if (p0 && we && wa == A_CS && wd[1:0] != cs)

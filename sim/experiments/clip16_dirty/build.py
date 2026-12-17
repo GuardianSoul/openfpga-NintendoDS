@@ -12,7 +12,7 @@ for f in dict.fromkeys(files+headers):
  q=D/f;q.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(R/f,q);hashes[f]=hashlib.sha256(q.read_bytes()).hexdigest()
 # Use shipped SDK I/O models for the complete APF shell; keep native core
 # leaves unchanged. Replace only the simulation altddio_out stand-in.
-VENDOR=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+VENDOR=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 v=VENDOR.read_text(encoding="latin1");models=[]
 for name in ['ALTERA_DEVICE_FAMILIES','altddio_in','altddio_out','altddio_bidir']:
  m=re.search(r'^module\s+'+name+r'\b.*?^endmodule[^\n]*',v,re.M|re.S);assert m,name;models.append(m.group(0))

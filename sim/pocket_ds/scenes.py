@@ -226,6 +226,12 @@ def compare(s, d, shots, update, log_p):
     late2d = sum(int(x) for x in re.findall(r'g2d LATE: (\d+) 2D lines late', run[run.index(m.group(0)):]))
     if late2d:
         return s, False, f'{late2d} 2D lines late after the release', None
+    # likewise 3D lines the raster had not finished when the 2D engine took them (a line drawn partly or stale):
+    # any after the release fails the scene, KNOWN only when scenes.txt lists it as known (coordinator 2026-11-12:
+    # burnout-carsel passed with 1,458 late 3D lines, the car select missing the top screen's bottom half)
+    late3d = sum(int(x) for x in re.findall(r'g3d LATE: (\d+) 3D lines late in the last frame', run[run.index(m.group(0)):]))
+    if late3d:
+        return s, False, f'{late3d} 3D lines late after the release', None
     u = re.search(r'underruns (\d+)', text)
     if not u or int(u.group(1)):
         return s, False, f'underruns {u.group(1) if u else "?"}', None
@@ -329,6 +335,8 @@ def main():
                  'sim builds, or wait for the hourly nds-disk-prune timer')
     ap = argparse.ArgumentParser()
     ap.add_argument('--only', help='scene names, comma-separated')
+    ap.add_argument('--gate', action='store_true', help="the card gate set: scenes.txt's '# gate: a,b,...' line (one scene per fault class)")
+    ap.add_argument('--gate-tlat2', action='store_true', help="the texture-heavy gate scenes ('# gate-tlat2: a,b,...') with texture blocks +2 clocks (G3D_TLAT, +tlat=2)")
     ap.add_argument('--jobs', type=int, default=3, help='scenes at once (AGENTS.md: at most 3 sims per session)')
     ap.add_argument('--update', action='store_true', help='write the measured differences as the baseline')
     ap.add_argument('--no-run', action='store_true', help='compare the last runs again (build/scenes/NAME/run.log, pocket/)')
@@ -358,6 +366,19 @@ def main():
     OPT['define'] = a.define
     OPT['slack_update'] = a.slack_update
     rows = read_table()
+    if a.gate:
+        gl = [l.split(':', 1)[1].strip() for l in TABLE.read_text().splitlines() if l.startswith('# gate:') and ',' in l]
+        if not gl:
+            sys.exit("scenes.txt has no '# gate: a,b,...' line")
+        a.only = gl[0]
+    if a.gate_tlat2:
+        gl = [l.split(':', 1)[1].strip() for l in TABLE.read_text().splitlines() if l.startswith('# gate-tlat2:') and ',' in l]
+        if not gl:
+            sys.exit("scenes.txt has no '# gate-tlat2: a,b,...' line")
+        a.only = gl[0]
+        os.environ['NDS_VDEFS'] = (os.environ.get('NDS_VDEFS', '') + ' G3D_TLAT').strip()
+        OPT['plus'] = list(OPT['plus'] or []) + ['tlat=2']
+        OPT['tag'] = OPT['tag'] or 'tlat2'
     todo = [s for s in rows if not a.only or s['name'] in a.only.split(',')]
     if a.frames:
         todo = [dict(s, frames=a.frames, top=None, bottom=None) for s in todo]

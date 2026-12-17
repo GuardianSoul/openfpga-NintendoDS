@@ -612,16 +612,30 @@ module gpu2d_bg
     end
 
     // ---------------------------------------------------------------- S2
-    // window mask (GPU2D::CalculateWindowMask), per pixel in closed form
-    // (ge: x2 >= x1, registered: st is loaded before the job's start and
-    // constant during it, so the register holds it long before S2's first pixel)
-    function automatic logic hwin(input logic s0, input logic [7:0] x1, input logic [7:0] x2, input logic ge, input logic [7:0] i);
-        if (x2 <= i && (ge || x1 > i)) return 1'b0;
-        if (x1 <= i) return 1'b1;
-        return s0;
+    // window mask (GPU2D::CalculateWindowMask), per pixel as its walk: x2 ends
+    // the window, else x1 starts it, else the state after the pixel before
+    // (w_in). A pass's pixels reach S2 in order, x = 0..255 with none skipped,
+    // so w_in starts each pass (J_SETUP, the pipeline empty) at the line's
+    // state (WinNActive bit 1) and takes each valid pixel's result as it
+    // leaves S2. Exhaustively the same as the closed form it replaces
+    // (x2 <= i && (x2 >= x1 || x1 > i) ? 0 : x1 <= i ? 1 : s0) for every
+    // x1, x2, s0 and i: equality compares instead of six magnitude compares.
+    // (A prefetch pass's samples x = 0, 8, .. step w_in out of order; its S3
+    // pixels are never valid, and the pixel pass after it starts over)
+    function automatic logic hwin(input logic s, input logic [7:0] x1, input logic [7:0] x2, input logic [7:0] i);
+`ifdef G2D_WIN_MUT
+        if (x2 == i) return 1'b0;
+        return x1 == i ? 1'b1 : 1'b0;              // (mutant: the state after the pixel before lost)
+`else
+        if (x2 == i) return 1'b0;
+        return x1 == i ? 1'b1 : s;
+`endif
     endfunction
-    logic [1:0]  w_ge;         // per window: x2 >= x1
-    always_ff @(posedge clk) w_ge <= {st.win1[1] >= st.win1[0], st.win0[1] >= st.win0[0]};
+    logic [1:0]  w_in;         // per window: inside after the last pixel S2 passed on
+    logic [1:0]  w_cur;
+    always_ff @(posedge clk)
+        if (js == J_SETUP) w_in <= {st.w1act[1], st.w0act[1]};
+        else if (s2.v && !stall) w_in <= w_cur;
     logic [7:0]  s2_byte;
     logic [7:0]  s2_ci;        // colour index
     logic [15:0] s2_hw;
@@ -642,8 +656,10 @@ module gpu2d_bg
         e_ablk  = blk_of(SP_BGEXT, j_eng, {4'd0, s2_eaddr});
         // the window hits depend only on x and the job's window registers, so
         // they are taken a stage early (timing: win1 -> s4.kb, #466)
-        s2_win[0] = st.w0act[0] && hwin(st.w0act[1], st.win0[0], st.win0[1], w_ge[0], s2.x);
-        s2_win[1] = st.w1act[0] && hwin(st.w1act[1], st.win1[0], st.win1[1], w_ge[1], s2.x);
+        w_cur[0] = hwin(w_in[0], st.win0[0], st.win0[1], s2.x);
+        w_cur[1] = hwin(w_in[1], st.win1[0], st.win1[1], s2.x);
+        s2_win[0] = st.w0act[0] && w_cur[0];
+        s2_win[1] = st.w1act[0] && w_cur[1];
         e_aword = s2_eaddr[4:3];
         // window (st is constant during the job)
         if (st.dispcnt[15:13] == 3'd0) s2_wmask = 6'h3F;

@@ -84,6 +84,17 @@ by the same author, MIT:
   University of Bologna), adapted to SERV by Abdul Wadood. It is under the
   Apache License 2.0 ([licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)).
 
+### NDS Plus
+
+- **Code:** parts of `rtl/pocket/core_top_ds.sv`, `nds_apf_host.sv` and
+  their neighbours: the screen gap (NDS Plus 57ccbb015), writing the save to
+  the SD card during play (2f3caf89d) and the SRAM timing within the chip's
+  rating (d72b2cb90), adapted to this core.
+- **Origin:** [NDS Plus](https://github.com/florianalber/nds-plus), a fork of
+  this core.
+- **Copyright:** 2026 florianalber.
+- **License:** GPL-3.0.
+
 ### This project's own files
 
 Everything else in `rtl/` and `sw/` was written for this core, including the

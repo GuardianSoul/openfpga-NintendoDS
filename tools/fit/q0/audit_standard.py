@@ -3,7 +3,7 @@
 from pathlib import Path
 import hashlib,json,re
 R=Path(__file__).resolve().parents[3];B=R/'build/q0-clock-gate/standard-help';B.mkdir(parents=True,exist_ok=True)
-root=Path('build/tools/quartus-lite/25.1/quartus/common/tcl/internal/init')
+root=Path('/home/user/altera/25.1std/quartus/common/tcl/internal/init')
 required={'all_clocks':[], 'all_registers':[], 'get_clock_info':['-name','-period','-targets','-child_clocks'], 'get_node_info':['-name','-type'], 'get_register_info':['-name','-clock_edges'], 'get_fanins':['-clock','-through','-synch'], 'get_timing_paths':['-setup','-hold','-false_path','-from','-to','-npaths'], 'get_path_info':['-type','-slack','-clock_relationship','-setup_start_multicycle','-setup_end_multicycle','-hold_start_multicycle','-hold_end_multicycle','-from','-to','-from_clock','-to_clock'], 'report_exceptions':['-setup','-hold','-report_clock_groups','-from','-to','-from_clock','-to_clock','-npaths','-detail','-file'], 'report_sdc':['-file','-ignored'],'report_timing':['-setup','-hold','-to','-npaths','-nworst','-detail','-file'], 'get_registers':['-nowarn'], 'get_clocks':['-nowarn']}
 H=lambda b:hashlib.sha256(b).hexdigest();bindings={};usage={}
 for f in sorted(root.glob('*.hlp')):

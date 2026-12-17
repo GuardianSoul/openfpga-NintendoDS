@@ -97,7 +97,7 @@ module tb_snd_eq;
                     reg_req = 1; reg_we = ($urandom % 5) != 0;
                     if ($urandom % 12 == 0) reg_addr = 9'h100 + 9'(($urandom % 8) * 4);   // SOUNDCNT, bias, capture
                     else reg_addr = {1'b0, 4'($urandom), 2'($urandom), 2'b00};
-                    reg_size = 2; reg_wdata = reg_addr[8] ? $urandom : rnd_reg(reg_addr);
+                    reg_size = 2; reg_wdata = (reg_addr[8] && reg_addr != 9'h114 && reg_addr != 9'h11C) ? $urandom : rnd_reg(reg_addr);
                     if (reg_addr == 9'h100) reg_wdata[15] = 1'b1;         // master enable
                     if ($urandom % 6 == 0) begin                         // 8/16-bit writes
                         reg_size = $urandom % 2; reg_addr[1:0] = reg_size ? {$urandom % 2, 1'b0} : 2'($urandom);
@@ -106,4 +106,15 @@ module tb_snd_eq;
             end
         end
     end
+    longint c_cfl=0,c_wr=0,c_sel=0,c_noise=0,c_psg=0,c_stop=0,c_loop=0,c_lsv=0,c_late=0,c_moff=0,c_ovf=0,c_capend=0,c_burst0=0,c_qfull=0,c_r8=0,c_r16=0;
+    always @(posedge clk) if (!rst && ce) begin
+        if (u_new.cfl_go) c_cfl++; if (n_mem_req && n_mem_we && mem_ack) c_wr++; if (u_new.sel_go) c_sel++;
+        if (u_new.ita_go && u_new.f_fmt==3 && u_new.noise_ch) c_noise++; if (u_new.ita_go && u_new.f_fmt==3 && !u_new.noise_ch) c_psg++;
+        if (u_new.st==u_new.S_ITA && u_new.f_t17 && u_new.it_stop) c_stop++; if (u_new.itb_go && u_new.act==u_new.A_LOOP) c_loop++;
+        if (u_new.lsv_itc && u_new.at_loop) c_lsv++; if (n_late) c_late++; if (u_new.st==u_new.S_IDLE && u_new.tick_pend && !u_new.soundcnt[15]) c_moff++;
+        if (u_new.st==u_new.S_OUT && u_new.m_ovf) c_ovf++; if (u_new.cap_end) c_capend++; if (u_new.fill_go && u_new.burst==0) c_burst0++;
+        if (u_new.st==u_new.S_FILL && !u_new.fill_go) c_qfull++; if (u_new.st==u_new.S_REG && u_new.reg_size==0) c_r8++; if (u_new.st==u_new.S_REG && u_new.reg_size==1) c_r16++;
+    end
+    final $display("cov cfl %0d capwr %0d selpass %0d noise %0d psg %0d stop %0d adpcmloop %0d loopsave %0d late %0d masteroff %0d outclamp %0d capend %0d burst0 %0d qfullwait %0d reg8 %0d reg16 %0d",
+        c_cfl,c_wr,c_sel,c_noise,c_psg,c_stop,c_loop,c_lsv,c_late,c_moff,c_ovf,c_capend,c_burst0,c_qfull,c_r8,c_r16);
 endmodule

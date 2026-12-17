@@ -64,6 +64,8 @@ module nds_io #(
     input  logic        wf_ack,
     input  logic [31:0] wf_rdata,
     output logic [15:0] disp3dcnt_o,
+    output logic [13:0] tsc_kx, tsc_ky,  // touch calibration for nds_spi (0xF08: {ky, kx}, unsigned 6.8; boot7 tscal)
+    output logic [13:0] tsc_ox, tsc_oy,  // (0xF0C: {oy, ox}, signed); reset k 16.0, o 8: raw = pixel * 16 + 8
     // inputs
     input  logic [11:0] keys,           // DS order: A B Sel Start Right Left Up Down R L X Y (1 = pressed)
     input  logic        pen_down,
@@ -200,6 +202,7 @@ module nds_io #(
             postflg9 <= 2'd0; postflg7 <= 1'b0;
             powcnt1 <= 16'd0; powcnt2 <= 2'd0; exmem_o7 <= 1'b0; wramcnt <= 2'd0;
             bootctl <= 32'd0;
+            tsc_kx <= 14'h1000; tsc_ky <= 14'h1000; tsc_ox <= 14'd8; tsc_oy <= 14'd8;
             disp3dcnt <= 32'd0; gx_irqmode <= 2'd0;
             for (int b = 0; b < 9; b++) vcnt[b] <= 8'd0;
             kirq9_q <= 1'b0; kirq7_q <= 1'b0;
@@ -265,6 +268,14 @@ module nds_io #(
                     gx_irqmode <= io_wdata[31:30];
                 // core registers 0xF00-0xF1F
                 if (wa[11:0] == 12'h3C0) for (int b = 0; b < 4; b++) if (io_be[b]) bootctl[b*8 +: 8] <= io_wdata[b*8 +: 8];
+                if (wa[11:0] == 12'h3C2) begin      // halfword stores (boot7)
+                    if (io_be[0]) tsc_kx <= io_wdata[13:0];
+                    if (io_be[2]) tsc_ky <= io_wdata[29:16];
+                end
+                if (wa[11:0] == 12'h3C3) begin
+                    if (io_be[0]) tsc_ox <= io_wdata[13:0];
+                    if (io_be[2]) tsc_oy <= io_wdata[29:16];
+                end
             end
         end
     end
@@ -295,7 +306,12 @@ module nds_io #(
         else if (wa[11:0] == 12'h3C0) mr_i = 4'd9;
         else if (wa[11:0] == 12'h3C1) mr_i = 4'd10;
         else if (wa[11:0] == 12'h081) mr_i = 4'd11;
-        else mr_hit = 1'b0;
+`ifdef IO_MR15_MUT
+        else begin mr_hit = 1'b0; mr_i = 4'd11; end      // (mutant: a miss reads EXMEMCNT's word)
+`else
+        // (a miss reads entry 15, which no write reaches (mr_we needs mr_hit) and stays 0: mr_q is 0 without a hit)
+        else begin mr_hit = 1'b0; mr_i = 4'd15; end
+`endif
     end
     // the write: bytes and masks as the registers take them. A byte a word never writes keeps its mask bits
     // at 1 (its write data is not used), so a data bit that every written byte keeps needs no mask
@@ -344,7 +360,12 @@ module nds_io #(
         else if (wa[11:0] == 12'h0C0) misc_r = a9 ? {30'd0, postflg9} : {31'd0, postflg7};
         else if (a9 && wa[11:0] == 12'h018) misc_r = disp3dcnt;
         // GXSTAT: FIFO empty and under half, engine idle, stack levels 0
-        else if (a9 && wa[11:0] == 12'h180) misc_r = {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
+        // (only the stub's: with gx_real, 0x600 is D_GX's and misc_r's word never reaches io_rdata; fog room)
+`ifndef IO_GXS_MUT
+        else if (a9 && !gx_real && wa[11:0] == 12'h180) misc_r = {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
+`else   // mutant (simulation): the stub's GXSTAT word with the real engine
+        else if (a9 && gx_real && wa[11:0] == 12'h180) misc_r = {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
+`endif
         else if (wa[11:0] == 12'h3C4) misc_r = rom_size;
         else if (wa[11:0] == 12'h3C5) misc_r = 32'h5053_444E;     // "NDSP"
         else if (wa[11:0] == 12'h3C6) misc_r = {31'd0, mem_dirty};  // 0xF18
@@ -356,7 +377,6 @@ module nds_io #(
     // ---------------------------------------------------------------- answer
     dev_t        dev_q;
     logic [31:0] misc_q;
-    logic        mr_hq;                 // the request read the mirror
     logic        snd_wait;
     logic        gx_wait;               // a geometry-engine request waits for gx_ack
     logic        snd_stub, snd_cnt;
@@ -367,7 +387,6 @@ module nds_io #(
             if (io_req) begin
                 dev_q <= dev;
                 misc_q <= misc_r;
-                mr_hq <= mr_hit;
                 snd_stub <= dev == D_MISC && !a9 && wa[11:8] == 4'h1 && !snd_real;
                 snd_cnt  <= wa[1:0] == 2'd0;               // SOUNDxCNT word (channel stride 16 bytes)
                 if (dev == D_SND || dev == D_WIFI) snd_wait <= 1'b1;
@@ -404,7 +423,7 @@ module nds_io #(
             D_SND:  io_rdata = snd_rdata;
             D_GX:   io_rdata = gx_rdata;
             D_WIFI: io_rdata = wf_rdata;
-            D_MISC: io_rdata = snd_stub ? (snd_cnt ? {1'b0, snd_q[30:0]} : snd_q) : misc_q | (mr_hq ? mr_q : 32'd0);
+            D_MISC: io_rdata = snd_stub ? (snd_cnt ? {1'b0, snd_q[30:0]} : snd_q) : misc_q | mr_q;
             default: io_rdata = 32'd0;
         endcase
     end

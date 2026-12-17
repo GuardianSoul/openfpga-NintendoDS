@@ -94,14 +94,24 @@ arm7_boot:
         cmp     r1, #0x70
         bne     5b
 
-        @ ---- touch calibration: nds_spi's raw = pixel * 16 + 8, whatever the firmware's
-        @ (r0 = the user settings' copy; games read it there)
-        ldr     r1, =0x01880208         @ adc x1, y1: pixel (32, 24)
-        str     r1, [r0, #0x58]
-        ldr     r1, =0x0E081820         @ screen x1, y1; adc x2
-        str     r1, [r0, #0x5C]
-        ldr     r1, =0xA8E00A88         @ adc y2; screen x2, y2: pixel (224, 168)
-        str     r1, [r0, #0x60]
+        @ ---- touch calibration for nds_spi: raw = ((px * k) >> 8) + o, the inverse of the
+        @ loaded firmware's own calibration points (r7 = the chosen user settings copy), so a
+        @ game converting with them, from the RAM copy or the flash, gets the cursor's pixel
+        @ (ds-rules R119)
+        ldrh    r0, [r7, #0x58]         @ adc x1
+        ldrh    r1, [r7, #0x5E]         @ adc x2
+        ldrb    r2, [r7, #0x5C]         @ screen x1
+        ldrb    r3, [r7, #0x62]         @ screen x2
+        bl      tscal
+        strh    r0, [r9, #0x08]         @ kx
+        strh    r1, [r9, #0x0C]         @ ox
+        ldrh    r0, [r7, #0x5A]         @ adc y1
+        ldrh    r1, [r7, #0x60]         @ adc y2
+        ldrb    r2, [r7, #0x5D]         @ screen y1
+        ldrb    r3, [r7, #0x63]         @ screen y2
+        bl      tscal
+        strh    r0, [r9, #0x0A]         @ ky
+        strh    r1, [r9, #0x0E]         @ oy
 
         @ ---- registers melonDS sets for the ARM7
         add     r1, r10, #0x300
@@ -397,4 +407,45 @@ ucrc:
         movne   r0, #0
         bx      lr
 
+@ ---------------------------------------------------------------- tscal
+@ r0 = adc1, r1 = adc2, r2 = scr1, r3 = scr2 -> r0 = k (8.8), r1 = o such
+@ that adc = ((scr * k) >> 8) + o lands half a pixel above the point's own
+@ position: the middle of the pixel's range in the games' conversion (SDK,
+@ libnds: floor((raw - origin) / (adc per pixel))), so k's rounding can't
+@ drop a pixel (tools/ds/touch_cal_model.py). A zero span leaves k = 256,
+@ o = 0. Clobbers r2-r6, r8.
+tscal:
+        subs    r5, r3, r2              @ screen span
+        moveq   r0, #0x100
+        moveq   r1, #0
+        bxeq    lr
+        rsblt   r5, r5, #0
+        sub     r4, r1, r0              @ adc span
+        mov     r6, #0                  @ sign
+        cmp     r3, r2
+        eorlt   r6, r6, #1
+        cmp     r4, #0
+        rsblt   r4, r4, #0
+        eorlt   r6, r6, #1
+        mov     r4, r4, lsl #8          @ k = (adc span << 8) / screen span
+        mov     r3, #0                  @ quotient
+        mov     r8, #1
+1:      cmp     r5, r4                  @ align the divisor
+        movls   r5, r5, lsl #1
+        movls   r8, r8, lsl #1
+        bls     1b
+2:      cmp     r4, r5
+        subhs   r4, r4, r5
+        orrhs   r3, r3, r8
+        movs    r8, r8, lsr #1
+        mov     r5, r5, lsr #1
+        bne     2b
+        cmp     r6, #0
+        rsbne   r3, r3, #0
+        mul     r4, r2, r3              @ o = adc1 - ((scr1 * k) >> 8) + (k >> 9)
+        mov     r4, r4, asr #8
+        sub     r1, r0, r4
+        add     r1, r1, r3, asr #9
+        mov     r0, r3
+        bx      lr
         .ltorg

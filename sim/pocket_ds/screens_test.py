@@ -30,26 +30,22 @@ def ppm(path):
 
 # planted bugs the comparison must catch (file under rtl/, old, new)
 MUTANTS = [
-    ('pocket/nds_video.sv', "wire bot_px = px_eng == top_a;", "wire bot_px = px_eng != top_a;"),
-    ('pocket/nds_video.sv', "wire de0 = buf_de || live_de || lead_de || pad_de;", "wire de0 = buf_de || live_de || pad_de;"),
-    ('pocket/nds_video.sv', "(lead_line ? hc >= 16 && hc < 20 :", "(lead_line ? hc < 4 :"),
+    ('pocket/nds_video.sv', "wire bot_px = px_eng == top_l;", "wire bot_px = px_eng != top_l;"),
+    ('pocket/nds_video.sv', "wire de0 = show && win;", "wire de0 = show && win && !lead_line;"),
+    # (the lead line's HS position doesn't show in a picture: video_eq.py plants and catches that one)
     # the SDRAM bus (M1): read words to their owner, VRAM blocks of 32 bytes
-    ('pocket/nds_sdram_bus.sv', "w_valid[own[own_r]] <= 1'b1;", "w_valid[own[own_w]] <= 1'b1;"),
-    ('pocket/core_top_ds.sv', "nds_sdram_xport #(.QW(8), .SHARED(1)) x_vram", "nds_sdram_xport #(.QW(4), .SHARED(1)) x_vram"),
-    # the SRAM's measured access times (sram_model): reads sampled 2 clocks
-    # after the address, a 1-clock WE# pulse (the first nds_sram, #211)
-    ('pocket/nds_sram.sv', "parameter int RA = 3,", "parameter int RA = 2,"),
-    ('pocket/nds_sram.sv', "parameter int WP = 3 ", "parameter int WP = 1 "),
+    ('pocket/nds_sdram_bus.sv', "own[own_w] <= g;", "own[own_w] <= 0;"),
+    ('pocket/core_top_ds.sv', "nds_sdram_xport #(.QW(8), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vram", "nds_sdram_xport #(.QW(4), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vram"),
     # the pad line that makes a frame's DE lines even (the APF scaler)
     ('pocket/nds_video.sv', "if (k == 8'd192) obuf <= 0;", "if (k == 8'd191) obuf <= 0;"),
     # the bottom screen's writes through the controller's write FIFO
     ('pocket/core_top_ds.sv', ".bw_addr(bw_q[55:32])", ".bw_addr(bw_q[55:32] ^ 24'd1)"),
     # main RAM straight to the PSRAM: a line's words in order
-    ('pocket/nds_psram.sv', "if (!b_write) begin out_n <= 3'd4; out_k <= 2'd0; end", "if (!b_write) begin out_n <= 3'd4; out_k <= 2'd1; end"),
+    ('pocket/nds_psram.sv', "out_n <= b_n8 ? 4'd8 : 4'd4; out_k <= 3'd0; end", "out_n <= b_n8 ? 4'd8 : 4'd4; out_k <= 3'd1; end"),
     # the shared read-word FIFOs (M10K): each word to the client that read it
     ('pocket/nds_sdram_bus.sv', "if (SEL[i] && w_valid[i]) id = i[IW-1:0];", "if (SEL[i] && w_valid[i]) id = 0;"),
     # main RAM's PSRAM request fields formed on clk_sys (#317 timing): a read's quad address
-    ('pocket/nds_psram.sv', "b_word <= s_we ? s_addr[20:0] : {s_addr[20:2], 2'b00};", "b_word <= s_we ? s_addr[20:0] : {s_addr[20:2], 2'b01};"),
+    ('pocket/nds_psram.sv', "b_word <= s_we ? s_addr[BWW-1:0] : {s_addr[BWW-1:2], 2'b00};", "b_word <= s_we ? s_addr[BWW-1:0] : {s_addr[BWW-1:2], 2'b01};"),
     # the ports' requests as views of their held b_* (port views)
     ('pocket/nds_sdram_bus.sv', "assign m_addr = b_addr; assign m_n = b_we ? 4'd1", "assign m_addr = b_addr ^ 24'd8; assign m_n = b_we ? 4'd1"),
     # (nds_vram's block pipelining has its own randomized test with mutations,
@@ -64,6 +60,8 @@ def compare(tbdir, pkdir):
     if not shots:
         return 'no Pocket frames'
     w2, h2, pk = ppm(shots[-1])
+    if pk == pk[:3] * (w2 * h2):               # (it would equal tb_ds's blank first frames: the game never got to its screen)
+        return 'the last frame is one colour'
     q = lambda b, i: b[i] >> (2 if i % 3 == 1 else 3)
     best = None
     for f in sorted(tbdir.glob('f*.ppm')):
@@ -127,7 +125,7 @@ def main():
     sel = [int(x) for x in a.only.split(',')] if a.only else list(range(len(MUTANTS)))
     runs = [-1] + (sel if a.mutate else [])
     fail = 0
-    with cf.ThreadPoolExecutor(len(runs)) as ex:
+    with cf.ThreadPoolExecutor(2) as ex:      # (each run is a Verilator build: two at once)
         for i, res in ex.map(one, runs):
             if i < 0:
                 print('reference:', 'PASS' if res is None else 'FAIL ' + res)

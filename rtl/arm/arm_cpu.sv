@@ -108,6 +108,7 @@ module arm_cpu import arm_pkg::*; #(
   logic [5:0]  c_dbg_wa;
   logic [31:0] c_dbg_wd, c_dbg_pc, c_dbg_cpsr;
   logic [1:0]  c_dbg_halt;
+  logic [31:2] i_fa;                    // arm9_mem's f_addr: arm9_core's F2 PC
   logic [31:0] i_addr_s, i_addr_r;      // arm9_core: i_addr's candidates and the redirect select (arm9_mem's ITCM match)
   logic        i_rdr;
   generate if (A9_CORE) begin : g_a9c
@@ -115,7 +116,7 @@ module arm_cpu import arm_pkg::*; #(
       .clk(clk), .rst(SEP_RST ? rst9 : rst), .run((A7_DS || A9_ONLY) ? {1'b0, run[0]} : run), .reset_pc0(reset_pc0), .reset_pc1(reset_pc1),
       .hivecs({hivecs7, m_hivecs}), .irq(irq), .fiq(fiq),
       .halt_req({halt7, 1'b0}), .wake({wake7, irq[0]}),
-      .i_req(i_req), .i_tid(i_tid), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr), .i_rdata(i_rdata),
+      .i_req(i_req), .i_tid(i_tid), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr), .i_rdata(i_rdata), .i_fa(i_fa),
       .i_hsel(i_hsel), .i_rhw(i_rhw), .i_rcls(i_rcls), .i_rtop(i_rtop), .i_ok(i_ok), .i_abort(i_abort),
       .d_req(d_req), .d_tid(d_tid), .d_priv(d_priv), .d_we(d_we), .d_size(d_size), .d_be(d_be),
       .d_addr(d_addr), .d_wdata(d_wdata), .d_rdata(d_rdata),
@@ -150,7 +151,7 @@ module arm_cpu import arm_pkg::*; #(
   arm9_mem #(.ITAG_ECLK(ITAG_ECLK), .RESET_CTRL(RESET_CTRL9), .WAYS(ARM9_WAYS), .IWAYS(ARM9_IWAYS != 0 ? ARM9_IWAYS : ARM9_WAYS), .BURST(ARM9_BURST), .SLOW(SLOW), .A9C_RETURN(A9_CORE), .EVB(ARM9_EVB), .EVBW(ARM9_EVBW), .EARLYD(ARM9_EARLYD), .OPT(A9_OPT), .XD(A9_XD), .XI(A9_XI)) u_mem9 (
     .clk(clk), .clk_it(clk_it), .rst(rst),
     .i_req(m9_ireq), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr),
-    .i_rdata(m_i_rdata), .i_hsel(i_hsel), .i_rhw(m_i_rhw), .i_rcls(m_i_rcls), .i_rtop(m_i_rtop), .i_ok(m_i_ok), .i_abort(m_i_abort),
+    .i_rdata(m_i_rdata), .i_fa(i_fa), .i_hsel(i_hsel), .i_rhw(m_i_rhw), .i_rcls(m_i_rcls), .i_rtop(m_i_rtop), .i_ok(m_i_ok), .i_abort(m_i_abort),
     .d_req(m9_dreq), .d_kill(m9_kill), .d_we(d_we), .d_priv(d_priv), .d_be(d_be), .d_addr(d_addr),
     .d_wdata(d_wdata), .cp_req(m9_cpreq), .cp_we(cp_we), .cp_op(cp_op), .cp_wdata(cp_wdata),
     .d_rdata_f(m_d_rdata), .d_lw_it(m_lw_it), .d_lw_dt(m_lw_dt), .d_lw_rs(m_lw_rs), .d_ls_it(m_ls_it), .d_ls_dt(m_ls_dt),

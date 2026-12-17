@@ -34,7 +34,12 @@ module nds_sdram_mc #(
     // OB_M10K (with OPEN): the open rows (ob_rowm, 4 x 13) in an M10K with a registered read, addressed
     // by c_rb_nx (the bank c_rb holds next clock) instead of an MLAB read at c_rb: the same row each clock it is
     // used (below), one memory LAB less
-    parameter integer OB_M10K = 0
+    parameter integer OB_M10K = 0,
+    // HOT: while bw_hot is set (core_top VW_HOT: the stacked bottom screen's writer is behind, and nds_sdram_bus has
+    // checked that the video port isn't waiting), a write chain goes before the waiting port and a hurried port no
+    // longer ends it: the chain FIFO holds the bottom screen's lines, which the 2-line stage in nds_video loses if
+    // they don't leave in time (Chrono Trigger's menus). 0: bw_hot unused, the controller as before
+    parameter integer HOT = 0
 ) (
     input  wire         clk,                    // clk_mem
     input  wire         init,                   // hold in power-up/initialisation
@@ -56,6 +61,7 @@ module nds_sdram_mc #(
     output reg  [31:0]  r_data = 0,
     output reg          r_last = 0,
     // write chain: the head of a first-word-fall-through FIFO, popped by bw_read
+    input  wire         bw_hot,                 // HOT: the chain goes first (see HOT)
     input  wire         bw_valid,
     input  wire [23:0]  bw_addr,
     input  wire [31:0]  bw_data,
@@ -191,7 +197,14 @@ module nds_sdram_mc #(
     wire       d_hit  = dv_q && hit_q;
     wire       d_conf = dv_q && conf_q;
     wire [1:0] wb = bank_of(bw_addr);
-    wire       wgo = bw_valid && !c_valid;
+    // HOT: a hot chain takes the IDLE decision before a waiting request (cgo masks the request's branches)
+`ifdef SDMC_HOT_MUT
+    wire       hot = bw_hot && bw_valid;                                   // (mutant: HOT 0 doesn't turn it off)
+`else
+    wire       hot = HOT != 0 && bw_hot && bw_valid;
+`endif
+    wire       cgo = c_valid && !hot;
+    wire       wgo = bw_valid && (!c_valid || hot);
 
     // the chain's head is consumed with its low half; the next head is there
     // (or not) during the high half, which decides whether the chain goes on
@@ -248,11 +261,11 @@ module nds_sdram_mc #(
                 end else if (OPEN != 0 && wgo && ob_v[wb]) begin
                     // OPEN: the chain's bank holds an open row: close it first
                     if (pre_ok) begin cmd <= C_PRE; ba <= wb; a <= 13'h0000; ob_v[wb] <= 1'b0; gap <= 4'd2; dv_q <= 1'b0; end
-                end else if (OPEN != 0 && c_valid && !dv_q) begin
+                end else if (OPEN != 0 && cgo && !dv_q) begin
                     // OPEN: the request's hit/conflict decision is registered this clock
-                end else if (OPEN != 0 && c_valid && d_conf) begin
+                end else if (OPEN != 0 && cgo && d_conf) begin
                     if (pre_ok) begin cmd <= C_PRE; ba <= cb; a <= 13'h0000; ob_v[cb] <= 1'b0; gap <= 4'd2; dv_q <= 1'b0; end
-                end else if (OPEN != 0 && c_valid && d_hit) begin
+                end else if (OPEN != 0 && cgo && d_hit) begin
                     // OPEN: the row is open: the READs start next clock, gapless after the last request's
                     ba <= cb;
                     // The normal commands need only the column. The chain's
@@ -260,7 +273,7 @@ module nds_sdram_mc #(
                     {q_addr[23], q_addr[7:0]} <= {c_addr[23], c_addr[7:0]};
                     q_left <= c_n; q_wrap <= c_wrap; step <= 3'd1; st1 <= 1'b1; st2 <= 1'b0; stn <= 1'b1;
                     c_ready <= 1'b1; st <= S_RD; dv_q <= 1'b0;
-                end else if (OPEN != 0 && (wgo || c_valid && c_we) && rd_age != 0) begin
+                end else if (OPEN != 0 && (wgo || cgo && c_we) && rd_age != 0) begin
                     // OPEN: a write's ACTIVE waits for the last READ's data to leave the bus (as gap did)
                 end else if (wgo) begin
                     // write chain: ACTIVE now, WRITEs from two clocks on. A
@@ -270,7 +283,7 @@ module nds_sdram_mc #(
                     // reads (chain3 mkds-race: 42 underruns, 0 with this)
                     cmd <= C_ACT; ba <= bank_of(bw_addr); a <= row_of(bw_addr);
                     q_addr <= bw_addr; chain_n <= 0; ch_hi <= 1'b0; step <= 0; st1 <= 1'b0; st2 <= 1'b0; stn <= 1'b0; st <= S_CH;
-                end else if (c_valid) begin
+                end else if (cgo) begin
                     // bank and row from the bus's copy taken at the grant
                     // (c_addr is a port mux on g: #845 g -> a[9] -0.985 ns)
                     cmd <= C_ACT; ba <= c_rb[14:13]; a <= c_rb[12:0];
@@ -315,7 +328,7 @@ module nds_sdram_mc #(
                     // video port waits (its line deadline; other ports wait
                     // the chain out, so the ring's writes keep moving)
                     last = ch_hi && (!bw_valid || !q_row || bw_addr != {q_addr[23:8], q_inc}
-                                     || chain_n == CHAIN[5:0] - 1'b1 || ref_owed != 0 || c_hurry);
+                                     || chain_n == CHAIN[5:0] - 1'b1 || ref_owed != 0 || (c_hurry && !hot));
                     cmd <= C_WRITE; dq_oe <= 1'b1; dqm <= {2{ch_hi ? !q_he : !bw_he[0]}};
                     a <= col_a(col_of(ch_hi ? q_addr : bw_addr) | {9'd0, ch_hi}, last);
                     dq_out <= ch_hi ? q_wh : bw_data[15:0];

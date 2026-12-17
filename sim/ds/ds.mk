@@ -21,9 +21,9 @@ DS_RTL   := rtl/arm/arm_pkg.sv rtl/arm/arm_regfile.sv rtl/arm/arm_mul.sv rtl/arm
             rtl/gpu2d/gpu2d_obj.sv rtl/gpu2d/gpu2d.sv \
             rtl/sound/sound_ram.sv rtl/sound/sound.sv \
             rtl/ds/nds_ram.sv rtl/ds/nds_lcache.sv rtl/ds/nds_arm7_port.sv rtl/ds/nds_arm7_port_min.sv rtl/ds/nds_fabric.sv rtl/ds/nds_vram.sv \
-            rtl/ds/nds_io.sv rtl/ds/nds_disp_refs.sv rtl/ds/nds_disp.sv rtl/ds/nds_cart.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv rtl/ds/nds_wifi.sv rtl/ds/nds_wifi_mc.sv \
+            rtl/ds/nds_io.sv rtl/ds/nds_disp_refs.sv rtl/ds/nds_disp.sv rtl/ds/nds_cart.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv rtl/ds/nds_rtc_fw.sv rtl/ds/nds_wifi.sv rtl/ds/nds_wifi_mc.sv \
             rtl/gpu3d/gpu3d_pkg.sv rtl/gpu3d/gpu3d_div4.sv rtl/gpu3d/gpu3d_ram.sv rtl/gpu3d/gpu3d_edge.sv rtl/gpu3d/gpu3d_front.sv rtl/gpu3d/gpu3d_fpass.sv rtl/gpu3d/gpu3d_raster.sv \
-            rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv rtl/ds/nds_blk_arb.sv rtl/ds/nds_g3d_plane.sv rtl/ds/nds_l3d_xscroll.sv rtl/ds/nds_fr_arb.sv rtl/ds/nds_mr_arb.sv rtl/ds/nds_g3d_store.sv rtl/ds/nds_g3d_ring.sv rtl/ds/nds_gpu3d.sv \
+            rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv rtl/ds/nds_blk_arb.sv rtl/ds/nds_g3d_plane.sv rtl/ds/nds_l3d_xscroll.sv rtl/ds/nds_fr_arb.sv rtl/ds/nds_mr_arb.sv rtl/ds/nds_g3d_store.sv rtl/ds/nds_g3d_ring.sv rtl/ds/nds_gpu3d.sv \
             rtl/ds/nds_top.sv
 DS_TB    := $(DS_B)/obj/Vnds_top
 DS_VFLAGS := --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast --threads $(DS_THREADS) --savable \
@@ -129,12 +129,12 @@ stateload-update: $(BOOT_B)/stateload.bin
 
 # SERV's ROM-cache firmware (rtl/pocket/nds_cart_scpu.sv), appended to nds_boot.bin after the boot ROM;
 # sw/scpu/cache.bin is the checked-in copy (scpu-check / scpu-update, as the boot ROM)
-build/scpu/cache.bin: sw/scpu/cache.c sw/scpu/start.s sw/scpu/link.ld
+build/scpu/cache.bin: sw/scpu/cache.c sw/scpu/rtc.h sw/scpu/start.s sw/scpu/link.ld
 	@mkdir -p build/scpu
 	$(CLANG) --target=riscv32 -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -fno-builtin -Wall \
 	    -fuse-ld=lld -Wl,--relax-gp -Wl,-T,sw/scpu/link.ld sw/scpu/start.s sw/scpu/cache.c -o build/scpu/cache.elf
 	$(OBJCOPY) -O binary build/scpu/cache.elf $@
-	@test $$(stat -c %s $@) -le 4096 || { echo "SERV firmware over 4 KiB"; exit 1; }
+	@test $$(stat -c %s $@) -le 8192 || { echo "SERV firmware over 8 KiB"; exit 1; }
 .PHONY: scpu-check scpu-update
 scpu-check: build/scpu/cache.bin
 	@cmp -s $< sw/scpu/cache.bin && echo "sw/scpu/cache.bin is current" || { echo "sw/scpu/cache.bin is stale: make scpu-update"; exit 1; }

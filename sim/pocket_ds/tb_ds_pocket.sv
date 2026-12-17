@@ -98,10 +98,10 @@ module tb_ds_pocket;
     sdram_chip_model #(.CAS(3), .T_AC(6.0), .T_OH(2.5), .T_RET(2.0), .NAME("sdram")) sdram_chip (
         .clk(chip_clk), .cke(dram_cke), .ncs(1'b0), .nras(dram_ras_n), .ncas(dram_cas_n), .nwe(dram_we_n),
         .a(dram_a), .ba(dram_ba), .dqm(dram_dqm), .dq(dram_dq));
-    cram_model #(.NAME("cram0")) cram0 (.sclk(dut.clk_mem), .clk(cram0_clk), .a(cram0_a), .dq(cram0_dq), .wait_o(cram0_wait),
+    cram_model #(.NAME("cram0"), .W_ADJ(1)) cram0 (.sclk(dut.clk_mem), .clk(cram0_clk), .a(cram0_a), .dq(cram0_dq), .wait_o(cram0_wait),
         .adv_n(cram0_adv_n), .cre(cram0_cre), .ce0_n(cram0_ce0_n), .ce1_n(cram0_ce1_n), .oe_n(cram0_oe_n),
         .we_n(cram0_we_n), .ub_n(cram0_ub_n), .lb_n(cram0_lb_n));
-    cram_model #(.NAME("cram1")) cram1 (.sclk(dut.clk_mem), .clk(cram1_clk), .a(cram1_a), .dq(cram1_dq), .wait_o(cram1_wait),
+    cram_model #(.NAME("cram1"), .W_ADJ(1)) cram1 (.sclk(dut.clk_mem), .clk(cram1_clk), .a(cram1_a), .dq(cram1_dq), .wait_o(cram1_wait),
         .adv_n(cram1_adv_n), .cre(cram1_cre), .ce0_n(cram1_ce0_n), .ce1_n(cram1_ce1_n), .oe_n(cram1_oe_n),
         .we_n(cram1_we_n), .ub_n(cram1_ub_n), .lb_n(cram1_lb_n));
 
@@ -116,7 +116,9 @@ module tb_ds_pocket;
 
     // ---------------- files ----------------
     reg [31:0] rom [0:(1<<ROM_AW)-1];      // 64 MiB unless the ROM is larger (ROM_AW)
-    reg [31:0] b9 [0:1023], b7 [0:4095], fw [0:131071], sv [0:262143], bt [0:3071];
+    reg [31:0] b9 [0:1023], b7 [0:4095], fw [0:131071], sv [0:262143], bt [0:4095];
+    reg [31:0] dg [0:131071];               // +diagin: slot 11's file (the PSRAM probe card's log, core_top_ds PSB)
+    integer sdg = 0;
     integer romsize = 0, s9 = 4096, s7 = 16384, sfw = 262144, ssv = 0;
     reg [8*256-1:0] fname;
 
@@ -159,7 +161,7 @@ module tb_ds_pocket;
         write_reg(32'hF800_0024, size);
         host_command(16'h0082);
         for (integer n = 0; n < size / 4; n++)
-            write_data(base + n*4, which == 0 ? b9[n] : which == 1 ? b7[n] : which == 2 ? fw[n] : which == 4 ? bt[n] : sv[n]);
+            write_data(base + n*4, which == 0 ? b9[n] : which == 1 ? b7[n] : which == 2 ? fw[n] : which == 4 ? bt[n] : which == 5 ? dg[n] : sv[n]);
     endtask
     // the ROM cache's target reads (0x0180): by default the fast host (60
     // clocks, then wspace a word), so scene imports release in time.
@@ -168,7 +170,7 @@ module tb_ds_pocket;
     // (phase1's pass B: 8 KiB in 7.7 ms): lat 66,825 clk_74a, twspace 297.
     // The fast host is about 1,000x / 7x faster, so ROM-cache misses cost
     // far less than on the Pocket: use +realbridge for boot/load timing.
-    integer lat = 60, twspace = -1, served = 0;
+    integer lat = 60, twspace = -1, served = 0, flushes = 0;
     reg [31:0] rtc_d = 0, rtc_t = 0;
     reg [63:0] rtc_v = 0;
     reg rtc2 = 0;
@@ -185,6 +187,27 @@ module tb_ds_pocket;
         read_reg(32'hF800_1000, status);
         if (status[31:16] !== 16'h636D) return;
         if (status[15:0] == 16'h0140) begin write_reg(32'hF800_1000, 32'h6F6B_0000); return; end
+        // the save during play (nds_apf_host SAVE_FLUSH): the Pocket reads the window and writes the file
+        if (status[15:0] == 16'h0184) begin
+            read_reg(32'hF800_1020, id); read_reg(32'hF800_1024, offset);
+            read_reg(32'hF800_1028, addr); read_reg(32'hF800_102C, length);
+            if (id != 10 || offset != 0 || addr != 32'h6000_0000 || length == 0 || length > 32'h0010_0000)
+                $fatal(1, "target write of slot %0d, offset %h, from %h, length %0d", id, offset, addr, length);
+            write_reg(32'hF800_1000, 32'h6275_0000);
+            repeat (lat) @(negedge clk_74a);
+            // as save_quit: each read takes the answer to the read before
+            for (integer n = 0; n <= length / 4; n++) begin
+                @(negedge clk_74a); if (n != 0) sv[n - 1] = bridge_rd_data;
+                bridge_addr = addr + n * 4; bridge_rd = 1;
+                repeat (4) @(negedge clk_74a);
+                bridge_rd = 0;
+                repeat (84) @(negedge clk_74a);
+            end
+            flushes++;
+            $display("[%0t] save written during play: %0d bytes, first word %h (%0d so far)", $time, length, sv[0], flushes);
+            write_reg(32'hF800_1000, 32'h6F6B_0000);
+            return;
+        end
         if (status[15:0] != 16'h0180) $fatal(1, "APF target opcode %h", status[15:0]);
         read_reg(32'hF800_1020, id); read_reg(32'hF800_1024, offset);
         read_reg(32'hF800_1028, addr); read_reg(32'hF800_102C, length);
@@ -217,6 +240,8 @@ module tb_ds_pocket;
         void'($value$plusargs("wspace=%d", wspace));
         if (twspace < 0) twspace = wspace;
         if ($value$plusargs("sav=%s", fname)) begin $readmemh(fname, sv); void'($value$plusargs("savsize=%d", ssv)); end
+        // +diagin=FILE +diaginsize=N: slot 11's file, loaded as the Pocket loads a nonvolatile slot (the PSRAM probe's log)
+        if ($value$plusargs("diagin=%s", fname)) begin $readmemh(fname, dg); void'($value$plusargs("diaginsize=%d", sdg)); end
         repeat (400) @(negedge clk_74a);
         write_reg(32'hF800_2000, 32'd1); write_reg(32'hF800_2004, romsize);
         write_reg(32'hF800_2008, 32'd2); write_reg(32'hF800_200C, s9);
@@ -225,12 +250,13 @@ module tb_ds_pocket;
         write_reg(32'hF800_2020, 32'd9); write_reg(32'hF800_2024, 32'd0);
         write_reg(32'hF800_2028, 32'd5); write_reg(32'hF800_202C, 32'd0);
         write_reg(32'hF800_2030, 32'd10); write_reg(32'hF800_2034, ssv);   // the save (docs/saves.md)
-        write_reg(32'hF800_2038, 32'd12); write_reg(32'hF800_203C, 32'd12288);   // the boot ROM (package.py: last)
+        write_reg(32'hF800_2038, 32'd12); write_reg(32'hF800_203C, 32'd16384);   // the boot ROM (package.py: last)
         if (ssv) load_slot(16'd10, 32'h6000_0000, ssv, 3);
+        if (sdg) load_slot(16'd11, 32'h7000_0000, sdg, 5);
         load_slot(16'd2, 32'h1000_0000, s9, 0);
         load_slot(16'd3, 32'h1010_0000, s7, 1);
         load_slot(16'd4, 32'h1020_0000, sfw, 2);
-        load_slot(16'd12, 32'h1030_0000, 12288, 4);
+        load_slot(16'd12, 32'h1030_0000, 16384, 4);
 `ifdef IMPORT
         // a table as the plugin gives one (all read-ahead 0), so the firmware doesn't clear it word by word and
         // the release stays where the scenes expect it
@@ -238,12 +264,16 @@ module tb_ds_pocket;
         write_bus(32'h3000_0000, 32'h3154_444E); write_bus(32'h3000_0004, 32'd1); write_bus(32'h3000_000C, romsize);
 `endif
         host_command(16'h008F);
-        // +rotation=N: the Core Setting "Rotation" written as the Pocket's menu does (docs/screen-orientation.md)
+        // +mode=N: the Core Setting "Screen Mode" written as the Pocket's menu does (tools/ds/settings.py):
+        // 0 Default, 1 Show Screen Gap, 2 PiP: Bottom Screen, 3 PiP: Top Screen, 4 Rotate CW, 5 Rotate CCW
         begin
             integer rot;
-            if ($value$plusargs("rotation=%d", rot)) write_reg(32'h5000_0010, rot);
+            if ($value$plusargs("mode=%d", rot)) write_reg(32'h5000_0040, rot);
             // +aspect=N: the Core Setting "Aspect Ratio" (0 Original, 1 Fill Screen: slot 6 stacked, 7 one screen)
             if ($value$plusargs("aspect=%d", rot)) write_reg(32'h5000_002C, rot);
+            // +pippos=N: Picture in Picture (nds_controls pip_pos: 0 hidden, 4 top left, 5 top right, 6 bottom right,
+            // 7 bottom left)
+            if ($value$plusargs("pippos=%d", rot)) force dut.pip_pos = rot[2:0];
             // +gest_a/b/x/y=N: the Core Settings "A/B/X/Y in Touch Mode" (tools/ds/settings.py)
             if ($value$plusargs("gest_a=%d", rot)) write_reg(32'h5000_001C, rot);
             if ($value$plusargs("gest_b=%d", rot)) write_reg(32'h5000_0020, rot);
@@ -278,7 +308,8 @@ module tb_ds_pocket;
     end
 
     // ---------------- video: frames to PPM ----------------
-    reg [23:0] frame [0:384*256-1];
+    reg [23:0] frame [0:474*512-1];
+    integer v_w = 256;                      // the frame's line width (512: one screen doubled, slot 1)
     integer v_x = 0, v_y = 0, v_frames = 0, v_errors = 0, nshot = 0;
     // DS lines the display missed (core_top's stat_late: nds_disp skipped a line's BG job, a pulse per line)
     integer late2d = 0, late2d_seen = 0;
@@ -345,8 +376,8 @@ module tb_ds_pocket;
         reg [8*300-1:0] name;
         $sformat(name, "%0s/f%03d.ppm", shots, nshot);
         fd = $fopen(name, "wb");
-        $fwrite(fd, "P6\n256 %0d\n255\n", lines);
-        for (integer i = 0; i < 256 * lines; i++) $fwrite(fd, "%c%c%c", frame[i][23:16], frame[i][15:8], frame[i][7:0]);
+        $fwrite(fd, "P6\n%0d %0d\n255\n", v_w, lines);
+        for (integer i = 0; i < v_w * lines; i++) $fwrite(fd, "%c%c%c", frame[i][23:16], frame[i][15:8], frame[i][7:0]);
         $fclose(fd);
         nshot++;
     endtask
@@ -384,7 +415,8 @@ module tb_ds_pocket;
                 // an even number of DE lines (the dropped one included), else
                 // the scaler leaves part of a top row unwritten (openfpga-PlayStation
                 // EVEN_LINES); the picture is 384 or 192 lines and a pad line
-                if (v_y != 385 && v_y != 193) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d DE lines in a frame", v_y + 1); end
+                // (with Show Screen Gap 90 more: 474 and the pad line)
+                if (v_y != 385 && !(v_y == 193 && v_w == 256) && !(v_y == 475 && v_slot == 7)) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d DE lines in a frame", v_y + 1); end
                 if (have_shots && !stop_serving) write_ppm(v_y - 1);   // (none during the quit read-backs)
                 v_frames++;
                 $display("[%0t] video frame %0d: %0d lines; DS frames %0d, retired 9:%0d 7:%0d, pc 9:%h 7:%h, cache fetches %0d",
@@ -406,10 +438,11 @@ module tb_ds_pocket;
             drop1 = 1;
         end
         if (video_de) begin
-            if (v_y < 384) frame[v_y * 256 + v_x] = video_rgb;
+            if (v_y < 474 && v_x < 512) frame[v_y * v_w + v_x] = video_rgb;
             v_x = v_x + 1;
         end else if (de_d) begin
-            if (v_x != 256) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d pixels in a line", v_x); end
+            if (v_y <= 1) v_w = v_x;                            // the frame's first lines set its width
+            if (v_x != v_w || (v_x != 256 && v_x != 512)) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d pixels in a line", v_x); end
             v_x = 0;
             if (drop1) drop1 = 0; else v_y = v_y + 1;
         end
@@ -680,6 +713,16 @@ module tb_ds_pocket;
         $display("TOUCH %s", dut.touch && dut.cur_x >= x0 + 8'd12 && dut.cur_y >= y0 + 8'd12
                  && dut.ds.u_spi.tx == dut.cur_x && dut.ds.u_spi.ty == dut.cur_y ? "PASS" : "FAIL");
     end
+    // +tscal=F: at DS frame F, the touch calibration at nds_spi's inputs (boot7 tscal from the loaded
+    // firmware's points, ds-rules R119) and the user settings' copy of the points in main RAM
+    // (0x027FFCD8..0x027FFCE3). tools/ds/touch_cal_fw.py check compares the TSCAL line with the firmware.
+    integer tc_frame = 0;
+    initial void'($value$plusargs("tscal=%d", tc_frame));
+    initial if (tc_frame > 0) begin
+        wait (ds_frame == tc_frame);
+        $display("TSCAL k %04x %04x o %04x %04x ram %08x %08x %08x", dut.ds.u_spi.kx, dut.ds.u_spi.ky,
+                 dut.ds.u_spi.ox, dut.ds.u_spi.oy, ram_word(32'hFFF36), ram_word(32'hFFF37), ram_word(32'hFFF38));
+    end
     // +gesturetest=F: from video frame F, SELECT+A (touch mode), then B pressed for 2 frames and, from F+20,
     // X held for 16 (with +gest_b/+gest_x set, two gestures; docs/touch-gestures.md). Prints the pen and the
     // touchscreen controller's coordinates at each frame from F+2 to F+40 (GEST lines). Touch mode and the
@@ -697,6 +740,35 @@ module tb_ds_pocket;
     always @(posedge dut.clk_sys) if (gt_from > 0 && dut.frame_pulse && ds_frame >= gt_from + 2 && ds_frame <= gt_from + 40)
         $display("GEST %0d touch %0d pen %0d cursor %0d,%0d touchscreen %0d,%0d", ds_frame - gt_from, dut.touch, dut.pen,
                  dut.cur_x, dut.cur_y, dut.ds.u_spi.tx, dut.ds.u_spi.ty);
+    // +signtest=F: from DS frame F, SELECT+A (touch mode), A (a Touch button: +gest_a=1) held for 8 frames, then the
+    // D-pad moves the cursor right and A is held again while it moves down. Prints every pen change and every touch
+    // sample Nintendo's library takes (the ARM7's halfword writes to 0x027FFFAA: x, y, [24] touch, [26:25] invalid)
+    integer sg_from = 0;
+    initial void'($value$plusargs("signtest=%d", sg_from));
+    initial if (sg_from > 0) begin
+        wait (ds_frame == sg_from);
+        cont1_key[14] = 1'b1; #20us; cont1_key[4] = 1'b1; #200us; cont1_key[4] = 1'b0; #20us; cont1_key[14] = 1'b0;
+        wait (ds_frame == sg_from + 4); #3ms; cont1_key[4] = 1'b1;
+        wait (ds_frame == sg_from + 12); #3ms; cont1_key[4] = 1'b0;
+        cont1_key[3] = 1'b1; wait (ds_frame == sg_from + 20); cont1_key[3] = 1'b0;
+        wait (ds_frame == sg_from + 23); #9ms; cont1_key[4] = 1'b1; cont1_key[1] = 1'b1;
+        wait (ds_frame == sg_from + 31); #9ms; cont1_key[4] = 1'b0; cont1_key[1] = 1'b0;
+    end
+    reg sg_pen = 0; reg [15:0] sg_xy = 0;
+    always @(posedge dut.clk_sys) if (sg_from > 0) begin
+        sg_pen <= dut.pen; sg_xy <= {dut.pen_x, dut.pen_y};
+        if (dut.pen != sg_pen || dut.pen && sg_xy != {dut.pen_x, dut.pen_y})
+            $display("SIGN frame %0d line %0d pen %0d at %0d,%0d", ds_frame - sg_from, dut.vcount, dut.pen, dut.pen_x, dut.pen_y);
+    end
+    integer sg_f = 0; reg [31:0] sg_v = 0;
+    always @(posedge dut.clk_sys) if (sg_from > 0 && ds_frame >= sg_from - 2) begin : sg_s
+        reg [31:0] v;
+        v = {cram0.peek(20'hFFFEB), cram1.peek(20'hFFFEA)};         // 0x027FFFAC low half, 0x027FFFAA
+        if (v != sg_v) begin
+            sg_v <= v;
+            $display("SIGN frame %0d line %0d sample x %0d y %0d touch %0d invalid %0d", ds_frame - sg_from, dut.vcount, v[11:0], v[23:12], v[24], v[26:25]);
+        end
+    end
     // +wwatch=HEX: main-RAM writes to the 64-byte window at that byte
     // address, as the fabric issues them, as the PSRAM port takes them (both
     // clk_sys) and as nds_psram writes them (clk_mem)
@@ -761,10 +833,12 @@ module tb_ds_pocket;
             case (dm_k) 0: begin dm_mr++; dm_cyc_mr += pc - dm_t0; end 1: begin dm_mw++; dm_cyc_mw += pc - dm_t0; end
                         2: begin dm_io++; dm_cyc_io += pc - dm_t0; end default: dm_oth++; endcase
         end
+`ifndef TB_NO3D   // (TB_NO3D: a GPU3D = 0 build, e.g. the PSRAM probe card: no 3D engine to look into)
         if (dm_on && dm_k == 2) begin
             if (dut.ds.g_3d.u_gpu3d.u_geom.u_front.gx_stall) dm_io_st++;
             if (dut.ds.g_3d.u_gpu3d.u_geom.u_front.dg_full) dm_io_full++;
         end
+`endif
         if (dut.ds.u_fab.st == 3'd0 && dut.ds.u_fab.grant[0]) begin
             dm_on = 1; dm_t0 = pc; dm_n++;
             dm_k = dut.ds.u_fab.dm_addr[31:24] == 8'h02 ? (dut.ds.u_fab.dm_we ? 1 : 0) : dut.ds.u_fab.dm_addr[31:24] == 8'h04 ? 2 : 3;
@@ -850,7 +924,9 @@ module tb_ds_pocket;
         end
     end
     int chain_pend [int];
+    longint chain_t [int];                  // when the word's last write went into the FIFO
     int chain_viol = 0;
+    always @(posedge dut.clk_sys) if (dut.x_vwr.wr && !dut.x_vwr.full) chain_t[int'(dut.x_vwr.wdata[55:32])] = $time;
     always @(posedge dut.clk_sys) if (dut.x_vwr.wr && !dut.x_vwr.full)
         chain_pend[int'(dut.x_vwr.wdata[55:32])] = chain_pend.exists(int'(dut.x_vwr.wdata[55:32])) ? chain_pend[int'(dut.x_vwr.wdata[55:32])] + 1 : 1;
     always @(posedge dut.clk_mem) begin
@@ -861,8 +937,8 @@ module tb_ds_pocket;
                 if (chain_pend.exists(a + k) && chain_pend[a + k] > 0) begin
                     chain_viol++;
                     if (chain_viol <= 5)
-                        $display("[%0t] ERROR: SDRAM port %0d %s word %06x with a chain write pending (ordering contract)",
-                                 $time, dut.sdram.g, dut.sdram.m_we[dut.sdram.g] ? "writes" : "reads", a + k);
+                        $display("[%0t] ERROR: SDRAM port %0d %s word %06x with a chain write pending (ordering contract), %0d of them, the last %0d ns ago",
+                                 $time, dut.sdram.g, dut.sdram.m_we[dut.sdram.g] ? "writes" : "reads", a + k, chain_pend[a + k], ($time - chain_t[a + k]) / 1000);
                 end
         end
         if (dut.bw_read) begin
@@ -947,6 +1023,32 @@ module tb_ds_pocket;
                  `TB_CACHE.st, dut.cache_ready, dut.go, dut.running, `G_LOG(pc9), `G_LOG(pc7), served);
     end
 
+`ifdef TB_PSB
+    // the PSRAM probe card (core_top_ds PSB): its steps and log writes as they happen (run.py --define TB_PSB)
+    reg [3:0] psb_cs = 15, psb_step = 0;
+    integer psb_lw = 0, psb_lr = 0;
+    always @(posedge dut.clk_sys) begin
+        if (dut.g_psb.probe.cs != psb_cs || dut.g_psb.probe.step != psb_step)
+            if (dut.g_psb.probe.cs == 4'd3 || dut.g_psb.probe.cs <= 4'd2 || dut.g_psb.probe.cs >= 4'd10 || psb_cs <= 4'd2)
+                $display("[%0t] psb: state %0d step %0d pass %0d records %0d own %0d go %0d init %0d log writes %0d reads %0d",
+                         $time, dut.g_psb.probe.cs, dut.g_psb.probe.step, dut.g_psb.probe.pass, dut.g_psb.probe.nrec,
+                         dut.g_psb.probe.own, dut.go, dut.g_psb.probe.ps_init_q, psb_lw, psb_lr);
+        psb_cs <= dut.g_psb.probe.cs; psb_step <= dut.g_psb.probe.step;
+        if (dut.psb_l_ack && dut.psb_l_we) psb_lw++;
+        if (dut.psb_l_rvalid) psb_lr++;
+    end
+`endif
+    // +startkey_frame=N: START held from DS frame N for +startkey_frames (default 3) frames (the PSRAM probe card's stop)
+    initial begin
+        integer sk_f, sk_n;
+        sk_n = 3;
+        void'($value$plusargs("startkey_frames=%d", sk_n));
+        if ($value$plusargs("startkey_frame=%d", sk_f)) begin
+            wait (ds_frame == sk_f); cont1_key[15] = 1'b1; $display("START held (frame %0d)", sk_f);
+            wait (ds_frame == sk_f + sk_n); cont1_key[15] = 1'b0;
+        end
+    end
+
     // ---------------- the save on quit (+savout=FILE, docs/saves.md) ----------------
     // As the Pocket: the size word, 0x0080 for slot 10, reads each taking the
     // answer to the read before, >= 88 clk_74a apart, in 1 KiB pieces each
@@ -985,7 +1087,7 @@ module tb_ds_pocket;
             end
         end
         $fclose(fd);
-        $display("%0s: exported %0d bytes, reader errors %0d, runs %0d", slot == 10 ? "save" : "diag", size, dut.save_read.errors, dut.save_read.runs);
+        $display("%0s: exported %0d bytes", slot == 10 ? "save" : "diag", size);
     endtask
 
     // +busprof: ARM9 fabric requests by region (b9_addr[27:24]) and kind: count, request->ack clocks, ack->next
@@ -1011,7 +1113,9 @@ module tb_ds_pocket;
 `ifdef TB_PROBES   // sim/pocket_ds/run.py: the probes' files (+dmapath, +oamlog) on its include path
     `include "dma_path.svh"
     `include "oam_log.svh"
+`ifndef TB_NO3D
     `include "mk_gx.svh"
+`endif
 `endif
 
 `ifdef RASTER_OBSERVER
@@ -1061,10 +1165,11 @@ module tb_ds_pocket;
         vml_print();
         $display("video slot %0d (the scaler slot word of the last line)", v_slot);
         // the RTC chip's state at the end (BCD; set by the boot program from +rtc since 2026-10-28)
-        // (the year, month and hour are RAM bytes 7, 11, 15: nds_rtc R_YR, R_MO, R_HR)
-        $display("rtc: 20%h-%h-%h dow %0d %h:%h:%h pm %0d poc %0d s1 %h", dut.ds.u_rtc.rm[7], dut.ds.u_rtc.rm[11][4:0],
-                 dut.ds.u_rtc.rm[2], dut.ds.u_rtc.rm[3], dut.ds.u_rtc.rm[15][5:0], dut.ds.u_rtc.rm[1], dut.ds.u_rtc.rm[0],
-                 dut.ds.u_rtc.rm[15][5:0] >= 6'h12, dut.ds.u_rtc.poc, dut.ds.u_rtc.s1);
+        // (nds_rtc_fw's copy `bank`; the hour as a game reads it, without its PM bit)
+`define RTM dut.ds.g_rtcfw.u_rtc.rm
+`define RTB dut.ds.g_rtcfw.u_rtc.bank
+        $display("rtc: 20%h-%h-%h dow %0d %h:%h:%h s1 %h", `RTM[{1'b0, `RTB, 3'd0}], `RTM[{1'b0, `RTB, 3'd1}], `RTM[{1'b0, `RTB, 3'd2}],
+                 `RTM[{1'b0, `RTB, 3'd3}], `RTM[{1'b0, `RTB, 3'd4}] & 8'h3F, `RTM[{1'b0, `RTB, 3'd5}], `RTM[{1'b0, `RTB, 3'd6}], `RTM[24]);
         if (sdram_chip.errors || cram0.errors || cram1.errors || v_errors || ovf_seen || cart_errors) $fatal(1, "model, video or FIFO errors");
         if ($value$plusargs("savout=%s", fname)) begin
             string path;
@@ -1148,10 +1253,15 @@ module tb_ds_pocket;
     // simulation monitors (late 2D work, docs/results/late2d-w2-20261112): +g2dwhy=FILE (+g2dall), +buscensus=FILE,
     // +bustrace=FILE, +dmapath, +ringelide, +blkpath
 `ifdef TB_PROBES   // run.py's include path (prequeue's full-chip lint has none)
+`ifndef TB_NO3D
     `include "g2d_why.svh"
-    `include "g2d_coh.svh"
+    `include "st_trace.svh"
+    `include "g2d_coh.svh"     // (its macros are g2d_why's)
+`endif
     `include "bus_census.svh"
+`ifndef TB_NO3D
     `include "ring_elide.svh"
+`endif
     `include "blk_path.svh"
     `include "wr_path.svh"
     `include "g2d_reuse.svh"

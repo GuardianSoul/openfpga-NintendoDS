@@ -66,6 +66,14 @@ FU = PAR >= 3
 # byte-identical: CLIPL is appended, CLIPUPD's first word only gains the jc)
 MS = os.environ.get("GX_MS") == "1"
 assert PAR == PAR_MAX or not MS
+# CM (gpu3d_gxeng PU_CM, the split only; engine31 step 2 of the gap roadmap): COMMIT in the polygon unit. One
+# instruction (out NPNV with xsh 1) has the unit count the polygon and its vertices and choose the next strip polygon's
+# reused pair (NumPolygons, NumVertices, LSREUSE, SLOT 4/5 in its registers, from its snoops of LA, LN, CS and POOL);
+# the overflow tests and the swap read NP and NV + LN from it (pu PU_NP, PU_NVLN). Its own image,
+# gpu3d_gxrom_up<PAR>mc, beside MS's (the entry points as FF's)
+CM = os.environ.get("GX_CM") == "1"
+assert MS or not CM
+EFIN = CM and not os.environ.get("GX_EFIN_OLD")   # the finish unit's phase 0 beside the polygon's overflow tests
 FF_VM = True
 P_.precise_ret = USORT                 # asm.py: the USORT image takes the exact return sites (fewer hazard NOPs)
 
@@ -203,6 +211,12 @@ VM_ADDR.extend(list(range(CLIP, CLIP + 16)) + [TEX + 4 * k + c for k in range(3)
 CURV_ADDR.extend([CURV, CURV + 1, CURV + 2])
 # PU: the polygon unit's registers (XS = ATR, xsh PU_XSH, the register's index as the immediate; gpu3d_gxeng pu_q)
 PU_LA, PU_LN, PU_CS, PU_OCM, PU_SA, PU_NCONS, PU_CUR = 0, 4, 5, 6, 7, 8, 9
+PU_NP, PU_NVLN = 10, 11                # CM: NumPolygons; NumVertices + LN
+
+
+def cmt():
+    """CM: the polygon unit commits the polygon (out NPNV with xsh 1; gpu3d_gxeng PU_CM)"""
+    return {"out": E["O"]["NPNV"], "xsh": 1}
 
 
 def pu(k, fl=False):
@@ -480,12 +494,18 @@ I(op("SHL", "R", 4), w(T))
 I(op("ADD", "R", POSST))
 I()
 I(setx(2))
-I(setxi(1, POS), call("COPY16"))
-I(*ld(T))
-I(op("ADD", "R", VECST))
-I()
-I(setx(2))
-I(setxi(1, VEC), call("COPY16"))
+if CM:
+    I(setxi(1, POS), call("CPYS"))
+    I(jmp("PUSHE"))
+    nops(4)                            # (unreached: the entry points after these handlers keep FF's addresses)
+else:
+    I(setxi(1, POS), call("COPY16"))
+    I(*ld(T))
+    I(op("ADD", "R", VECST))
+    I()
+    I(setx(2))
+    I(setxi(1, VEC), call("COPY16"))
+L("PUSHE")
 I(*ld(PSP))
 I(op("ADD", "R", 1))
 I(op("AND", "R", 0x3F), w(PSP), jmp("D1"))
@@ -511,10 +531,14 @@ if FF:
     I(op("ADD", "R", POSST))
     I(op("ADD", "R", VECST - POSST), w(T))
     I(setx(1))                         # X1 = POSST + 16 index
-    I(setxi(2, POS), call("COPY16"))
-    I(*ld(T))
-    I(setxi(2, VEC))
-    I(setx(1), call("COPY16"))         # X1 = VECST + 16 index
+    if CM:
+        I(setxi(2, POS), jmp("CPYR"))
+        nops(3)                        # (unreached)
+    else:
+        I(setxi(2, POS), call("COPY16"))
+        I(*ld(T))
+        I(setxi(2, VEC))
+        I(setx(1), call("COPY16"))     # X1 = VECST + 16 index
 else:
     I(op("SHL", "R", 4), w(T))
     I(op("ADD", "R", POSST))
@@ -542,12 +566,17 @@ I(op("SHL", "R", 4), w(T))
 I(op("ADD", "R", POSST))
 I()
 I(setx(2))
-I(setxi(1, POS), call("COPY16"))
-I(*ld(T))
-I(op("ADD", "R", VECST))
-I()
-I(setx(2))
-I(setxi(1, VEC), call("COPY16"))
+if CM:
+    I(setxi(1, POS), call("CPYS"))
+    I(d1())
+    nops(8)                            # (unreached; the old copies' hazard waits with them)
+else:
+    I(setxi(1, POS), call("COPY16"))
+    I(*ld(T))
+    I(op("ADD", "R", VECST))
+    I()
+    I(setx(2))
+    I(setxi(1, VEC), call("COPY16"))
 I(d1())
 L("ST0")
 copy16(PROJ, PROJST)
@@ -899,7 +928,7 @@ if not USORT:
     I(li(0), out("NPNV"), w(NP))
     I(w(NV), jmp("D1"))
 else:
-    I(*ld(NP), w(SN))
+    I(*((pu(PU_NP),) if CM else ld(NP)), w(SN))
     I(li(0), out("NPNV"), w(NP))
     I(w(NV))
     I(w(SUM))
@@ -1311,30 +1340,40 @@ for dst, xv, comp in ((D0Y, 1, 1), (D2W, 3, 3), (D0W, 1, 3), (D2Y, 3, 1), (D2X, 
 #   Y: MACs 2, 3; low word at 6; fit at 8
 #   Z: MACs 4, 5; low word at 8; fit at 10; dot MACs 8, 9, 11; flags at 16
 scope("cull")
+CSP = WOR                              # (EFIN: CS for the finish unit, before the outcome is known; a word FU leaves free)
 OCM, SA = OCANY, T2 + 4                 # (as below: the outcode mask of the list; the trivial-reject AND)
 # PU: the polygon unit's list words (CR5's) LA and LN go to the register file in the cull's free ALU and write
 # slots before its first NFIT branch (CULLBIG rejoins at CULLDOT), OCM in CULLDOT's flag wait (the outcode unit
 # has written the last vertex's by then); a rejected polygon's are never read (the box test sets its own)
 PUC = PU and FF                        # the list words in the cull's free slots
-I(ra(D0Y), rb(D2W), mac("LD", "QA", "QB"))                                    # 0
+# EFIN: the finish unit's phase 0 starts at CULLDOT, before the outcome is known (a rejected or clipped polygon's is
+# dropped: jc FRUN, bit 2): its list words (LA, LN, CSP) go before the first NFIT branch, OCM with its flags at the end
+_c = (lambda k, *a: a) if EFIN else (lambda k, *a: ())
+I(ra(D0Y), rb(D2W), mac("LD", "QA", "QB"), *_c(0, pu(PU_LA), w(LA)))          # 0
 # PU: wholly outside one plane (clipstart 0): rejected, as CR4 does before the cull (the outcomes agree: such a
 # polygon is rejected after the cull too), and before its first NFIT branch. The last vertex's outcodes are
 # written 10 clocks after the step (gpu3d_gxeng checks that the outcode unit is idle here)
-I(ra(D0W), rb(D2Y), mac("SUB", "QA", "QB"), *((jc("PTRIV", "PREJ"),) if PU else ()))   # 1
-I(ra(D0W), rb(D2X), mac("LD", "QA", "QB"))                                    # 2
-I(ra(D0X), rb(D2W), mac("SUB", "QA", "QB"))                                   # 3
+I(ra(D0W), rb(D2Y), mac("SUB", "QA", "QB"), *((jc("PTRIV", "PREJ"),) if PU else ()), *_c(1, pu(PU_LA + 1), w(LA + 1)))   # 1
+I(ra(D0W), rb(D2X), mac("LD", "QA", "QB"), *_c(2, pu(PU_LA + 2), w(LA + 2)))   # 2
+I(ra(D0X), rb(D2W), mac("SUB", "QA", "QB"), *_c(3, pu(PU_LA + 3), w(LA + 3)))   # 3
 I(ra(D0X), rb(D2Y), mac("LD", "QA", "QB"), op("PASSX", "ACCX"), w(NX), nh())  # 4
-I(ra(D0Y), rb(D2X), mac("SUB", "QA", "QB"), nh())                             # 5
+I(ra(D0Y), rb(D2X), mac("SUB", "QA", "QB"), nh(), *_c(5, pu(PU_LN), w(LN)))     # 5
 I(op("PASSX", "ACCX"), w(NY), jc("NFIT", "CULLBIG"), nh())                    # 6
-I(nh(), *((pu(PU_LA), w(LA)) if PUC else ()))                                 # 7
+I(nh(), *((pu(PU_CS), w(CSP)) if EFIN else (pu(PU_LA), w(LA)) if PUC else ()))   # 7
 I(ra(0, 2), rb(NX), mac("LD", "QA", "QB"), op("PASSX", "ACCX"), w(NZ),
   jc("NFIT", "CULLBIG"), nh())                                                # 8
-I(ra(1, 2), rb(NY), mac("ADD", "QA", "QB"), nh(), *((pu(PU_LA + 1), w(LA + 1)) if PUC else ()))   # 9
-I(jc("NFIT", "CULLBIG"), nh(), *((pu(PU_LA + 2), w(LA + 2)) if PUC else ()))  # 10
-I(ra(3, 2), rb(NZ), mac("ADD", "QA", "QB"), nh(), *((pu(PU_LA + 3), w(LA + 3)) if PUC else ()))   # 11
+I(ra(1, 2), rb(NY), mac("ADD", "QA", "QB"), nh(), *((pu(PU_LA + 1), w(LA + 1)) if PUC and not EFIN else ()))   # 9
+I(jc("NFIT", "CULLBIG"), nh(), *((pu(PU_LA + 2), w(LA + 2)) if PUC and not EFIN else ()))  # 10
+I(ra(3, 2), rb(NZ), mac("ADD", "QA", "QB"), nh(), *((pu(PU_OCM, fl=True), w(OCM)) if EFIN else (pu(PU_LA + 3), w(LA + 3)) if PUC else ()))   # 11
 scope(None)
 L("CULLDOT")
-if PUC:
+if EFIN:
+    I(*ld(CATTR), jc("FRUN", "CULLD1", bit=0))
+    L("CULLD1")
+    I()
+    I()
+    I()
+elif PUC:
     I(pu(PU_LN), w(LN))
     I()
     I(pu(PU_OCM, fl=True), w(OCM))     # CR5's Z test (CS and SA there: the box test's clip reads the last kept polygon's)
@@ -1355,7 +1394,8 @@ I(li(1), w(FACING), jmp("CR5" if FF else "CULLOK"))
 
 # the polygon is not submitted: no last strip polygon; outcome "rejected"
 L("PREJ")
-I(li(1), out("OC"))
+I(li(1), out("OC"), *((jc("FRUN", "PREJ1", bit=2),) if EFIN else ()))
+L("PREJ1")
 I(li(0), w(LSREUSE), ret())
 
 # normals that do not fit in s32: shift all three right by 4 until they do
@@ -1369,7 +1409,9 @@ scope("cbig")
 ins = [[nh()] for _ in range(12)]
 if PUC:                                # the list words the cull's later slots would have taken
     for k, i_ in enumerate((0, 1, 2, 3)):
-        ins[i_] += [pu(PU_LA + k), w(LA + k)]
+        ins[i_] += [pu(PU_LA + k), w(LA + k)] if not EFIN else [pu(PU_CS), w(CSP)] if k == 0 else []
+if CM:                                 # (the low words where the dot reads them: shifted in place below)
+    NXL, NYL, NZL = NX, NY, NZ
 for c, (a0, b0, a1, b1, lo, hi) in enumerate(((D0Y, D2W, D0W, D2Y, NXL, NXH),
                                               (D0W, D2X, D0X, D2W, NYL, NYH),
                                               (D0X, D2Y, D0Y, D2X, NZL, NZH))):
@@ -1380,20 +1422,43 @@ for c, (a0, b0, a1, b1, lo, hi) in enumerate(((D0Y, D2W, D0W, D2Y, NXL, NXH),
 for parts in ins:
     I(*parts)
 scope(None)
-# t = m >> 31 with m = n ^ (n >> 63) (so m >= 0), by MABS per component; k = smallest multiple of 4 with
-# (t_x | t_y | t_z) >> k == 0 (at most 32), by K4; n >> k (low 32 bits) by FSH
-I(ra(NXL), rb(NXH), op("MABS", "QA", "QB"), w(SGN))
-I(ra(NYL), rb(NYH), op("MABS", "QA", "QB"), w(MH))
-I(ra(NZL), rb(NZH), op("MABS", "QA", "QB"))
-I(rb(SGN), op("OR", "R", "QB"))
-I(rb(MH), op("OR", "R", "QB"))
-I(op("K4", "R"))
-for lo, hi, dst in ((NXL, NXH, NX), (NYL, NYH, NY), (NZL, NZH, NZ)):
-    I(ra(lo), rb(hi), op("FSH", "QA", "QB"), w(dst))
+if CM:
+    # no MABS, K4 or FSH in the engine (gpu3d_gxeng CMX): M = the OR of the high words' magnitudes (hi ^ (hi >> 31)); at
+    # least one normal does not fit, so k >= 4, and (t_x | t_y | t_z) >> k == 0 for k >= 4 is M >> (k - 1) == 0. Shift
+    # all three by 4 until M >> 3 is 0 (nearly always the first time)
+    I(ra(NXH), op("SAR", "QA", 31))
+    I(rb(NXH), op("XOR", "R", "QB"), w(SGN))
+    I(ra(NYH), op("SAR", "QA", 31))
+    I(rb(NYH), op("XOR", "R", "QB"), w(MH))
+    I(ra(NZH), op("SAR", "QA", 31))
+    I(rb(NZH), op("XOR", "R", "QB"))
+    I(rb(SGN), op("OR", "R", "QB"))
+    I(rb(MH), op("OR", "R", "QB"), w(MH))
+    L("CBSH")
+    I(op("SHR", "R", 4 if os.environ.get("GX_CBSH_MUT") else 3, fl=True))   # (GX_CBSH_MUT: the mutant, a bit too few)
+    for lo in (NXL, NYL, NZL):
+        I(ra(lo), op("SHR", "QA", 4), w(lo))
+    for lo, hi in ((NXL, NXH), (NYL, NYH), (NZL, NZH)):
+        I(ra(hi), op("SHL", "QA", 28))
+        I(rb(lo), op("OR", "R", "QB"), w(lo), *((jc("Z", "CBKDOT"),) if lo == NZL else ()))
+    for hi in (NXH, NYH, NZH):
+        I(ra(hi), op("SAR", "QA", 4), w(hi))
+    I(ra(MH), op("SHR", "QA", 4), w(MH), jmp("CBSH"))
+else:
+    # t = m >> 31 with m = n ^ (n >> 63) (so m >= 0), by MABS per component; k = smallest multiple of 4 with
+    # (t_x | t_y | t_z) >> k == 0 (at most 32), by K4; n >> k (low 32 bits) by FSH
+    I(ra(NXL), rb(NXH), op("MABS", "QA", "QB"), w(SGN))
+    I(ra(NYL), rb(NYH), op("MABS", "QA", "QB"), w(MH))
+    I(ra(NZL), rb(NZH), op("MABS", "QA", "QB"))
+    I(rb(SGN), op("OR", "R", "QB"))
+    I(rb(MH), op("OR", "R", "QB"))
+    I(op("K4", "R"))
+    for lo, hi, dst in ((NXL, NXH, NX), (NYL, NYH, NY), (NZL, NZH, NZ)):
+        I(ra(lo), rb(hi), op("FSH", "QA", "QB"), w(dst))
 L("CBKDOT")
 I(ra(0, 2), rb(NX), mac("LD", "QA", "QB"))
 I(ra(1, 2), rb(NY), mac("ADD", "QA", "QB"))
-I(ra(3, 2), rb(NZ), mac("ADD", "QA", "QB"), jmp("CULLDOT"))
+I(ra(3, 2), rb(NZ), mac("ADD", "QA", "QB"), jmp("CULLDOT"), *_c(0, pu(PU_OCM, fl=True), w(OCM)))
 
 
 
@@ -1496,7 +1561,13 @@ if PU:
     # a polygon the cull keeps: its list words from the polygon unit (CULLOK's: LA, LN, CS, POOL, SA, and OCM
     # in R for the tests below)
     L("CR5")
-    if PUC:
+    if EFIN:
+        I(pu(PU_CS), w(CS), jc("Z", "NOCLIPF"))   # wholly inside: no clip (the flags are OCM's, from CULLDOT)
+        I(li(grp(NSLOTGRP)), w(POOL), jc("FRUN", "CR5C", bit=2))   # to be clipped: phase 0 dropped
+        L("CR5C")
+        I(pu(PU_SA), w(SA))
+        I(*ld(OCM))
+    elif PUC:
         I(li(grp(NSLOTGRP)), w(POOL))      # LA, LN, OCM at the cull (CULLDOT); the flags are OCM's
         I(pu(PU_CS), w(CS))
         I(pu(PU_SA), w(SA))
@@ -1512,7 +1583,8 @@ if PU:
 else:
     cullok()
 I()
-I(jc("Z", "NOCLIP"))
+if not EFIN:
+    I(jc("Z", "NOCLIP"))
 I(jnc("BIT", "DOCLIP", bit=2))         # nothing beyond the far plane
 I(*ld(CS, fl=True))
 I(*ld(CATTR))
@@ -1564,16 +1636,16 @@ if FF:
     # as below: the zero-dot test first, then two copies of the overflow tests (a jc reads the newest flags or R
     # made at least two instructions before it, so no other flag write between)
     I(op("XOR", "ZDOT", 0xFFFFFF, fl=True))
-    I(*ld(NP))
+    I(*((pu(PU_NP),) if CM else ld(NP)))
     I(op("SUB", "R", 2048, fl=True), jnc("Z", "NCZ"))         # the zero-dot rule may still reject it: NCZ
-    I(ra(NV), rb(LN), op("ADD", "QA", "QB"))
+    I(*((pu(PU_NVLN),) if CM else (ra(NV), rb(LN), op("ADD", "QA", "QB"))))
     I(op("SUB", "R", 6145, fl=True), jnc("LT", "POVF"))        # NP >= 2048
     I(ra(LN), op("XOR", "QA", 4))
     I(op("SLT", "R", 1), jnc("LT", "POVF"))                    # NV + LN > 6144; LN == 4
     I(op("SHL", "R", 1), out("OC"))                            # the outcome now
     I(li(0), w(ZWAIT), jmp("VPORT"))
     L("NCZ")
-    I(ra(NV), rb(LN), op("ADD", "QA", "QB"))
+    I(*((pu(PU_NVLN),) if CM else (ra(NV), rb(LN), op("ADD", "QA", "QB"))))
     I(op("SUB", "R", 6145, fl=True), jnc("LT", "POVF"))
     I(*ld(CATTR))
     I(li(1), w(ZWAIT), jnc("LT", "POVF"))
@@ -1583,6 +1655,29 @@ if FF:
     I(op("SLT", "R", 1))
     I(op("SHL", "R", 1), out("OC"))
     I(li(0), w(ZWAIT), jmp("VPORT"))
+if EFIN:
+    # EFIN: an unclipped polygon (its list the polygon unit's): the finish unit's phase 0 runs since CULLDOT. From
+    # there to VPORTF's wait, or to a drop, the microcode reads no register but CATTR in CULLDOT's word (the unit has the
+    # ports), divides nothing and starts no MAC (efin.py). The zero-dot rule reads CATTR: dropped, the old way
+    L("NOCLIPF")
+    I(op("XOR", "ZDOT", 0xFFFFFF, fl=True))
+    I(pu(PU_NP))
+    I(op("SUB", "R", 2048, fl=True), jnc("Z", "NCZF"))
+    I(pu(PU_NVLN))
+    I(op("SUB", "R", 6145, fl=True), jnc("LT", "POVF"))        # NP >= 2048
+    I(pu(PU_LN))
+    I(op("XOR", "R", 4), jnc("LT", "POVF"))                    # NV + LN > 6144
+    I(op("SLT", "R", 1))
+    I(op("SHL", "R", 1), out("OC"))
+    I(pu(PU_SA), w(SA))
+    I(li(grp(NSLOTGRP)), w(POOL))
+    L("VPORTF")                        # VPORT's wait; the outcome is out (no VPDONE): BOUNDS, its first word here
+    I(jc("FRUN", "VPORTF", bit=0))
+    I(*ld(T), sm("RB"), jmp("BOUNDS1"))
+    L("NCZF")
+    I(li(grp(NSLOTGRP)), w(POOL), jc("FRUN", "NCZF1", bit=2))
+    L("NCZF1")
+    I(pu(PU_SA), w(SA), jmp("NOCLIP"))
 if not FF:
     L("NOCLIP")
     I(*ld(NP))
@@ -2029,7 +2124,12 @@ L("BOUNDS")
 if FU:
     # the unit's key (T): the sort-table operations as WSD's; then phase 1, the header and vertex beats
     I(*ld(T), sm("RB"))
-    I()
+    if EFIN:                           # phase 1 starts here: it reads the ports from two clocks on (no word below does)
+        L("BOUNDS1")
+        I(jc("FRUN", "BOUNDS2", bit=1))
+        L("BOUNDS2")
+    else:
+        I()
     I(op("ADD", "SCT", 1), sm("WCT"))
     I(op("PASSX", "R"), sm("COMMIT"))
     L("FRB")
@@ -2248,84 +2348,88 @@ xclear()
 xrange(1, GRP, GRP + 512 - 16)
 xrange(2, GRP, GRP + 512 - 16)
 L("COMMIT")
-# DS (DSR): a clipped polygon (the clip took new vertices) shares no vertices: CLPV = 1
-I(li(0), w(CLPV))
-I(jnc("DSR", "CMV0", bit=0))
-I(ra(POOL), op("SUB", "QA", grp(NSLOTGRP)))
-I(op("SLT", "ZERO", "R"), w(CLPV))
-L("CMV0")
-I(ra(NP), op("ADD", "QA", 1), w(NP))
-I(ra(LN), rb(CS), op("SUB", "QA", "QB"), w(T))
-I(ra(LN), rb(VLIM), op("XOR", "QA", "QB"))
-I(op("SLT", "ZERO", "R"))              # LN != VLIM (R >= 0)
-I(rb(CLPV), op("OR", "R", "QB"))       # or, on the DS, clipped
-I(op("RSUB", "R", 0))
-I(rb(CS), op("AND", "R", "QB"))        # CS == 2 and LN != VLIM: 2
-I(rb(T), op("ADD", "R", "QB"))
-I(rb(NV), op("ADD", "R", "QB"), w(NV))
-I(op("SHL", "R", 16))
-I(rb(NP), op("OR", "R", "QB"), out("NPNV"))
-I(li(0), w(LSREUSE))
-I(*ld(PMODE))
-I()
-I(jnc("BIT", "CMEND", bit=1))
-# DS (DSR, gpu3d_gxeng DS_STRIPCLIP; hwref runs 15-19): a polygon that was clipped at all is stored as a
-# separate polygon, so the next strip polygon shares nothing with it (melonDS shares when the clip left
-# lastpolyverts vertices and both shared ones are original)
-I(ra(CLPV), op("OR", "QA", 0, fl=True))
-I()
-I(jnc("Z", "CMEND"))
-# reusable: n == lastpolyverts and both vertices unclipped (slot groups)
-I(ra(LN), rb(VLIM), op("SUB", "QA", "QB", fl=True))
-I()
-I(jnc("Z", "CMEND"))
-I(*ld(PMODE))
-I()
-I(jc("BIT", "CMQ", bit=0))
-I(*((pu(PU_NCONS),) if PU else ld(NCONS)))   # PU: NumConsecutivePolygons' parity in the polygon unit
-I()
-I(jnc("BIT", "CME", bit=0))
-I(*ld(LA + 2), w(T))                   # (2, 1)
-I(*ld(LA + 1), w(T + 1), jmp("CMC"))
-L("CME")
-I(*ld(LA), w(T))                       # (0, 2)
-I(*ld(LA + 2), w(T + 1), jmp("CMC"))
-L("CMQ")
-I(*ld(LA + 3), w(T))                   # (3, 2)
-I(*ld(LA + 2), w(T + 1))
-L("CMC")
-I(ra(T), op("SLT", "QA", grp(NSLOTGRP)), w(T + 2))
-I(ra(T + 1), op("SLT", "QA", grp(NSLOTGRP)))
-I(rb(T + 2), op("AND", "R", "QB"))
-I()
-I(jnc("BIT", "CMEND", bit=0))
-if PAR >= 1:
-    # VREF (step 1): the next polygon's reused pair are references to the slot groups that hold them (no 16-word
-    # copies): the slot groups keep the two newest strip vertices until the next polygon (a strip's next vertex
-    # takes the oldest's slot). Nothing but the clip reads a reused vertex's Position[3] (the bounds, beats and
-    # zero-dot rule read G_W, already W masked to 24 bits) or writes the vertex (the clip's colour masks), so a
-    # reused polygon that is clipped takes COPYV's copies first (NOTRIV)
-    I(*ld(T), w(SLOT + 4))
-    I(*ld(T + 1), w(SLOT + 5))
-elif FF:
-    I(*ld(T))
-    I(*ld(SLOT + 4))
-    I(setx(1))                         # R two back: T
-    I(setx(2), call("COPYV"))          # R two back: SLOT[4]
-    I(*ld(T + 1))
-    I(*ld(SLOT + 5))
-    I(setx(1))
-    I(setx(2), call("COPYV"))
+if CM:
+    # the polygon unit commits it (NP, NV and the NPNV word, LSREUSE and the reused pair, as below), at stage O
+    I(cmt(), ret())
 else:
-    setx_from(T, 1)
-    setx_from(SLOT + 4, 2)
-    I(call("COPYV"))
-    setx_from(T + 1, 1)
-    setx_from(SLOT + 5, 2)
-    I(call("COPYV"))
-I(li(1), w(LSREUSE))
-L("CMEND")
-I(ret())
+    # DS (DSR): a clipped polygon (the clip took new vertices) shares no vertices: CLPV = 1
+    I(li(0), w(CLPV))
+    I(jnc("DSR", "CMV0", bit=0))
+    I(ra(POOL), op("SUB", "QA", grp(NSLOTGRP)))
+    I(op("SLT", "ZERO", "R"), w(CLPV))
+    L("CMV0")
+    I(ra(NP), op("ADD", "QA", 1), w(NP))
+    I(ra(LN), rb(CS), op("SUB", "QA", "QB"), w(T))
+    I(ra(LN), rb(VLIM), op("XOR", "QA", "QB"))
+    I(op("SLT", "ZERO", "R"))              # LN != VLIM (R >= 0)
+    I(rb(CLPV), op("OR", "R", "QB"))       # or, on the DS, clipped
+    I(op("RSUB", "R", 0))
+    I(rb(CS), op("AND", "R", "QB"))        # CS == 2 and LN != VLIM: 2
+    I(rb(T), op("ADD", "R", "QB"))
+    I(rb(NV), op("ADD", "R", "QB"), w(NV))
+    I(op("SHL", "R", 16))
+    I(rb(NP), op("OR", "R", "QB"), out("NPNV"))
+    I(li(0), w(LSREUSE))
+    I(*ld(PMODE))
+    I()
+    I(jnc("BIT", "CMEND", bit=1))
+    # DS (DSR, gpu3d_gxeng DS_STRIPCLIP; hwref runs 15-19): a polygon that was clipped at all is stored as a
+    # separate polygon, so the next strip polygon shares nothing with it (melonDS shares when the clip left
+    # lastpolyverts vertices and both shared ones are original)
+    I(ra(CLPV), op("OR", "QA", 0, fl=True))
+    I()
+    I(jnc("Z", "CMEND"))
+    # reusable: n == lastpolyverts and both vertices unclipped (slot groups)
+    I(ra(LN), rb(VLIM), op("SUB", "QA", "QB", fl=True))
+    I()
+    I(jnc("Z", "CMEND"))
+    I(*ld(PMODE))
+    I()
+    I(jc("BIT", "CMQ", bit=0))
+    I(*((pu(PU_NCONS),) if PU else ld(NCONS)))   # PU: NumConsecutivePolygons' parity in the polygon unit
+    I()
+    I(jnc("BIT", "CME", bit=0))
+    I(*ld(LA + 2), w(T))                   # (2, 1)
+    I(*ld(LA + 1), w(T + 1), jmp("CMC"))
+    L("CME")
+    I(*ld(LA), w(T))                       # (0, 2)
+    I(*ld(LA + 2), w(T + 1), jmp("CMC"))
+    L("CMQ")
+    I(*ld(LA + 3), w(T))                   # (3, 2)
+    I(*ld(LA + 2), w(T + 1))
+    L("CMC")
+    I(ra(T), op("SLT", "QA", grp(NSLOTGRP)), w(T + 2))
+    I(ra(T + 1), op("SLT", "QA", grp(NSLOTGRP)))
+    I(rb(T + 2), op("AND", "R", "QB"))
+    I()
+    I(jnc("BIT", "CMEND", bit=0))
+    if PAR >= 1:
+        # VREF (step 1): the next polygon's reused pair are references to the slot groups that hold them (no 16-word
+        # copies): the slot groups keep the two newest strip vertices until the next polygon (a strip's next vertex
+        # takes the oldest's slot). Nothing but the clip reads a reused vertex's Position[3] (the bounds, beats and
+        # zero-dot rule read G_W, already W masked to 24 bits) or writes the vertex (the clip's colour masks), so a
+        # reused polygon that is clipped takes COPYV's copies first (NOTRIV)
+        I(*ld(T), w(SLOT + 4))
+        I(*ld(T + 1), w(SLOT + 5))
+    elif FF:
+        I(*ld(T))
+        I(*ld(SLOT + 4))
+        I(setx(1))                         # R two back: T
+        I(setx(2), call("COPYV"))          # R two back: SLOT[4]
+        I(*ld(T + 1))
+        I(*ld(SLOT + 5))
+        I(setx(1))
+        I(setx(2), call("COPYV"))
+    else:
+        setx_from(T, 1)
+        setx_from(SLOT + 4, 2)
+        I(call("COPYV"))
+        setx_from(T + 1, 1)
+        setx_from(SLOT + 5, 2)
+        I(call("COPYV"))
+    I(li(1), w(LSREUSE))
+    L("CMEND")
+    I(ret())
 
 # a reused vertex: the 16 words, with Position[3] = W24
 scope("copyv")
@@ -2407,6 +2511,11 @@ xrange(1, GRP, GRP + 512)
 xrange(2, GRP, GRP + 512)
 xrange(3, GRP, GRP + 512)
 CLIPF = PAR >= 2 and not os.environ.get("GX_CLIPF_OLD")
+# CLIPH (the package's image, up3mc: the others have no room): HALF one copy a sign, and SEGV for a z plane without
+# word 2's division (the caller rewrites Position[comp])
+CLIPH = CM and not os.environ.get("GX_CLIPH_OLD")
+# RAREOP (up3mc): no MAX, MIN or SX11 in the image, so the engine builds none (gpu3d_gxeng CMX)
+RAREOP = CM and CLIPF
 if CLIPF:
     CF16 = ZM                                                    # F16 << 15 (TS and DV are segc_prep's; ZM is the
                                                                  # viewport's, written per vertex after the clip)
@@ -2433,20 +2542,67 @@ if CLIPF:
         I(*e(ks[-1]))
         scope(None)
     L("SEGV")
-    I(ra(NUM), rb(DEN), op("MIN", "QA", "QB"))
-    I(op("MAX", "R", 0))                                         # NUM' in [0, DEN] (where the 32-bit DEN wraps)
-    I(mac("LD", "R", 1 << 16))
-    I(ra(DEN), op("SHR", "QA", 1))
-    I(mac("ADD", "R", 1))                                        # NUM' << 16 + DEN / 2: rounded
-    I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 16))          # F16
+    if RAREOP:
+        # NUM' = NUM clamped to [0, DEN] without MAX and MIN: the two compares under the product and the half, the clamps
+        # out of line (SEGHI, SEG0 below). One compare on the flags, the other on R's sign: two flag writers in a row
+        # would leave LT the second's (the assembler waits for the last writer)
+        I(ra(NUM), rb(DEN), op("SUB", "QA", "QB", fl=True))
+        I(ra(NUM), op("PASSX", "QA"), mac("LD", "QA", 1 << 16))
+        I(ra(DEN), op("SHR", "QA", 1), jnc("LT", "SEGHI"))
+        I(mac("ADD", "R", 1), jc("BIT", "SEG0", bit=31))         # NUM' << 16 + DEN / 2: rounded
+        L("SEGD")
+        I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 16))      # F16
+    else:
+        I(ra(NUM), rb(DEN), op("MIN", "QA", "QB"))
+        I(op("MAX", "R", 0))                                         # NUM' in [0, DEN] (where the 32-bit DEN wraps)
+        I(mac("LD", "R", 1 << 16))
+        I(ra(DEN), op("SHR", "QA", 1))
+        I(mac("ADD", "R", 1))                                        # NUM' << 16 + DEN / 2: rounded
+        I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 16))          # F16
+    if CLIPH:
+        I(*ld(COMP, fl=True))                                    # (under the F16 divide) Z: an x plane
     waitd()
-    I(op("MIN", "Q", 0xFFFF))
+    if RAREOP:
+        I(op("SHR", "Q", 16))                                    # 0x10000 (the most, NUM' = DEN) to 0xFFFF
+        I(op("SUB", "Q", "R"))
+    else:
+        I(op("MIN", "Q", 0xFFFF))
     I(op("SHL", "R", 15), w(CF16))                               # F16 << 15
-    # Position: exact, software-pipelined as SGVL below (4 words)
-    I(lci(3))
+    # Position: exact, software-pipelined as SGVL below, without the plane's own word (the caller rewrites
+    # Position[comp]): an x plane words 1, 2, 3, a y plane 0, 2, 3, a z plane 0, 1, 3; the first word the same code
+    if CLIPH:
+        I(jnc("Z", "CFP"))
+        for xg in (1, 2, 3):
+            I(addx(xg, 1))
+        L("CFP")
+    I(lci(2 if CLIPH else 3))
     segc_prep(0)
     I(rb(DEN), op("OR", "ZERO", "QB"), divs("D64", 32))
     I(ra(TS), op("SAR", "QA", 31), w(SGM))
+
+    def cf_step(d):
+        """word j + d's subtract and multiply under word j's divide, then word j and the next divide"""
+        segc_prep(d)
+        waitd()
+        I(rb(SGM), op("XOR", "Q", "QB"))
+        I(rb(DEN), op("PASSX", "R", "QB"), divs("D64", 32))
+        I(rb(SGM), op("SUB", "R", "QB"), addx(2, d))
+        I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3))
+        I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, d))
+    if CLIPH:
+        I(ra(COMP), op("SUB", "QA", 0 if os.environ.get("GX_CLIPZ_MUT") else 1, fl=True))   # (mutant: y planes as z)
+        I()
+        I(jc("N", "CFVL"))
+        I(jnc("Z", "CFZ"))
+        cf_step(2)                                               # y: word 0, then CFVL once from word 2
+        I(addx(3, 1))                                            # (twice, not addx(3, 2): a dictionary word fewer)
+        I(addx(3, 1))
+        I(lci(1), jmp("CFVL"))
+        L("CFZ")
+        cf_step(1)
+        I(addx(3, 1))
+        cf_step(2)
+        I(addx(3, 2), jmp("CFT"))
     L("CFVL")
     segc_prep(1)
     waitd()
@@ -2456,17 +2612,27 @@ if CLIPF:
     I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3))
     I(ra(TS), op("SAR", "QA", 31), w(SGM), addx(1, 1))
     I(addx(3, 1), djnz("CFVL"))
+    L("CFT")
     waitd()
     I(rb(SGM), op("XOR", "Q", "QB"), addx(2, 1))
     I(rb(SGM), op("SUB", "R", "QB"))
     I(rb(0, 1), op("ADD", "R", "QB"), w(0, 3), addx(1, 1))
     I(addx(3, 1))
+    L("SEGVT")
     I(*ld(ATT))
     I()
     I(jnc("BIT", "SEGVR", bit=0))
     clipf_words((0, 1, 2, 4, 5), CF16)                           # Color, TexCoords (X1..X3 now at word 4)
     L("SEGVR")
     I(ret())
+    if RAREOP:
+        L("SEGHI")                                               # NUM >= DEN: NUM' = DEN, or 0 where DEN is negative
+        I(ra(DEN), op("PASSX", "QA"), mac("LD", "QA", 1 << 16))
+        I(ra(DEN), op("SHR", "QA", 1))
+        I(mac("ADD", "R", 1), jnc("BIT", "SEGD", bit=31))
+        L("SEG0")                                                # NUM' = 0: DEN / 2
+        I(ra(DEN), op("SHR", "QA", 1))
+        I(mac("LD", "R", 2 if os.environ.get("GX_SEG0_MUT") else 1), jmp("SEGD"))    # (mutant: twice the half)
 else:
     L("SEGV")
     # Position, and with ATT Color (7 words in a row), software-pipelined: word j's subtract and multiply run
@@ -2630,74 +2796,168 @@ def vertex_x(xg, bvar):
 
 
 # ClipAgainstPlane, one half (sign SG): list SRCB (LN entries) -> DSTB, from CS
-L("HALF")
-setx_from(SRCB, 1)
-setx_from(DSTB, 3)
-I(*ld(0, 1), w(0, 3))                  # the first two (kept when clipstart is 2)
-I(*ld(1, 1), w(1, 3))
-I(*ld(CS), w(LI))
-I(w(LCNT))
-L("HT")
-I(ra(LI), rb(LN), op("SUB", "QA", "QB", fl=True))
-I()
-I(jnc("LT", "HE"))
-I(ra(LI), rb(SRCB), op("ADD", "QA", "QB"))
-vertex_x(1, XB1)
-outside(1)
-I()
-I(jc("BIT", "HO", bit=0))
-I(ra(LCNT), rb(DSTB), op("ADD", "QA", "QB"))
-I()
-I(setx(3))
-I(*ld(XB1), w(0, 3))
-I(ra(LCNT), op("ADD", "QA", 1), w(LCNT), jmp("HN"))
-L("HO")
-I(*ld(SG))                             # the far plane: z > w without attribute bit 12
-I(ra(COMP), op("SUB", "QA", 2, fl=True))
-I(jnc("BIT", "HNF", bit=0))
-I(*ld(CATTR))
-I(jnc("Z", "HNF"))
-I(jnc("BIT", "HFAR", bit=12))
-L("HNF")
-for side in (-1, 1):
-    sk, ok = u("hs"), u("hk")
-    if side < 0:                       # previous: i - 1, or n - 1
-        I(ra(LI), op("SUB", "QA", 1, fl=True))
-        I()
-        I(jnc("N", ok))
-        I(ra(LN), op("SUB", "QA", 1))
-    else:                              # next: i + 1, or 0
-        I(ra(LI), op("ADD", "QA", 1))
-        I(rb(LN), op("SUB", "R", "QB", fl=True))
-        I(ra(LI), op("ADD", "QA", 1))
-        I(jnc("Z", ok))
-        I(li(0))
-    L(ok)
-    I(rb(SRCB), op("ADD", "R", "QB"))
-    vertex_x(2, XB2)
-    outside(2)
+if not CLIPH:
+    L("HALF")
+    setx_from(SRCB, 1)
+    setx_from(DSTB, 3)
+    I(*ld(0, 1), w(0, 3))                  # the first two (kept when clipstart is 2)
+    I(*ld(1, 1), w(1, 3))
+    I(*ld(CS), w(LI))
+    I(w(LCNT))
+    L("HT")
+    I(ra(LI), rb(LN), op("SUB", "QA", "QB", fl=True))
     I()
-    I(jc("BIT", sk, bit=0))            # the neighbour is outside too
-    I(*ld(SG))
+    I(jnc("LT", "HE"))
+    I(ra(LI), rb(SRCB), op("ADD", "QA", "QB"))
+    vertex_x(1, XB1)
+    outside(1)
     I()
-    sn = u("hsn")
-    I(jnc("BIT", sn, bit=0))
-    I(call("SEGP"))
-    I(jmp(sn + "d"))
-    L(sn)
-    I(call("SEGN"))
-    L(sn + "d")
+    I(jc("BIT", "HO", bit=0))
     I(ra(LCNT), rb(DSTB), op("ADD", "QA", "QB"))
     I()
     I(setx(3))
-    I(ra(POOL), op("SUB", "QA", 16), w(0, 3))
-    I(ra(LCNT), op("ADD", "QA", 1), w(LCNT))
-    setx_from(XB1, 1)                  # X1: the vertex again
-    L(sk)
-L("HN")
-I(ra(LI), op("ADD", "QA", 1), w(LI), jmp("HT"))
-L("HE")
-I(*ld(LCNT), w(LN), ret())
+    I(*ld(XB1), w(0, 3))
+    I(ra(LCNT), op("ADD", "QA", 1), w(LCNT), jmp("HN"))
+    L("HO")
+    I(*ld(SG))                             # the far plane: z > w without attribute bit 12
+    I(ra(COMP), op("SUB", "QA", 2, fl=True))
+    I(jnc("BIT", "HNF", bit=0))
+    I(*ld(CATTR))
+    I(jnc("Z", "HNF"))
+    I(jnc("BIT", "HFAR", bit=12))
+    L("HNF")
+    for side in (-1, 1):
+        sk, ok = u("hs"), u("hk")
+        if side < 0:                       # previous: i - 1, or n - 1
+            I(ra(LI), op("SUB", "QA", 1, fl=True))
+            I()
+            I(jnc("N", ok))
+            I(ra(LN), op("SUB", "QA", 1))
+        else:                              # next: i + 1, or 0
+            I(ra(LI), op("ADD", "QA", 1))
+            I(rb(LN), op("SUB", "R", "QB", fl=True))
+            I(ra(LI), op("ADD", "QA", 1))
+            I(jnc("Z", ok))
+            I(li(0))
+        L(ok)
+        I(rb(SRCB), op("ADD", "R", "QB"))
+        vertex_x(2, XB2)
+        outside(2)
+        I()
+        I(jc("BIT", sk, bit=0))            # the neighbour is outside too
+        I(*ld(SG))
+        I()
+        sn = u("hsn")
+        I(jnc("BIT", sn, bit=0))
+        I(call("SEGP"))
+        I(jmp(sn + "d"))
+        L(sn)
+        I(call("SEGN"))
+        L(sn + "d")
+        I(ra(LCNT), rb(DSTB), op("ADD", "QA", "QB"))
+        I()
+        I(setx(3))
+        I(ra(POOL), op("SUB", "QA", 16), w(0, 3))
+        I(ra(LCNT), op("ADD", "QA", 1), w(LCNT))
+        setx_from(XB1, 1)                  # X1: the vertex again
+        L(sk)
+    L("HN")
+    I(ra(LI), op("ADD", "QA", 1), w(LI), jmp("HT"))
+    L("HE")
+    I(*ld(LCNT), w(LN), ret())
+else:
+    # CLIPH: one copy a sign (HALFP: comp > w outside, HALFN: comp < -w), the outside test and the segment's sign
+    # known; and an outside vertex's previous neighbour (i - 1, from the second vertex the loop takes on) is the
+    # vertex the loop tested last: its bit (PPREV, 0 after a copied vertex, 1 after an outside one) instead of a
+    # second test. The same vertices, tests and segments in the same order as HALF (GX_CLIPH_OLD)
+    PPREV = T2 + 1                         # (MH: the cull's, free in the clip)
+
+    def outside_s(xg, sg):
+        """R = 1 when the vertex in X[xg] (its component word in X3) is outside the half-plane sg"""
+        if sg:
+            I(ra(3, xg), rb(0, 3), op("SLT", "QA", "QB"))          # w < comp
+        else:
+            I(ra(3, xg), op("RSUB", "QA", 0))
+            I(ra(0, 3), op("SLT", "QA", "R"))                      # comp < -w
+
+    def half(sg):
+        nm = "HALFP" if sg else "HALFN"
+        t = lambda k: f"{nm}{k}"
+        L(nm)
+        setx_from(SRCB, 1)
+        setx_from(DSTB, 3)
+        I(*ld(0, 1), w(0, 3))              # the first two (kept when clipstart is 2)
+        I(*ld(1, 1), w(1, 3))
+        I(*ld(CS), w(LI))
+        I(w(LCNT))
+        L(t("T"))
+        I(ra(LI), rb(LN), op("SUB", "QA", "QB", fl=True))
+        I()
+        I(jnc("LT", t("E")))
+        I(ra(LI), rb(SRCB), op("ADD", "QA", "QB"))
+        vertex_x(1, XB1)
+        outside_s(1, sg)
+        I()
+        I(jc("BIT", t("O"), bit=0))
+        I(ra(LCNT), rb(DSTB), op("ADD", "QA", "QB"))
+        I(li(0), w(PPREV))                 # (setx reads R two back)
+        I(setx(3))
+        I(*ld(XB1), w(0, 3))
+        I(ra(LCNT), op("ADD", "QA", 1), w(LCNT), jmp(t("N")))
+        L(t("O"))
+        if sg:                             # the far plane: z > w without attribute bit 12
+            I(ra(COMP), op("SUB", "QA", 2, fl=True))
+            I(*ld(CATTR))
+            I(jnc("Z", t("F")))
+            I(jnc("BIT", "HFAR", bit=12))
+            L(t("F"))
+        for side in (-1, 1):
+            sk, ok, tst = u("hs"), u("hk"), u("hq")
+            if side < 0:                   # previous: i - 1 (tested last, unless i is the first: CS), or n - 1
+                I(ra(LI), rb(CS), op("SUB", "QA", "QB", fl=True))
+                I(*ld(PPREV))
+                I(jc("Z", tst))
+                I()
+                I(jc("BIT", sk, bit=0))    # the neighbour is outside too
+                I(ra(LI), op("SUB", "QA", 1))
+                I(rb(SRCB), op("ADD", "R", "QB"))
+                vertex_x(2, XB2)
+                I(jmp(ok))
+                L(tst)
+                I(ra(LI), op("SUB", "QA", 1, fl=True))
+                I()
+                I(jnc("N", tst + "p"))
+                I(ra(LN), op("SUB", "QA", 1))
+                L(tst + "p")
+            else:                          # next: i + 1, or 0
+                I(ra(LI), op("ADD", "QA", 1))
+                I(rb(LN), op("SUB", "R", "QB", fl=True))
+                I(ra(LI), op("ADD", "QA", 1))
+                I(jnc("Z", tst))
+                I(li(0))
+                L(tst)
+            I(rb(SRCB), op("ADD", "R", "QB"))
+            vertex_x(2, XB2)
+            outside_s(2, sg)
+            I()
+            I(jc("BIT", sk, bit=0))        # the neighbour is outside too
+            L(ok)
+            I(call("SEGP" if sg else "SEGN"))
+            I(ra(LCNT), rb(DSTB), op("ADD", "QA", "QB"))
+            I()
+            I(setx(3))
+            I(ra(POOL), op("SUB", "QA", 16), w(0, 3))
+            I(ra(LCNT), op("ADD", "QA", 1), w(LCNT))
+            setx_from(XB1, 1)              # X1: the vertex again
+            L(sk)
+        I(li(0 if os.environ.get("GX_CLIPH_MUT") else 1), w(PPREV))   # (mutant: an outside vertex's bit as inside)
+        L(t("N"))
+        I(ra(LI), op("ADD", "QA", 1), w(LI), jmp(t("T")))
+        L(t("E"))
+        I(*ld(LCNT), w(LN), ret())
+
+    half(1)
+    half(0)
 
 
 L("HFAR")                              # ClipAgainstPlane returns 0
@@ -2710,7 +2970,7 @@ def halfx(sg):
     I(li(sg), w(SG))
     I(*ld(CUR), w(SRCB))
     I(ra(CUR), op("RSUB", "QA", LA + LB), w(DSTB))     # the other list
-    I(w(CUR), call("HALF"))
+    I(w(CUR), call("HALFP" if CLIPH and sg else "HALFN" if CLIPH else "HALF"))
 
 
 L("CLIP")
@@ -3168,9 +3428,17 @@ for c in range(3):
     nops(2)
     I(op("PASSX", "ACCX", sh=12), nh(), w(T + 3))
     I(op("RSUB", "R", 0))
-    I(op("SX11", "R"), w(LIGHT + LDIR + c, 1))
+    if RAREOP:
+        I(op("SHL", "R", 21))
+        I(op("SAR", "R", 21), w(LIGHT + LDIR + c, 1))
+    else:
+        I(op("SX11", "R"), w(LIGHT + LDIR + c, 1))
 scope(None)
-I(ra(T + 3), op("SX11", "QA"))
+if RAREOP:
+    I(ra(T + 3), op("SHL", "QA", 21))
+    I(op("SAR", "R", 21))
+else:
+    I(ra(T + 3), op("SX11", "QA"))
 I(op("RSUB", "R", 512, fl=True), w(DEN))
 I()
 I(jc("Z", "LV0"))
@@ -3205,6 +3473,21 @@ I(d1())
 
 if MS:
     xclear()
+    if CM:
+        # two words a clock (gpu3d_gxeng RF_W2, out PUSHH: PAIR): the position and the vector matrix beside each other.
+        # Port A reads the position word (through R to the first write, as COPY16), port B the vector word, which goes to
+        # the second write at the position word's address with POS -> VEC, POSST -> VECST (the engine's map)
+        scope("copy2")
+        L("CPYR")                      # X1 = POSST + 16 index, X2 = POS: POP, RESTORE
+        for k in range(15, -1, -1):
+            I(*ld(k, 1), rb(k + VECST - POSST, 1), w(k, 2), out("PUSHH"), nh())
+        I(dirty(1))                    # (a clock between the last word and the next command's first read)
+        I(d1())
+        L("CPYS")                      # X1 = POS, X2 = POSST + 16 index: PUSH, STORE
+        for k in range(15, -1, -1):
+            I(*ld(k, 1), rb(k + VEC - POS, 1), w(k, 2), out("PUSHH"), nh())
+        I(ret())
+        scope(None)
     # CLIPL: ClipMatrix[r][c] = sum_k Pos[r][k] Proj[k][c] >> 12: lane r (rows 8-11 = Pos row r, row 12 = Pos[r][3] << 16)
     # times MB = Proj[k][c], one column an 8-clock body (5 steps: rows 8-12), bits 12..43 of the 44-bit sums (lane 0:
     # the scalar accumulator). A loop of four bodies (few distinct words: the control store's dictionaries keep their
@@ -3254,10 +3537,12 @@ if __name__ == "__main__":
     lu += [f"    localparam logic [10:0] FF_A_SUBV = 11'h{P_.labels['SUBV'] if FF else 0:03X};"]
     # PU: the polygon unit's snooped words, the dispatcher's fast vertex entry and the trivial-reject planes
     lu += [f"    localparam logic [10:0] PU_A_{k} = 11'h{globals()[k]:03X};" for k in ("PMODE", "VNIP", "NCONS", "LSREUSE", "SLOT")]
+    # CM: the polygon unit's commit also snoops POOL (moved from the first clip group: the polygon was clipped)
+    lu += [f"    localparam logic [10:0] PU_A_POOL = 11'h{POOL:03X};", f"    localparam logic [10:0] PU_POOL0 = 11'h{grp(NSLOTGRP):03X};"]
     lu += [f"    localparam logic [10:0] PX_A_POSTEST = 11'h{POSTEST:03X};"]     # GX_PAR TEST: the test results' words
     # GX_PAR FU: the finish unit's snooped and read words, the key's word (T) and FinalZ's group word
     lu += [f"    localparam logic [10:0] FU_A_{k} = 11'h{globals()[k]:03X};"
-           for k in ("LA", "LN", "CS", "FATTR", "VP", "TEXPAL", "FACING", "TEXP", "TRT", "TRA", "T")]
+           for k in ("LA", "LN", "CS", "CSP", "FATTR", "VP", "TEXPAL", "FACING", "TEXP", "TRT", "TRA", "T")]
     lu += [f"    localparam int FU_G_{k} = {globals()['G_' + k]};" for k in ("P", "FZ")]
     lu += [f"    localparam logic [10:0] PU_A_SUBP = 11'h{P_.labels['SUBP'] if PU else 0:03X};",   # (the split's polygon jobs)
            f"    localparam logic [10:0] PU_A_SUBPC = 11'h{P_.labels['SUBPC'] if PU else 0:03X};",
@@ -3274,6 +3559,17 @@ if __name__ == "__main__":
                    [("B", f) for f in ("xs", "ys", "aop", "ma", "xsh", "out", "dv")],
                    [("A", f) for f in ("nx", "cond", "rbx", "wx", "xop", "xarg")] +
                    [("B", f) for f in ("fl", "imi", "mb", "acc")]]
+    # D5 (docs/geom-area-2.md): MS's image in three groups (a local search over field partitions, cost = M10K then
+    # index bits, scratch d5/search.py): tgt 247 x 40 (1 M10K), 500 x 40 and 460 x 39 (2 + 2), index ROM 2048 x 26
+    # (6): 12 M10K where the two groups took 14 (rs 4, 1024 x 79 8, 256 x 34 1, imt 1)
+    DICT_GROUPS3 = [[("A", f) for f in ("nx", "tgt", "wx")] + [("B", f) for f in ("ma", "out")],
+                    [("A", f) for f in ("cond", "rb", "rbx", "wa", "we", "xarg")] + [("B", f) for f in ("ys", "dv")],
+                    [("A", f) for f in ("ra", "rax", "xop")] + [("B", f) for f in ("xs", "aop", "fl", "imi", "mb", "acc", "xsh")]]
+    # PU_CM's image (the clip's two half-plane loops, the pair copies, no MAX / MIN / SX11) has groups of its own: a search
+    # over this image gives 122 x 20 (1 M10K), 505 x 60 (3), 503 x 39 (2) and an index ROM of 2048 x 25 (5): 12 with imt
+    DICT_GROUPS3C = [[("A", f) for f in ("rax", "rbx", "wx")] + [("B", f) for f in ("dv", "imi", "out")],
+                     [("A", f) for f in ("cond", "nx", "tgt", "wa", "we", "xarg", "xop")],
+                     [("A", f) for f in ("ra", "rb")] + [("B", f) for f in ("acc", "aop", "fl", "ma", "mb", "xs", "xsh", "ys")]]
     if PAR:
         # the package and the test bench's addresses are FF's: the entry points must match its image
         ffl = {}
@@ -3284,7 +3580,7 @@ if __name__ == "__main__":
             assert P_.labels[k_] == ffl[k_], f"PAR image: {k_} at {P_.labels[k_]:#x}, FF's at {ffl[k_]:#x}"
     else:
         isa.gen_pkg(os.path.join(root, "rtl/gpu3d/gpu3d_gxu_pkg.sv"), lu)
-    us = f"_up{PAR}" + ("m" if MS else "") if PAR else "_uf" if FF else "_uw" if VFIN == 2 else "_uv" if VFIN else "_ul" if LUNIT else "_us" if USORT else ""
+    us = f"_up{PAR}" + ("m" if MS else "") + ("c" if CM else "") if PAR else "_uf" if FF else "_uw" if VFIN == 2 else "_uv" if VFIN else "_ul" if LUNIT else "_us" if USORT else ""
     n, pads = P_.emit(os.path.join(root, f"rtl/gpu3d/gpu3d_gxrom{us}.sv"), depth=int(os.environ.get("GX_DEPTH", 2048)),
                       module=f"gpu3d_gxrom{us}",
                       # FF: also as an index ROM plus dictionaries (gpu3d_gxrom_ufd, docs/space-gxdict.md) with
@@ -3296,7 +3592,7 @@ if __name__ == "__main__":
                       # the fields in two dictionaries by how often they vary together, not by slice
                       # (docs/geom-area-2.md): 1022 x 80 and 248 x 35 (8 + 1 M10K, 18 index bits) where
                       # A and B were 961 x 80 and 312 x 35 (8 + 2, 19)
-                      dict_groups=DICT_GROUPS if FF else None,
+                      dict_groups=(DICT_GROUPS3C if CM else DICT_GROUPS3 if MS else DICT_GROUPS) if FF else None,
                       index_shifts=PAR >= 2)
     os.makedirs(os.path.join(root, "build/geom"), exist_ok=True)
     with open(os.path.join(root, f"build/geom/ucode{us}.labels"), "w") as f:
@@ -3322,6 +3618,8 @@ if __name__ == "__main__":
         for n_ in range(1, PAR_MAX + 1):
             subprocess.run([sys.executable, __file__], env=dict(os.environ, GX_USORT="1", GX_LUNIT="1", GX_VFIN="2",
                                                                 GX_FF="1", GX_PAR=str(n_)), check=True)
-        # and MS's image (gpu3d_gxrom_up<PAR_MAX>m)
+        # and MS's image (gpu3d_gxrom_up<PAR_MAX>m), then CM's (gpu3d_gxrom_up<PAR_MAX>mc)
         subprocess.run([sys.executable, __file__], env=dict(os.environ, GX_USORT="1", GX_LUNIT="1", GX_VFIN="2",
                                                             GX_FF="1", GX_PAR=str(PAR_MAX), GX_MS="1"), check=True)
+        subprocess.run([sys.executable, __file__], env=dict(os.environ, GX_USORT="1", GX_LUNIT="1", GX_VFIN="2",
+                                                            GX_FF="1", GX_PAR=str(PAR_MAX), GX_MS="1", GX_CM="1"), check=True)

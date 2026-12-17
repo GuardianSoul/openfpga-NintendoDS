@@ -15,7 +15,7 @@ for p,pin in [('rtl/pocket/core_top_ds.sv','.GX_CULL_MLAB(GX_CULL_MLAB), '),('rt
  n=(R/p).read_text().replace("\n  , parameter bit GX_CULL_MLAB = 1'b0 // fixed-port XYW cache experiment",'').replace(pin,'');assert n==old(p),p
 # Actual compiled vendor hierarchy: nine logical replicas,20/12 native slices.
 vvp=(B/'native/positive/model.vvp').read_text();logical=len(re.findall(r'\.scope module, "u_mem" "native_mlab32"',vvp));native=len(re.findall(r'\.scope module, "u_native" "altdpram"',vvp));assert logical==9 and native==18,(logical,native)
-Q=Path('build/tools/quartus-lite/25.1/quartus');xml=Q/'libraries/megafunctions/xml_info/altdpram_info.xml';params={e.attrib['NAME'].lower():e.attrib for e in ET.parse(xml).findall('.//PARAMETER')};ports={e.attrib['NAME']:e.attrib for e in ET.parse(xml).findall('.//PORT')};mem=re.search(r'(?ms)^module gpu3d_gxcull_mlab32\b.*?^endmodule',s)[0]
+Q=Path('/home/user/altera/25.1std/quartus');xml=Q/'libraries/megafunctions/xml_info/altdpram_info.xml';params={e.attrib['NAME'].lower():e.attrib for e in ET.parse(xml).findall('.//PARAMETER')};ports={e.attrib['NAME']:e.attrib for e in ET.parse(xml).findall('.//PORT')};mem=re.search(r'(?ms)^module gpu3d_gxcull_mlab32\b.*?^endmodule',s)[0]
 actual_params=re.findall(r'\.(\w+)\s*\(',mem.split('altdpram #(',1)[1].split(')u_native',1)[0]);actual_ports=re.findall(r'\.(\w+)\s*\(',mem.split(')u_native(',1)[1]);assert set(actual_params)<=set(params);assert set(actual_ports)<=set(ports)
 assert set(actual_ports)=={'inclock','inclocken','wren','data','wraddress','rdaddress','q'},'unused native mode port connected'
 rules=Q/'libraries/megafunctions/xml_info/altdpram_rules.xml'

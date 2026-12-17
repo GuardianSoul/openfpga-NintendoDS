@@ -40,6 +40,7 @@ module arm9_core import arm_pkg::*; #(
   output logic [31:0] i_addr_r,         // ITCM match compares both before the late redirect select, i_rdr)
   output logic        i_rdr,
   input  logic [31:0] i_rdata,
+  input  logic [31:2] i_fa,             // arm9_mem's f_addr: i_addr registered, the fetch answered this cycle (f1_pc's bits)
   output logic        i_hsel,           // f1_pc[1]: the answer's halfword arm9_mem returns on i_rhw
   input  logic [15:0] i_rhw,            // i_rdata's halfword by i_hsel, with arm9_mem's way select last (#2566)
   input  logic [4:0]  i_rcls,
@@ -196,7 +197,18 @@ module arm9_core import arm_pkg::*; #(
   logic [31:0] fpc;
   logic        fth;
   logic        f1_v, f1_th, f1_ep;     // request sent last cycle
+  // f1_pc: the PC of the fetch sent last cycle. Its bits 31:2 are arm9_mem's f_addr (i_fa), which registers i_addr =
+  // {f_pc[31:2], 2'b00} every clock, the register this core kept for them (f1_pc <= f_pc outside reset) gone. The two
+  // differ only in reset and its first clock after, where f1_pc held its value: then f1_v is 0 (reset clears it), so
+  // no answer, rewind or push reads it, and q_hpc's load of it in that clock (q_n 0) is reloaded in the next before
+  // a queue entry exists. Bits 1:0 stay here (the Thumb halfword)
+  logic [1:0]  f1_pcl;
   logic [31:0] f1_pc;
+`ifdef ARM9_F1PC_MUT
+  assign f1_pc = {i_addr[31:2], f1_pcl};   // (mutant: this clock's fetch address, not last clock's)
+`else
+  assign f1_pc = {i_fa, f1_pcl};
+`endif
   logic        ep;                     // redirect epoch: answers of older requests are dropped
   logic        i_one;                  // after a refused fetch: one at a time until one is taken
   logic [1:0]  q_n;                    // queue entries
@@ -259,7 +271,7 @@ module arm9_core import arm_pkg::*; #(
   logic [4:0]  a_cls;
   // the halfword from arm9_mem (i_rhw: selected by f1_pc[1] before the way, RC12c-ns #2566 I-tag -> way -> i_rdata
   // -> a_hw -> u_thumb -> q_w -0.506 ns); the same function as f1_pc[1] ? i_rdata[31:16] : i_rdata[15:0]
-  assign i_hsel = f1_pc[1];
+  assign i_hsel = f1_pcl[1];
   assign a_hw = i_rhw;
   // synthesis translate_off
   always_ff @(posedge clk)
@@ -420,6 +432,27 @@ module arm9_core import arm_pkg::*; #(
       rl_after[k] = rl_list[k] && (rl_first || rl_r < 4'(k));
   wire rl_last = rl_after == 16'h0;
   wire rl_pc_only = rl_r == 4'd15;
+  // fwb_q: the block transfer's ARMv5 base-writeback test (W set, the base in the list, and either the base alone or a
+  // register above it), registered from the head's word every clock. Both decodes read it only at ustep 1..3: D has then
+  // held the same head since the clock before (the head pops at the last uop; ustep moves only with d_go or a flush,
+  // which clears it), so fwb_q is the current word's test (checked below). This takes the variable shift (rl_list >> rn)
+  // off q_hw[0] -> rl_list -> fwb -> pop / oh_c / rl_r / q_pa (#3982, #3985, #3987: -0.25..-0.46 ns).
+  wire [3:0] fwb_rn = c_ins[19:16];
+  wire fwb_now = c_ins[21] && rl_list[fwb_rn] && ((rl_list == (16'h1 << fwb_rn)) || ((rl_list >> fwb_rn) > 16'h1));
+  logic fwb_q;
+  always_ff @(posedge clk)
+`ifdef ARM9_FWB_MUT
+    fwb_q <= 1'b0;                     // (mutant: the writeback test never set)
+`else
+    fwb_q <= fwb_now;
+`endif
+`ifndef SYNTHESIS
+`ifndef ARM9_FWB_MUT
+  always_ff @(posedge clk)
+    if (!rst && c_cls == C_BLK && ustep != 2'd0 && fwb_q !== fwb_now)
+      $error("arm9_core: the registered block writeback test (%b) differs from the head's (%b), pc %h", fwb_q, fwb_now, h_pc);
+`endif
+`endif
   logic [3:0]  nrl_r;
   assign nrl_r = ((rl_first && rl_list == 16'h0) || (!rl_first && rl_pc_only))
                  ? 4'd15 : lowest16(rl_after);
@@ -757,7 +790,7 @@ module arm9_core import arm_pkg::*; #(
         bmode = ubank ? M_USR : mode;
         bcl = ubank ? 3'd0 : mcl;
         base_in = rl0[rn];
-        fwb = ins[21] && base_in && ((rl0 == (16'h1 << rn)) || ((rl0 >> rn) > 16'h1));
+        fwb = fwb_q;                   // (read at ustep 1..3 only: fwb_q above)
         if (ustep == 2'd0) begin
           u.b_imm = 1'b1;
           u.imm = {25'h0, cnt, 2'b00};
@@ -974,7 +1007,7 @@ module arm9_core import arm_pkg::*; #(
     i = c_ins; rl0 = i[15:0]; rn = i[19:16];
     wb = !i[24] || i[21];
     lastx = rl_last;
-    fwb = i[21] && rl0[rn] && ((rl0 == (16'h1 << rn)) || ((rl0 >> rn) > 16'h1));
+    fwb = fwb_q;                       // (read at ustep 1..3 only)
     mf = 1'b0;
     case (c_cls)
       C_DP:   mf = i[4] && !i[25] && ustep == 2'd0;
@@ -1434,6 +1467,32 @@ module arm9_core import arm_pkg::*; #(
                                  (bit_index == 31 && keep_rrx));
     end
   endgenerate
+  // e_shc's rotate amount from the head's word and class as well, not through the decode's sh_type / sh_amt muxes
+  // (#3967 13asR / #3968 9asR: q_cls -> the decode -> sh_amt -> shctl -> e_shc.rot, -0.158 / -0.354 ns; in #3918 the
+  // chip's worst path at +0.044). The decode sets a shift only as: a register shift (sh_reg: the forwarded or saved
+  // amount and type, as d_amt / d_sh_type), a rotated immediate (C_DP or C_MSR with I: ROR by 2 x ins[11:8]), or an
+  // immediate shift (shift_immediate: type ins[6:5], amount ins[11:7], #0 meaning #32 for LSR / ASR and RRX for ROR);
+  // anything else, an injected exception's uop included, is LSL #0 (rot 0). shctl's rot for those, case by case
+  wire         rotated_imm = ((c_cls == C_DP || c_cls == C_MSR) && c_ins[25]) && !(h_ab || take_fiq || take_irq);
+  shc_t        reg_shc;
+  assign reg_shc = shctl(reg_shift_type, reg_shift_amount);
+  wire  [4:0]  imm_rot = immediate_type == 2'd0 ? left_rotate_amount(immediate_amount) :
+                         immediate_amount != 5'd0 ? immediate_amount : {4'd0, &immediate_type};
+  logic [4:0]  d_rot;
+`ifdef ARM9_DROT_MUT
+  assign d_rot = shift_by_register ? reg_shc.rot : rotated_imm ? {1'b0, c_ins[11:8]} :      // (mutant: the rotation not doubled)
+                 shift_immediate ? imm_rot : 5'd0;
+`else
+  assign d_rot = shift_by_register ? reg_shc.rot : rotated_imm ? {c_ins[11:8], 1'b0} :
+                 shift_immediate ? imm_rot : 5'd0;
+`endif
+`ifndef SYNTHESIS
+  shc_t        rot_ref;
+  assign rot_ref = shctl(d_sh_type, d_amt);
+  always_ff @(posedge clk)
+    if (!rst && h_v && d_rot !== rot_ref.rot)
+      $error("arm9_core: the rotate amount %0d, the decode's %0d (pc %h, cls %0d)", d_rot, rot_ref.rot, h_pc, c_cls);
+`endif
 `ifndef SYNTHESIS
   shc_t        fasr_ref;
   assign fasr_ref = shctl(u.sh_type, u.sh_amt);
@@ -2119,7 +2178,7 @@ module arm9_core import arm_pkg::*; #(
 
       // ---- F / F2
       f1_v  <= fetch_en;
-      f1_pc <= f_pc;
+      f1_pcl <= f_pc[1:0];
       f1_th <= f_th;
       f1_ep <= flush ? !ep : ep;
       if (flush || f_rew) ep <= !ep;
@@ -2199,6 +2258,7 @@ module arm9_core import arm_pkg::*; #(
         a_imm <= u.b_imm && u.sh_type == SH_LSL && !u.sh_reg && u.sh_amt == 8'd0;
         e_shc <= shctl(d_sh_type, d_amt);
         e_shc.keep <= d_keep;
+        e_shc.rot <= d_rot;
         if (!u.sh_reg) e_shc.fasr <= e_fasr_n;
         e_shn <= u.sh_type == SH_LSL && !u.sh_reg && u.sh_amt == 8'd0;
         if (!d_go) eu.valid <= 1'b0;

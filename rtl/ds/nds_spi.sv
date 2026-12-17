@@ -20,7 +20,9 @@
 // pwr_off), 1 battery (0 = good, read-only), 2 amplifier (1 bit), 3 volume
 // (2 bits), 4 backlight (0x40 | 4 bits), 5-7 read 0.
 //
-// Firmware flash (device 1), 256 KiB read from a copy in external memory:
+// Firmware flash (device 1), 256 KiB read from a copy in external memory (fw_half: a 128 KiB firmware.bin, the
+// DS-mode flash of a DSi or 3DS, mirrored across the 256 KiB as there: address bit 17 ignored, so fixed DS offsets
+// such as the user settings at 0x3FE00 and the WiFi settings at 0x3FA00 read the image's 0x1FE00 and 0x1FA00):
 // READ 03h (3 address bytes, then data), FAST READ 0Bh (3 address bytes, one
 // dummy byte, then data; GBATEK, melonDS does not implement it), RDSR 05h,
 // WREN 06h / WRDI 04h (status bit 1), RDID 9Fh (20h 40h 12h, then 0).
@@ -36,11 +38,14 @@
 // bit 3, clears the low 4 bits); the next two bytes return the 12-bit result
 // (bits 11:5, then 4:0 << 3), later bytes 0. Channel 1 is Y, 5 is X, 6 the
 // microphone (silent: 800h), the others FFFh. Pen up reads X 0 and Y FFFh;
-// pen down gives raw = t * 16 + 8 from the cursor pixel tx/ty, and the boot
-// program writes the matching calibration into the user settings' copy, in
-// place of the firmware's (sw/boot/boot7.s, docs/ds-rules.md). The result is
-// taken at each answer byte: a cursor moving between a sample's two bytes
-// shows at most in one sample's low bits.
+// pen down gives raw = ((t * k) >> 8) + o clamped to 0..4095, t the cursor pixel
+// tx/ty taken at the control byte, k (unsigned 6.8, below 64 adc steps a pixel)
+// and o (signed, 14 bits) that axis's calibration: the boot program inverts the
+// loaded firmware's own calibration points (sw/boot/boot7.s tscal), so a game
+// converting with them, from the RAM copy or the flash, gets the cursor's pixel
+// (ds-rules R119). Reset: k 16.0, o 8 (raw = t * 16 + 8). The product is shifted
+// in over 8 clocks after the control byte, long before its first answer byte
+// (64 DS clocks at least).
 module nds_spi (
     input  logic        clk,
     input  logic        rst,
@@ -55,12 +60,15 @@ module nds_spi (
     // firmware image
     output wire         fw_req,
     output wire  [17:2] fw_addr,
+    input  logic        fw_half,    // the firmware image is 128 KiB: mirrored (static from before the core runs)
     input  logic        fw_ack,
     input  logic [31:0] fw_rdata,
     // touchscreen
     input  logic        pen,
     input  logic [7:0]  tx,
     input  logic [7:0]  ty,
+    input  logic [13:0] kx, ky,         // calibration scale per axis, unsigned 6.8 (nds_io 0xF08)
+    input  logic [13:0] ox, oy,         // calibration offset per axis, signed (nds_io 0xF0C)
     output logic        pen_down
 );
     // ---- SPICNT
@@ -82,7 +90,18 @@ module nds_spi (
 
     // ---- firmware flash
     logic        f_wel, f_wait;
-    logic [7:0]  f_cmd;
+    // the flash command only as the class it is tested for (taken at the byte): 0 any other, 1 03, 2 0B, 3 05, 4 0A, 5 9F
+    logic [2:0]  f_cmd;
+    function automatic logic [2:0] fcls(input logic [7:0] v);
+        case (v)
+`ifdef SPI_FCLS_MUT
+            8'h03: fcls = 3'd1; 8'h0B: fcls = 3'd1;                  // (mutant: FAST READ taken as READ)
+`else
+            8'h03: fcls = 3'd1; 8'h0B: fcls = 3'd2;
+`endif
+            8'h05: fcls = 3'd3; 8'h0A: fcls = 3'd4; 8'h9F: fcls = 3'd5; default: fcls = 3'd0;
+        endcase
+    endfunction
     logic [2:0]  f_pos;
     // chip select held: a command byte sets f_pos to 1 (it saturates at 7, never wraps) and every release clears
     // both, so it is f_pos != 0, a view
@@ -96,10 +115,16 @@ module nds_spi (
     logic [18:0] f_ra1;
     nds_dsp_add #(.W(18)) u_ra1 (.clk, .a(f_ra), .b(18'd1), .s(f_ra1));
     assign fw_req  = f_wait;
-    assign fw_addr = f_ra[17:2];
+`ifdef SPI_FOLD_MUT
+    assign fw_addr = {1'b0, f_ra[16:2]};                       // (mutant: folded whatever the image's size)
+`elsif SPI_NOFOLD_MUT
+    assign fw_addr = f_ra[17:2];                               // (mutant: never folded, as before)
+`else
+    assign fw_addr = {f_ra[17] && !fw_half, f_ra[16:2]};
+`endif
 
     wire        f_go    = go && n_dev == 2'd1;
-    wire        f_rdc   = f_cmd == 8'h03 || f_cmd == 8'h0B;
+    wire        f_rdc   = f_cmd == 3'd1 || f_cmd == 3'd2;
     wire [17:0] f_na    = {f_ra[9:0], v};
     wire        f_take  = f_wait && fw_ack;
     logic [7:0] f_byte;
@@ -129,7 +154,30 @@ module nds_spi (
     // ---- touchscreen
     logic [1:0]  t_pos;         // saturates at 3
     logic [3:0]  t_ctl;         // channel, 8-bit mode
-    wire  [11:0] t_raw = {t_ctl[3] ? tx : ty, 4'h8};    // channels 5 (X), 1 (Y)
+    // the conversion: at a control byte, its axis and pixel; t * k shifted in LSB first, a bit a
+    // clock (p = floor((p + bit * k) / 2) eight times is floor(t * k / 256), p < k throughout),
+    // then + o and the clamp, combinational at the answer bytes (k and o held in nds_io)
+    logic [8:0]  tc_m;              // the pixel's bits still to add, above them a marker: 1 = done
+    logic        tc_x;
+    logic [13:0] tc_p;
+    wire         tc_go  = go && n_dev == 2'd2 && v[7];
+    wire  [13:0] tc_k   = tc_x ? kx : ky;
+    wire  [13:0] tc_o   = tc_x ? ox : oy;
+`ifdef SPI_TC_MUT
+    wire  [14:0] tc_s   = {1'b0, tc_p} + (tc_m[7] ? {1'b0, tc_k} : 15'd0);    // (mutant: the pixel's bits MSB first)
+`else
+    wire  [14:0] tc_s   = {1'b0, tc_p} + (tc_m[0] ? {1'b0, tc_k} : 15'd0);
+`endif
+    wire  [15:0] tc_sum = {2'b0, tc_p} + {{2{tc_o[13]}}, tc_o};
+    always_ff @(posedge clk) begin
+        if (rst) begin tc_x <= 1'b0; tc_p <= '0; tc_m <= 9'd1; end
+        else if (tc_go) begin
+            tc_x <= v[6:4] == 3'd5; tc_m <= {1'b1, v[6:4] == 3'd5 ? tx : ty}; tc_p <= '0;
+        end else if (tc_m != 9'd1) begin
+            tc_p <= tc_s[14:1]; tc_m <= {1'b0, tc_m[8:1]};
+        end
+    end
+    wire  [11:0] t_raw = tc_sum[15] ? 12'h000 : tc_sum[14:12] != 3'd0 ? 12'hFFF : tc_sum[11:0];    // channels 5 (X), 1 (Y)
     logic [11:0] t_res;
     always_comb begin
         case (t_ctl[3:1])
@@ -202,19 +250,19 @@ module nds_spi (
             // firmware flash: commands
             if (f_go) begin
                 if (!f_hold) begin
-                    f_cmd <= v; f_pos <= 3'd1; sd <= 8'h00;
+                    f_cmd <= fcls(v); f_pos <= 3'd1; sd <= 8'h00;
                     if (v == 8'h04) f_wel <= 1'b0;
                     if (v == 8'h06) f_wel <= 1'b1;
                 end else begin
                     if (f_pos != 3'd7) f_pos <= f_pos + 3'd1;
                     case (f_cmd)
-                        8'h03, 8'h0B:
+                        3'd1, 3'd2:
                             if (f_pos <= 3'd3) begin f_ra <= f_na; sd <= 8'h00; end
-                            else if (f_cmd[3] && f_pos == 3'd4) sd <= 8'h00;
+                            else if (f_cmd == 3'd2 && f_pos == 3'd4) sd <= 8'h00;
                             else f_wait <= 1'b1;
-                        8'h05: sd <= {6'd0, f_wel, 1'b0};
-                        8'h0A: sd <= f_pos <= 3'd3 ? 8'h00 : v;
-                        8'h9F: sd <= f_pos == 3'd1 ? 8'h20 : f_pos == 3'd2 ? 8'h40 :
+                        3'd3: sd <= {6'd0, f_wel, 1'b0};
+                        3'd4: sd <= f_pos <= 3'd3 ? 8'h00 : v;
+                        3'd5: sd <= f_pos == 3'd1 ? 8'h20 : f_pos == 3'd2 ? 8'h40 :
                                      f_pos == 3'd3 ? 8'h12 : 8'h00;
                         default: begin f_pos <= f_pos; sd <= 8'hFF; end
                     endcase

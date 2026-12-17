@@ -10,7 +10,9 @@ the way openfpga-PlayStation's scripts/package_release.py does for the PlayStati
   public metadata and info text;
 - the boot ROM moves to Assets/nds/GuardianSoul.NintendoDS/;
 - the platform, its image, the core icon, the GPL-3 text and every licence
-  the bitstream needs go in.
+  the bitstream needs go in;
+- Cores/GuardianSoul.NintendoDS/updaters.json declares the AI tools used
+  (Analogue's "declare_ai" list).
 
 It refuses a build whose result.txt doesn't say timing PASS, a diagnostics
 core, a missing save or boot ROM slot, or any workspace name left in the
@@ -30,6 +32,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from about import ABOUT  # noqa: E402
 import pocket_image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,21 +50,13 @@ LICENSES = (                               # (source, name in the core's license
     (ROOT/'rtl/serv/LICENSE', 'SERV-LICENSE.txt'),
     (ROOT/'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES.md'),
 )
-# One line per paragraph: the Pocket wraps info.txt itself.
-INFO = """Nintendo DS core for Analogue Pocket by {author}.
-
-You need your own DS BIOS and firmware (bios9.bin, bios7.bin and firmware.bin in Assets/nds/common) and your own .nds games, in the same folder. Games start directly, without the DS menu.
-
-Saves go to Saves/nds/common when you quit through the Pocket menu, so quit before turning the Pocket off.
-
-Select + L or R changes the screen layout. Select + A, B, X or Y turns touch mode on or off; in touch mode the D-Pad moves the cursor and A touches. Core Settings change this.
-
-Setup, controls and source: {repo}. The core is GPL-3.0-or-later; see the licenses folder.
-"""
 PLATFORM_JSON = {'platform': {'category': 'Handheld', 'name': 'Nintendo DS', 'year': 2004, 'manufacturer': 'Nintendo'}}
 # workspace author names (none left in the public tree) and private paths
 PRIVATE = re.compile('|'.join([*(re.escape(c.split('.')[0]) for c in SOURCE_CORES if not c.startswith(AUTHOR)),
                                r'/(?:home|run/media|tmp)/']), re.I)
+
+
+AI_TOOLS = ['Claude', 'Codex']     # the agents that wrote this core (AGENTS.md); README states the same
 
 
 def main():
@@ -104,7 +99,9 @@ def main():
         description='A Nintendo DS core for the Analogue Pocket', author=AUTHOR, url=REPO,
         version=args.version, date_release=args.date)
     write('core.json', meta)
-    (core/'info.txt').write_text(INFO.format(author=AUTHOR, repo=REPO))
+    # Analogue's AI-use declaration: Cores/<core id>/updaters.json lists the AI tools the core was made with
+    write('updaters.json', {'declare_ai': AI_TOOLS})
+    (core/'info.txt').write_text(ABOUT.format(author=AUTHOR, repo=REPO))
 
     shutil.copyfile(ROOT/'LICENSE', core/'LICENSE.txt')
     notices = core/'licenses'; shutil.rmtree(notices, ignore_errors=True); notices.mkdir()
@@ -118,7 +115,8 @@ def main():
     assets = sd/'Assets'/PLATFORM/'common'; assets.mkdir(parents=True)
     (assets/'PLACE-BIOS-AND-GAMES-HERE.txt').write_text(
         'Place your own DS BIOS and firmware dumps here: bios9.bin (4,096 bytes), bios7.bin (16,384 bytes) '
-        'and firmware.bin (262,144 bytes on a DS or DS Lite). Put your .nds games here too.\n'
+        'and firmware.bin (262,144 bytes on a DS or DS Lite, or 131,072 bytes dumped from a DSi or 3DS). '
+        'Put your .nds games here too.\n'
         'No BIOS, firmware or game is included.\n')
 
     for path in sorted(sd.rglob('*')):     # binaries too: the bitstream and boot ROM carry strings

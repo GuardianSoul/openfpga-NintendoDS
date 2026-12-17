@@ -16,8 +16,8 @@
 //               high), data + WE low for WP clocks, WE high (address and data
 //               held); the bus is released after the last half
 module nds_sram #(
-    parameter int RA = 3,           // clocks from a half's address to its sample
-    parameter int WP = 3            // clocks WE# is low
+    parameter int RA = 4,           // clocks from a half's address to its sample
+    parameter int WP = 4            // clocks WE# is low
 ) (
     input  logic        clk,
     input  logic        rst,

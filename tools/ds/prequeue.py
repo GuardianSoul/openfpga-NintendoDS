@@ -43,7 +43,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-QUARTUS = Path(os.environ.get('QUARTUS_BIN', Path.cwd() / 'build/tools/quartus-lite/25.1/quartus/bin'))
+QUARTUS = Path(os.environ.get('QUARTUS_BIN', '/home/user/altera/25.1std/quartus/bin'))
 TOOLS = Path(os.environ.get('TOOLS', Path.cwd() / 'build/tools/oss-cad-suite/bin'))
 QUEUE = ROOT / 'tools/jenkins/queue-nds-fit.sh'
 # scripts/build_ds.sh's DS_PREQUEUE stop (kept equal to the copy there), for sources from before it

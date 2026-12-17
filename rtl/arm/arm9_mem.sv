@@ -59,6 +59,7 @@ module arm9_mem import arm_pkg::*; #(
   input  logic [31:0] i_addr_r,
   input  logic        i_rdr,
   output logic [31:0] i_rdata,
+  output logic [31:2] i_fa,             // f_addr (i_addr registered): arm9_core's F2 PC (its f1_pc bits 31:2)
   input  logic        i_hsel,           // the core's f1_pc[1]: which halfword of the answer i_rhw carries
   output logic [15:0] i_rhw,            // the answer's halfword (i_rdata's, by i_hsel), the way select last (#2566)
   output logic [4:0]  i_rcls,
@@ -534,6 +535,7 @@ module arm9_mem import arm_pkg::*; #(
   // ---------------------------------------------------------------- F2: fetch answer
   logic        f_req, f_priv;
   logic [31:0] f_addr;
+  assign i_fa = f_addr[31:2];
   logic        f_cach;                      // the fetch is cacheable
   logic        f_ic;                        // registered with f_addr: MPU and I-cache on, main RAM (from i_addr; a c1 write
                                             // in WB this cycle is forwarded). #2398: ctrl[12] -> i_rdata -> q_cls, -0.221 ns
@@ -690,6 +692,12 @@ module arm9_mem import arm_pkg::*; #(
   logic [15:0] w_cpop;
 
   logic        wd_itcm, wd_dtcm, wd_cach, wd_buf, wd_hit, wd_abort;
+  // The TCM region matches, computed once from w_ra (w_addr's copy for the read data's selects: rel15-ram #2732 7asR
+  // w_ra -> rd_itcm -> d_sel_h -> d_rdata_f -> e_bw / w_wd -0.941 ns) for both the request's decisions (wd_itcm /
+  // wd_dtcm) and the read data's selects (rd_itcm / rd_dtcm). Both are latched from d_addr every clock, so w_ra's bits
+  // 31:12 are w_addr's (checked above): the w_addr copy of the two 20-bit compares was the same function
+  wire         tm_i = itcm_en && ((w_ra[31:12] & itcm_mask) == 20'h0) && (w_we || !itcm_ld);
+  wire         tm_d = dtcm_en && ((w_ra[31:12] & dtcm_mask) == dtcm_base) && (w_we || !dtcm_ld);
   // the D ways' short tag hits (valid, bits 21:DSB+5): the read data's select and, under DTRIM, the full hit
   logic [WAYS-1:0] hsv;
   always_comb for (int w = 0; w < WAYS; w++)
@@ -724,8 +732,8 @@ module arm9_mem import arm_pkg::*; #(
     logic found;
     found = w_addr[31:22] == 10'h008;
     wd_abort = 1'b0;   // pocket-now: no MPU data aborts (known difference)
-    wd_itcm  = itcm_en && ((w_addr[31:12] & itcm_mask) == 20'h0) && (w_we || !itcm_ld);
-    wd_dtcm  = !wd_itcm && dtcm_en && ((w_addr[31:12] & dtcm_mask) == dtcm_base) && (w_we || !dtcm_ld);
+    wd_itcm  = tm_i;
+    wd_dtcm  = !tm_i && tm_d;
     wd_cach  = mpu_en && dc_en && found && |(w_region & dcb);
     wd_buf   = found && |(w_region & wbb);
     wd_hit = 1'b0; wd_way = '0;
@@ -886,9 +894,13 @@ module arm9_mem import arm_pkg::*; #(
   // below, which is done on both candidates: nds-fit #127's worst path).
   logic [31:0] d_rdata_h;                   // the cache-hit candidate
   wire         rb_hit = rbuf_v && rbuf_a[31:2] == w_ra;           // the uncached read buffer has this word
-  // the TCM matches again, from w_ra, for the read data's select (wd_itcm / wd_dtcm still decide everything else)
-  wire         rd_itcm = itcm_en && ((w_ra[31:12] & itcm_mask) == 20'h0) && (w_we || !itcm_ld);
-  wire         rd_dtcm_r = dtcm_en && ((w_ra[31:12] & dtcm_mask) == dtcm_base) && (w_we || !dtcm_ld);
+  // the read data's TCM selects: the shared matches (tm_i / tm_d, above)
+  wire         rd_itcm = tm_i;
+`ifdef ARM9_TCM1_MUT
+  wire         rd_dtcm_r = tm_d && !w_ra[2];   // (mutant: a DTCM read of an even word misses the DTCM select)
+`else
+  wire         rd_dtcm_r = tm_d;
+`endif
   wire         rd_dtcm = !rd_itcm && rd_dtcm_r;
   logic        d_sel_h;                     // ... is the answer
   logic        d_hs;                        // a way's short tag hits (below)
@@ -929,7 +941,7 @@ module arm9_mem import arm_pkg::*; #(
 
   // Form the ordinary ready results before selecting the MPU cache policy.
   wire d_port_free = !(busy_d || dp_v || col_d);
-  wire d_hum_hit = HUM && st == S_FILL && dp_kind == DK_FILL &&
+  wire d_hum_hit = HUM && st == S_FILL &&
                    w_addr[DSB+4:5] != dp_a[DSB+4:5];
   wire d_cached_ready = w_we ? d_port_free && (!wb_full || (wd_hit && wd_buf))
                              : wd_hit && (d_port_free || d_hum_hit);
@@ -1077,7 +1089,7 @@ module arm9_mem import arm_pkg::*; #(
   // out; for main RAM with the answer, a clock before dp_v clears. Too early only costs another replay.
   assign d_wait = (dp_v || busy_d) && !(EARLYD && st == S_FILL && k == 3'd7 && dp_kind == DK_FILL) &&
                   !(ERD && st == S_FILL && dp_kind == DK_FILL && (k != 3'd0 || b_ack) &&
-                    {2'b0, 3'(dp_a[4:2] - fsd_f)} + 5'd2 <= {2'b0, k} + ERL) &&
+                    (CWF ? 5'd0 : {2'b0, dp_a[4:2]}) + 5'd2 <= {2'b0, k} + ERL) &&   // (CWF: fsd_f is dp_a[4:2])
                   !(EARLYD && st == S_RD1 && (dp_a[27:24] != 4'h2 || b_ack));
 
   // Select the ITCM address directly from the two fetch candidates and
@@ -1139,8 +1151,8 @@ module arm9_mem import arm_pkg::*; #(
   localparam int IVW = DSB > ISB ? DSB : ISB;
   logic [IVW-1:0] inv_n;                    // the set S_INV clears (cleared on entry, read only there, ends at the last set)
   // the D set the machine works on: the line's, or a set/way operand's
-  wire logic [DSB-1:0] dset = (dp_kind == DK_LINE && cmo_op[2:0] == 3'd2) ? sw_dset(dp_a, swa_d)
-                                                                          : dp_a[DSB+4:5];
+  wire logic [DSB-1:0] dset = dp_kind == DK_LINE ? (cmo_op[2:0] == 3'd2 ? sw_dset(cmo_val, swa_d) : cmo_val[DSB+4:5])
+                                                 : dp_a[DSB+4:5];
   // MEM1: the dirty bit per set and way, in one M10K (a lane a way; as flops they were 512 registers, a 256:1 read mux and
   // the write decode, and Quartus makes no RAM of a 256-deep array read without a clock). It reads with the tag row, at
   // dt_aa, for dt_aq's clock; a write in the read's clock is taken from a register for the ways it writes, and the
@@ -1237,7 +1249,7 @@ module arm9_mem import arm_pkg::*; #(
     case (st)
       S_TAG, S_EVRD, S_EVRD2, S_EVWR, S_FILL, S_TAGW: begin
         busy_d = 1'b1;
-        dc_aa = {dset, st == S_FILL ? 3'(k + fsd) : k};
+        dc_aa = {dset, st == S_FILL ? 3'(k + fsd_f) : k};   // (S_FILL: a DK_FILL op, checked below)
         dt_aa = dset;
         for (int w = 0; w < WAYS; w++) dc_we[w] = 4'h0;
         dt_we = '0;
@@ -1264,7 +1276,7 @@ module arm9_mem import arm_pkg::*; #(
         busy_i = !(pf_run && st != S_ITAGW);
         if (iline) busy_d = 1'b1;
         ic_aa = {ia[ISB+4:5], 3'(k + fsi)};
-        it_aa = !iline ? ia[ISB+4:5] : (cmo_op[2:0] == 3'd2) ? sw_iset(dp_a, swa_i) : dp_a[ISB+4:5];
+        it_aa = !iline ? ia[ISB+4:5] : (cmo_op[2:0] == 3'd2) ? sw_iset(cmo_val, swa_i) : cmo_val[ISB+4:5];
         if (st == S_IFILL && b_ack) ic_we[vway[IWB-1:0]] = 1'b1;
         if (st == S_ITAGW) begin
           if (iline) begin
@@ -1306,8 +1318,8 @@ module arm9_mem import arm_pkg::*; #(
       S_RD1:    begin b_addr = {dp_a[31:2], 2'b00}; end
       S_IRD1:   begin b_addr = {ip_a[31:2], 2'b00}; end
       S_EVWR:   begin b_we = 1'b1; b_wdata = dc_aq[vway[WB-1:0]];
-                      b_addr = {ev_lane[DTW-1:0], dset, k, 2'b00}; end
-      S_FILL:   begin b_addr = {dp_a[31:5], 3'(k + fsd), 2'b00}; end
+                      b_addr = {ev_a, k, 2'b00}; end   // (ev_a: {ev_lane, dset}, loaded in S_EVRD; fog room)
+      S_FILL:   begin b_addr = {dp_a[31:5], 3'(k + fsd_f), 2'b00}; end
       S_IFILL:  begin b_addr = {ia[31:5], 3'(k + fsi), 2'b00}; end
       default: ;
     endcase
@@ -1333,7 +1345,13 @@ module arm9_mem import arm_pkg::*; #(
 `else
     w_ra    <= d_addr[31:2];
 `endif
-    w_wdata <= cp_req ? cp_wdata : d_wdata;
+    // a CP request's data is d_wdata's too (arm9_core: both m_dwd, or from E a C_CP uop, a word with no st_temp: e_wdata
+    // = e_c = cp_wdata; checked below): fog room, the cp_req select gone
+`ifndef ARM9_CPW_MUT
+    w_wdata <= d_wdata;
+`else  // mutant (simulation): a CP request's data inverted
+    w_wdata <= cp_req ? ~d_wdata : d_wdata;
+`endif
     w_cp    <= cp_req;
     w_cpwe  <= cp_we;
     w_cpop  <= cp_op;
@@ -1447,11 +1465,7 @@ module arm9_mem import arm_pkg::*; #(
       // dp_a is a CP15 op's value too (the line ops' operand): DK_LINE and iline come only from a CP op, which loads
       // dp_a with w_wdata on the edge dp_v sets, and dp_a then holds while dp_v or busy_d (iline sets busy_d)
       if (!dp_v && !busy_d) begin
-`ifdef A9M_DPVAL_MUT
-        dp_a <= w_addr;                     // (mutant: a CP op's value not kept)
-`else
-        dp_a <= wcp_e ? w_wdata : w_addr;
-`endif
+        dp_a <= w_addr;                     // (fog room: a line op's operand is cmo_val, loaded with it and held as long)
       end
       if (wcp_e && cp_isop && !dp_v && !busy_d) begin
         {cmo_hi, cmo_lo} <= {w_cpop[15:11], w_cpop[6:0]};
@@ -1459,7 +1473,11 @@ module arm9_mem import arm_pkg::*; #(
       end
       if (f_req && !i_abort && !i_ok && !ip_v && !busy_i && !col_i) begin
         logic itcm;
-        itcm = itcm_en && !itcm_ld && (SLOW ? (f_addr[31:12] & itcm_mask) == 20'h0 : f_tm);
+`ifndef ARM9_ITM_MUT
+        itcm = itcm_en && !itcm_ld && f_tm;   // (f_tm: the same compare, registered; checked below every clock)
+`else    // mutant (simulation): the fetch's ITCM test inverted
+        itcm = itcm_en && !itcm_ld && !f_tm;
+`endif
         if (!itcm) ip_v <= 1'b1;
       end
       if (!ip_v && !busy_i) ip_a <= f_addr;
@@ -1527,12 +1545,12 @@ module arm9_mem import arm_pkg::*; #(
             hit = 1'b0; w = dt_aq[WAYS*DLW +: WB];
             if (dp_kind == DK_LINE) begin
               if (cmo_op[2:0] == 3'd2) begin   // by set/way
-                lw = dlane(dt_aq[WAYS*DLW-1:0], sw_way(dp_a));
+                lw = dlane(dt_aq[WAYS*DLW-1:0], sw_way(cmo_val));
                 hit = lw[DTW+1];
-                w = sw_way(dp_a);
+                w = sw_way(cmo_val);
               end else begin
                 for (int x = 0; x < WAYS; x++)
-                  if (dt_aq[x*DLW + DTW + 1] && dt_aq[x*DLW +: DTW] == dp_a[31:DSB+5]) begin
+                  if (dt_aq[x*DLW + DTW + 1] && dt_aq[x*DLW +: DTW] == cmo_val[31:DSB+5]) begin
                     hit = 1'b1; w = x[WB-1:0];
                   end
               end
@@ -1562,13 +1580,19 @@ module arm9_mem import arm_pkg::*; #(
             end
           end
         end
-        S_EVRD: if (EVB && dp_kind != DK_LINE) begin
+        S_EVRD: begin
+`ifndef A9M_EVA_MUT
+          ev_a <= {ev_lane[DTW-1:0], dset};   // (ev_v is 0 here, checked below: ev_a is free; S_EVWR's address reads it)
+`else     // mutant (simulation): loaded for fills only, a line op's write-back address stale
+          if (dp_kind != DK_LINE) ev_a <= {ev_lane[DTW-1:0], dset};
+`endif
+          if (EVB && dp_kind != DK_LINE) begin
           // copy the victim line: word k-1 is on the data port, word k's address is up
           if (k == 3'd7) begin st <= S_EVRD2; sbr <= sbr_of(S_EVRD2); end
           else k <= k + 3'd1;
         end else begin st <= S_EVWR; sbr <= sbr_of(S_EVWR); end              // data word k is read this cycle
-        S_EVRD2: begin                      // the last word; the fill starts, the buffer drains later
-          ev_a <= {ev_lane[DTW-1:0], dset};
+        end
+        S_EVRD2: begin                      // the last word; the fill starts, the buffer drains later (ev_a: S_EVRD's)
           ev_dh <= vdh;
           ev_v <= 1'b1;
           ev_k <= 3'd0;
@@ -1610,8 +1634,13 @@ module arm9_mem import arm_pkg::*; #(
             if (iline) begin
               // I-cache line invalidate: clear the matching way
               for (int x = 0; x < IWAYS; x++)
-                imask[x] <= it_aq[x*ILW + ITW] && (cmo_op[2:0] == 3'd2 ? (sw_wayi(dp_a) == x[IWB-1:0])
+`ifndef A9M_CMOV_MUT
+                imask[x] <= it_aq[x*ILW + ITW] && (cmo_op[2:0] == 3'd2 ? (sw_wayi(cmo_val) == x[IWB-1:0])
+                                                                        : (it_aq[x*ILW +: ITW] == cmo_val[31:ISB+5]));
+`else           // mutant (simulation): the I invalidate by address compares dp_a, no longer the op's value
+                imask[x] <= it_aq[x*ILW + ITW] && (cmo_op[2:0] == 3'd2 ? (sw_wayi(cmo_val) == x[IWB-1:0])
                                                                         : (it_aq[x*ILW +: ITW] == dp_a[31:ISB+5]));
+`endif
               begin st <= S_ITAGW; sbr <= sbr_of(S_ITAGW); end
             end else begin
               vway <= VWB'(it_aq[IWAYS*ILW +: IWB]);
@@ -1643,7 +1672,7 @@ module arm9_mem import arm_pkg::*; #(
             begin st <= S_PFCHK; sbr <= sbr_of(S_PFCHK); end
           end
         end
-        S_PFCHK: begin
+        S_PFCHK: if (PF) begin   // (entered only with PF)
           if (k == 3'd0) k <= 3'd1;
           else begin
             logic present;
@@ -1730,7 +1759,7 @@ module arm9_mem import arm_pkg::*; #(
   // simulation (+swstat): the distinct (way, set) pairs of the D cache that set/way operations have visited
   bit sws_seen [int];
   always_ff @(posedge clk) if ($test$plusargs("swstat") && st == S_TAG && dp_kind == DK_LINE && cmo_op[2:0] == 3'd2 && cmo_op[6:3] != 4'd5)
-    sws_seen[(int'(sw_way(dp_a)) << DSB) | int'(dset)] = 1'b1;
+    sws_seen[(int'(sw_way(cmo_val)) << DSB) | int'(dset)] = 1'b1;
   final if ($test$plusargs("swstat")) $display("swstat: D set/way operations visited %0d distinct (way, set) lines of %0d", sws_seen.num(), WAYS << DSB);
 `endif
 `endif
@@ -1764,4 +1793,17 @@ module arm9_mem import arm_pkg::*; #(
   end
 `endif
 `endif
+  // synthesis translate_off
+  // fog-room invariants: w_wdata takes d_wdata for a CP request too; S_FILL runs a DK_FILL op (fsd_f, d_hum_hit)
+  always_ff @(posedge clk) if (!rst) begin
+    if (cp_req && cp_wdata !== d_wdata)
+      $error("arm9_mem: a CP request's data %h is not d_wdata %h", cp_wdata, d_wdata);
+    if (st == S_EVRD && ev_v)
+      $error("arm9_mem: S_EVRD with the eviction buffer full");
+    if (st == S_EVWR && ev_a !== {ev_lane[DTW-1:0], dset})
+      $error("arm9_mem: S_EVWR's ev_a %h is not {ev_lane, dset}", ev_a);
+    if (st == S_FILL && !(dp_v && dp_kind == DK_FILL))
+      $error("arm9_mem: S_FILL without a DK_FILL op (dp_v %b kind %0d)", dp_v, dp_kind);
+  end
+  // synthesis translate_on
 endmodule

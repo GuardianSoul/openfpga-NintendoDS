@@ -107,3 +107,4 @@ burnout-menu   burnout.nds  ../burnout/mainmenu.mln 16  -  -  known
 # the maintainer 2026-11-14 (RC12): the new-game intro background flickers on the Pocket (castle cutscene, in-engine; census nsmb.txt frames 900 / 1240)
 nsmb-newgame  nsmb.nds       nsmb-newgame-900.mln  30   189    0
 nsmb-newgame2 nsmb.nds       nsmb-newgame-1240.mln 30   -      -
+cop-title      cop.nds        cop-title.mln    12  -  -  known

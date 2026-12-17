@@ -1,7 +1,9 @@
 // Testbench for rtl/arm/arm_cpu.sv (Verilator --binary and Icarus).
 //
 // Each context has its own flat memory: 16 regions (address bits 27:24) of
-// 256 KB (bits 17:2), loaded from a $readmemh image. Plusargs:
+// 256 KB (bits 17:2), loaded from a $readmemh image; main RAM (region 2) is
+// its 4 MB (bits 21:2, mirrored every 4 MB as on the DS): its first 256 KB in
+// region 2's slot, the rest above the 16 regions. Plusargs:
 //   +img0=<hex> +img1=<hex>        memory images (sim/arm/tools/mkhex.py)
 //   +pc0=<hex>  +pc1=<hex>         reset PC per context
 //   +run=<0..3>                    context enable mask
@@ -26,10 +28,13 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
   logic clk = 1'b0;
   logic rst = 1'b1;
 
-  logic [31:0] mem0 [0:(1<<20)-1];
-  logic [31:0] mem1 [0:(1<<20)-1];
+  logic [31:0] mem0 [0:(1<<21)-1];
+  logic [31:0] mem1 [0:(1<<21)-1];
 
+  // main RAM beyond its first 256 KB lives above the 16 regions (the images, mkhex.py, stay below 256 KB of a region):
+  // before, main RAM aliased every 256 KB, so swflush/evict's areas at 0x02040000+ overwrote the code at 0x02000000
   function automatic int unsigned midx(input logic [31:0] a);
+    if (a[27:24] == 4'h2 && a[21:18] != 4'h0) return {11'h0, 1'b1, a[21:2]};
     return {12'h0, a[27:24], a[17:2]};
   endfunction
 
@@ -125,7 +130,7 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
   initial begin
     int v;
     logic [31:0] hv;
-    for (int i = 0; i < (1<<20); i++) begin
+    for (int i = 0; i < (1<<21); i++) begin
       mem0[i] = 32'h0;
       mem1[i] = 32'h0;
     end
@@ -134,6 +139,12 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
     // the D-cache form with half-line dirty bits (arm9_mem MEM1: SLOW and A9_OPT bit 19) marks itself at 0x0203FFFC for
     // sim/arm/tests/hdirty.s
     if (SLOW && (A9_OPT & 524288) != 0) mem0[midx(32'h0203FFFC)] = 32'h48444952;
+    // the D-cache's shape for the tests that depend on it (cp15.inc D_GEOM: cache.s step 6, evict.s): "GE", log2 of a
+    // way's size (the stride between lines of one set), ways. CP15 reports the DS's geometry whatever the build has
+    mem0[midx(32'h0203FFF8)] = {16'h4745, 8'(12 + A9_XD - $clog2(ARM9_WAYS)), 8'(ARM9_WAYS)};
+    // "NOAB": arm9_mem has no MPU permission checks or aborts (pocket-now, core-vs-ds B12), so cache.s skips its abort
+    // steps 9 and 10. Remove this when the aborts are built
+    mem0[midx(32'h0203FFF4)] = 32'h4E4F4142;
     if (!$value$plusargs("pc0=%h", pc0)) pc0 = 32'h0;
     if (!$value$plusargs("pc1=%h", pc1)) pc1 = 32'h0;
     if (!$value$plusargs("run=%d", v)) v = 3;
@@ -149,6 +160,8 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
     if (!$value$plusargs("hook3=%h", hv)) hv = 32'hFFFFFFFF;
     hook[3] = hv;
     if (!$value$plusargs("maxcycles=%d", maxcycles)) maxcycles = 64'd20000000;
+    // arm7_ds (the DS's ARM7TDMI: no branch predictor, every other clock) has its own cycle limits (run_tests bpred7)
+    if (A7_DS) void'($value$plusargs("maxcycles_a7ds=%d", maxcycles));
     if (!$value$plusargs("rwait=%d", rwait)) rwait = 0;
     if (!$value$plusargs("blat=%d", blat)) blat = 2;
     trf[0] = 0; trf[1] = 0; reff[0] = 0; reff[1] = 0;
@@ -172,8 +185,12 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
     vcount = 16'h0;
     errors = 0;
     cycle = 0;
-    repeat (4) @(posedge clk);
-    rst = 1'b0;
+    // reset ends just after a rising edge (as a register would release it), not on one: arm7_ds's first fetch request
+    // follows !rst combinationally (arm7_ds i_req), and released on the edge it started inside that edge, before the
+    // falling-edge sample below could see it, so the ARM7's first instruction read 0 (every ARM7-context test failed).
+    // The DUT's registers see rst low first at the same (4th) rising edge as before
+    repeat (3) @(posedge clk);
+    #1 rst = 1'b0;
   end
 
   // The DUT's request outputs are sampled at the falling edge, so the

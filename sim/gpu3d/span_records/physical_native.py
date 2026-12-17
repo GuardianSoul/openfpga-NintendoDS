@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse,importlib.util,json
 R=Path(__file__).resolve().parents[3];ap=argparse.ArgumentParser();ap.add_argument('--out',required=True);a=ap.parse_args();B=R/a.out;assert not B.exists();B.mkdir(parents=True)
 sp=importlib.util.spec_from_file_location('runner',R/'sim/gpu3d/edge_span_service/runner.py');run=importlib.util.module_from_spec(sp);sp.loader.exec_module(run)
-V=Path('build/tools/oss-cad-suite/bin');vendor=Path('build/tools/quartus-lite/25.1/quartus/eda/sim_lib/altera_mf.v')
+V=Path('build/tools/oss-cad-suite/bin');vendor=Path('/home/user/altera/25.1std/quartus/eda/sim_lib/altera_mf.v')
 s=(R/'rtl/gpu3d/gpu3d_span_records.sv').read_text();bad=s[s.index('module gpu3d_span_view #('):].replace('module gpu3d_span_view #(','module gpu3d_span_view_badphase #(',1).replace(".FE(1'b0)",".FE(1'b1)")
 native=s[s.index('module gpu3d_span_view #('):].replace('module gpu3d_span_view #(','module gpu3d_span_view_native #(',1)
 (B/'actual.sv').write_text(s+'\n'+bad+'\n`define ALTERA_RESERVED_QIS\n'+native+'\n`undef ALTERA_RESERVED_QIS\n');(B/'gpu3d_pkg.sv').write_text((R/'rtl/gpu3d/gpu3d_pkg.sv').read_text());(B/'gpu3d_ram.sv').write_text((R/'rtl/gpu3d/gpu3d_ram.sv').read_text())

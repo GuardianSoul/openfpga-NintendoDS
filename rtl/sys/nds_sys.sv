@@ -135,7 +135,12 @@ module nds_sys #(
             // TMCNT_H (DS_RULE_TMRCNT, hwref run 34): a write that reaches
             // its low byte takes effect, and bits 3-5 and 8-15 read 0
             rg_idx = 4'd9 + 4'(w[1]); rg_lane = w[0]; rg_kind = 3'd4;
+            // (fog room: only byte 2, TMCNT_H's low byte; byte 3 is never written and stays the RAM's power-up 0)
+`ifndef SYS_TMH_MUT
+            rg_be = io_be[2] ? 4'b0100 : 4'h0;
+`else       // mutant (simulation): byte 3 written too, unmasked: TMCNT_H bits 8-15 read back
             rg_be = io_be[2] ? 4'b1100 : 4'h0;
+`endif
         end else if (d_math && (w[3:2] == 2'b01 || w[3:1] == 3'b111)) begin
             rg_idx = w[3] ? 4'd13 : 4'd11 + 4'(w[1]); rg_lane = w[0];
             rg_be = io_be == 4'hF ? 4'hF : 4'h0;
@@ -151,7 +156,7 @@ module nds_sys #(
     // read takes its lane straight into the fabric's read mux, so a pumped
     // block's half-cycle output failed timing, #1050/#1051 -1.1..-1.8 ns)
     sys_ram64be #(.AW(5)) u_regs (.clk, .we(wr && rg_hit), .waddr({io_cpu, rg_idx}),
-        .be(rg_lane ? {rg_be, 4'h0} : {4'h0, rg_be}), .wdata({2{d_tmr ? io_wdata & 32'h00C7_FFFF : io_wdata}}),
+        .be(rg_lane ? {rg_be, 4'h0} : {4'h0, rg_be}), .wdata({2{d_tmr ? io_wdata & 32'hFFC7_FFFF : io_wdata}}),
         .raddr(cpu_rg ? {io_cpu, rg_idx} : dma_raddr), .rdata(reg_rd));
 
     // ---- blocks

@@ -201,6 +201,13 @@ module gpu3d_raster #(
     // its reads. The pass's read of the line above meets the pipeline's
     // line there (its data is unused); nds_g3d_ring's LLR uses TR3 too
     parameter bit TR3 = 0,
+    // LB1 (the lean final pass: no edge marking, no AA; TR3 or four slots; not LB2, LLR or FEAT_LOWER): the top
+    // layer's line buffer as one RAM, addressed {slot, x}, with one read a clock: the pixel pipeline's (P20) when it
+    // reads, else the final pass's (gpu3d_fpass LB1: one read a pixel, taken in any clock of its pixel the pipeline
+    // leaves free, F_5 waiting for it). No per-slot read-address or output selects. 1: one 1024-deep RAM (1024x10
+    // M10K, as many blocks as the slot RAMs); 2: the entry's low 40 bits in three 256-deep slot RAMs behind one 3:1
+    // select (256x40), the rest 1024 deep (one M10K fewer). Pixels unchanged; the final pass's clocks may stretch
+    parameter int LB1 = 0,
     // SPO (span overlap; not AREA, DS_LIN17): the walker loads the next span
     // without waiting for P0-P13 to empty. Four descriptor slots (sd_sl),
     // the walker's taken at its load (wk_sl, in turn); each pixel carries its
@@ -279,16 +286,22 @@ module gpu3d_raster #(
     output logic         dbg_pixel
 );
     // the render state as the features see it (FEAT_*)
+    // EDL: edge marking on the lean final pass (gpu3d_fpass EDL): three line-buffer slots behind one read port (TR3,
+    // LB1), one bit an entry for its edge flags. The pass's own FEAT_EDGE logic is the four-slot one
+    localparam bit EDL = FEAT_EDGE && LB1 != 0 && TR3 && !FEAT_LOWER && !FEAT_AA;
     wire [15:0] dcnt = dispcnt & ~{8'h00, !FEAT_FOG, !FEAT_FOG, !FEAT_EDGE, !FEAT_AA, 4'h0};
     wire [4:0]  aref = FEAT_ATEST ? alpharef : 5'd0;
-    // NOBOT: no lower layer, no AA and no shadows: nothing the lower layer's
+    // NOBOT: no lower layer and no AA: nothing the lower layer's
     // depth test decides is visible (P22 drops a lower-layer write, and with
     // AA off a pixel that passes only there changes nothing else either)
-    localparam bit NOBOT = !FEAT_LOWER && !FEAT_AA && !FEAT_SHADOW;
-    // NOEDGE: NOBOT, no edge marking and no fog: no one reads a line-buffer
-    // entry's edge flags (attr 3-0; the final pass only for AA, edge marking
-    // and fog, P21 only for the lower layer and shadows), so none are written
-    localparam bit NOEDGE = NOBOT && !FEAT_EDGE && !FEAT_FOG;
+    // (a shadow drawn only there is invisible too: the stencil keeps its bit 0, "the mask failed on the top layer")
+    localparam bit NOBOT = !FEAT_LOWER && !FEAT_AA;
+    // NOEDGE: NOBOT and no edge marking: no one reads a line-buffer entry's
+    // edge flags (attr 3-0; the final pass only for AA and edge marking, and
+    // for the lower layer's fog, which only AA shows; P21 only for the lower
+    // layer and shadows), so none are written. Fog doesn't need them: with
+    // NOBOT (no AA) the final pass's lower-layer colour (F_4) is never shown
+    localparam bit NOEDGE = NOBOT && !FEAT_EDGE;
 
     // Pipeline tags, declared before the line buffers use T20/T22 (Quartus
     // needs struct-typed signals declared before a member access).
@@ -355,6 +368,9 @@ module gpu3d_raster #(
     logic [LW-1:0] lt_top, lt_bot, fpt_q, fpb_q;
     logic [3:0][LW-1:0] lbt_q, lbb_q;
     logic [1:0]    pp_sl_q, fpt_sl_q, fpb_sl_q;    // slot of each reader, a cycle late
+    logic          fp_rgnt;                        // LB1: the final pass has the read this clock (the pipeline does not read)
+    logic          adv;                            // the pixel pipeline advances (P0-P20; below, with the stalls)
+    logic          fp_urg;                         // LB1: the final pass waits for its read alone: P20 holds a clock for it
     always_ff @(posedge clk) begin
         pp_sl_q <= sl20; fpt_sl_q <= fpt_raddr[9:8]; fpb_sl_q <= fpb_raddr[9:8];
     end
@@ -399,6 +415,7 @@ module gpu3d_raster #(
                 .raddr(pp_rd && sl20[1] == 1'(gv_g_lb) ? {sl20[0], T20.x} : fpb_raddr[8:0]), .rdata(lbg_q[gv_g_lb]));
         end
     end
+    assign fp_rgnt = 1'b1;
     assign lt_top = lb_e(lta_q[pp_sl_q], ltb_q[pp_sl_q[1]]);
     assign fpt_q  = lb_e(lta_q[fpt_sl_q], ltb_q[fpt_sl_q[1]]);
     assign lt_bot = lbg_q[pp_sl_q[1]];
@@ -408,20 +425,33 @@ module gpu3d_raster #(
     // write: the clears, an opaque pixel's attr with no edge flags or coverage, a translucent one's kept from the
     // destination's), so the slot RAMs leave those 9 bits out and their reads put the zeros back: the 3:1 selects
     // of the pipeline's and the final pass's reads take 62 bits, not 71
-    localparam bit LBZ = NOEDGE;
-    localparam int LS = LBZ ? LW - 9 : LW;
+    // EDL: the edge flags as one bit (attr 0), and that bit and the opaque polygon ID's low four share the alpha's
+    // five: an entry whose alpha is not 31 holds no opaque pixel (an opaque one's is 31, and a translucent one keeps
+    // the larger of its own and the one below), so its ID is the clear plane's and it has no edge. 59 bits, not 63:
+    // the part 1024 deep stays in two M10Ks
+    localparam bit LBZ = NOEDGE || EDL;
+    localparam int LS = EDL ? LW - 12 : LBZ ? LW - 9 : LW;
     function automatic [LS-1:0] lb_st(input [LW-1:0] e);
-        lb_st = LBZ ? LS'({e[70:57], e[51], e[46:0]}) : LS'(e);
+        lb_st = EDL ? LS'({e[70:69], e[64:57], e[51], e[22:18] == 5'd31, e[46:23],
+                           e[22:18] == 5'd31 ? {e[47], e[68:65]} : e[22:18], e[17:0]}) : LBZ ? LS'({e[70:57], e[51], e[46:0]}) : LS'(e);
     endfunction
     function automatic [LW-1:0] lb_ld(input [LS-1:0] r);
 `ifdef G3D_LBZ_MUT
         lb_ld = LBZ ? LW'({r[LS-1 -: 14], 5'd0, 1'b0, 4'd0, r[46:0]}) : LW'(r);   // (mutant: attr bit 4 lost too)
 `else
-        lb_ld = LBZ ? LW'({r[LS-1 -: 14], 5'd0, r[47], 4'd0, r[46:0]}) : LW'(r);
+        logic o;                                // (EDL: alpha 31)
+        o = r[LS-12];
+        lb_ld = EDL ? LW'({o ? {r[LS-1 -: 2], r[21:18]} : clear_attr1[29:24], r[LS-3 -: 8], 5'd0, r[LS-11], 3'd0, o && r[22],
+`ifdef G3D_EDL_MUT3
+                           r[46:23], r[22:18], r[17:0]}) :              // (mutant: the alpha not put back)
+`else
+                           r[46:23], o ? 5'd31 : r[22:18], r[17:0]}) :
+`endif
+                     LBZ ? LW'({r[LS-1 -: 14], 5'd0, r[47], 4'd0, r[46:0]}) : LW'(r);
 `endif
     endfunction
     logic [3:0][LS-1:0] lbs_q;
-    for (gv_g_lb = 0; gv_g_lb < (TR3 ? 3 : 4); gv_g_lb = gv_g_lb + 1) begin : g_lb
+    for (gv_g_lb = 0; gv_g_lb < (LB1 != 0 ? 0 : TR3 ? 3 : 4); gv_g_lb = gv_g_lb + 1) begin : g_lb
         gpu3d_ram #(.W(LS), .AW(8)) u_top (
             .clk, .we(lbt_we && lbt_waddr[9:8] == 2'(gv_g_lb)), .waddr(lbt_waddr[7:0]), .wdata(lb_st(lbt_wdata)),
             .raddr((ll_ack && ll_slot == 2'(gv_g_lb)) ? ll_x : pp_rd && sl20 == 2'(gv_g_lb) ? T20.x : fpt_raddr[7:0]),
@@ -444,10 +474,72 @@ module gpu3d_raster #(
 
     logic [1:0] ll_sl_q;
     always_ff @(posedge clk) ll_sl_q <= ll_slot;
-    assign ll_q  = lbt_q[ll_sl_q][22:0];
-    assign lt_top = lbt_q[pp_sl_q];
+    if (LB1 == 0) begin : g_lbo
+        assign fp_rgnt = 1'b1;
+        assign ll_q  = lbt_q[ll_sl_q][22:0];
+        assign lt_top = lbt_q[pp_sl_q];
+        assign fpt_q  = lbt_q[fpt_sl_q];
+    end else begin : g_lb1
+        // LB1: one read port for the three (four) slots: the pipeline's address when P20 reads and advances (the
+        // read P21 uses is the one of the clock its pixel left P20: while the stages up to P20 hold, P21 takes a
+        // bubble and P20's re-reads are not used), else the final pass's, which takes that clock's data (fp_rgnt);
+        // both readers see the one output
+        wire           pp_take = pp_rd && adv;
+`ifdef G3D_LB1_MUT
+        assign fp_rgnt = 1'b1;                  // (mutant: the final pass takes the port's data while P20 reads)
+`else
+        assign fp_rgnt = !pp_take;
+`endif
+        wire  [9:0]    lb1_ra = pp_take ? {sl20, T20.x} : fpt_raddr;
+        logic [LS-1:0] lb1_q;
+        if (LB1 == 2) begin : g_m5
+            // the low 40 bits in a 256x40 RAM a slot (one 3:1 select by the read's slot), the rest 1024 deep
+            logic [2:0][39:0] lq;
+            logic [LS-41:0]   hq;
+            logic [1:0]       sq;
+            always_ff @(posedge clk) sq <= lb1_ra[9:8];
+            for (gv_g_lb = 0; gv_g_lb < 3; gv_g_lb = gv_g_lb + 1) begin : g_lo
+                gpu3d_ram #(.W(40), .AW(8)) u_lo (
+                    .clk, .we(lbt_we && lbt_waddr[9:8] == 2'(gv_g_lb)), .waddr(lbt_waddr[7:0]),
+                    .wdata(40'(lb_st(lbt_wdata))), .raddr(lb1_ra[7:0]), .rdata(lq[gv_g_lb]));
+            end
+            gpu3d_ram #(.W(LS - 40), .AW(10)) u_hi (
+                .clk, .we(lbt_we), .waddr(lbt_waddr), .wdata((LS - 40)'(lb_st(lbt_wdata) >> 40)), .raddr(lb1_ra), .rdata(hq));
+            assign lb1_q = {hq, sq == 2'd0 ? lq[0] : sq == 2'd1 ? lq[1] : lq[2]};
+        end else begin : g_m6
+            gpu3d_ram #(.W(LS), .AW(10)) u_top (
+                .clk, .we(lbt_we), .waddr(lbt_waddr), .wdata(lb_st(lbt_wdata)), .raddr(lb1_ra), .rdata(lb1_q));
+        end
+        for (gv_g_lb = 0; gv_g_lb < (TR3 ? 3 : 4); gv_g_lb = gv_g_lb + 1) begin : g_lq
+            assign lbt_q[gv_g_lb] = '0;
+        end
+        assign ll_q   = '0;
+        assign lt_top = lb_ld(lb1_q);
+        assign fpt_q  = lb_ld(lb1_q);
+`ifndef ALTERA_RESERVED_QIS
+        // (simulation only: Quartus defines no SYNTHESIS)
+        // the check: a behavioural copy of the three (four) slots, written as the RAM is (a read of the address
+        // written in the same clock gets the old entry, as the M10K's); the pipeline's data at P21 and the data
+        // the final pass takes (F_1, the next pixel's read landing) are the copy's at the address each read
+        initial if (LLR || LB2 || FEAT_LOWER || FEAT_AA || (FEAT_EDGE && !EDL))
+            $error("gpu3d_raster LB1: the lean final pass only (no LLR, LB2, FEAT_LOWER or FEAT_AA; FEAT_EDGE as EDL)");
+        logic [LS-1:0] lb1_m [0:1023];
+        logic [LS-1:0] lb1_c;
+        logic          lb1_pp, lb1_fp;
+        always_ff @(posedge clk) begin
+            lb1_c  <= lb1_m[lb1_ra];
+            lb1_pp <= pp_take;
+            lb1_fp <= fp_rgnt;
+            if (lbt_we) lb1_m[lbt_waddr] <= lb_st(lbt_wdata);
+            if (!rst && lb1_pp && lb1_q != lb1_c)
+                $error("gpu3d_raster LB1: the pipeline's line-buffer read differs from the slots' copy");
+            if (!rst && (u_fpass.fst == u_fpass.F_1 || u_fpass.nx_iss || u_fpass.bl_iss) && !(lb1_fp && !lb1_pp && lb1_q == lb1_c))
+                $error("gpu3d_raster LB1: the final pass took data that was not its own read (granted %0d, pipeline %0d)",
+                       lb1_fp, lb1_pp);
+        end
+`endif
+    end
     assign lt_bot = lbb_q[pp_sl_q];
-    assign fpt_q  = lbt_q[fpt_sl_q];
     assign fpb_q  = lbb_q[fpb_sl_q];
     end
     endgenerate
@@ -456,9 +548,12 @@ module gpu3d_raster #(
     logic        st_we;
     logic [8:0]  st_waddr;
     logic [1:0]  st_wdata, st_rdata;
-    gpu3d_ram #(.W(2), .AW(9)) u_stencil (
-        .clk, .we(st_we), .waddr(st_waddr), .wdata(st_wdata),
-        .raddr({LOV ? T20.lp : y[0], T20.x}), .rdata(st_rdata));
+    localparam int STW = NOBOT ? 1 : 2;
+    wire [STW-1:0] st_q;
+    gpu3d_ram #(.W(STW), .AW(9)) u_stencil (
+        .clk, .we(st_we), .waddr(st_waddr), .wdata(st_wdata[STW-1:0]),
+        .raddr({LOV ? T20.lp : y[0], T20.x}), .rdata(st_q));
+    assign st_rdata = 2'(st_q);
     // line-buffer entry fields
     // The attribute keeps only the bits any write can set (0-4, 8-12, 15,
     // 16-22, 24-29), packed to 24.
@@ -485,8 +580,8 @@ module gpu3d_raster #(
     logic [7:0]  fp_y, fp_done;
     wire         fp_clr_ack = fp_clr_req && !pxt_we && !clr_we;
     assign fp_line = fp_y;
-    gpu3d_fpass #(.DS_AA0(DS_AA0), .FOG(FEAT_FOG), .FPSKIP(FPSKIP), .FPCLR(FPCLR), .TR3(TR3), .EDGE(FEAT_EDGE)) u_fpass (
-        .clk, .rst, .dispcnt(dcnt), .clear_attr1, .clear_depth, .fog_color, .fog_offset,
+    gpu3d_fpass #(.DS_AA0(DS_AA0), .FOG(FEAT_FOG), .FPSKIP(FPSKIP), .FPCLR(FPCLR), .TR3(TR3), .LOW(FEAT_AA), .EDGE(FEAT_EDGE && !EDL), .EDL(EDL), .LB1(LB1 != 0)) u_fpass (
+        .clk, .rst, .edl_on(dcnt[5]), .dispcnt(dcnt), .clear_attr1, .clear_depth, .fog_color, .fog_offset, .rd_gnt(fp_rgnt), .rd_urg(fp_urg),
         .tbl_we, .tbl_sel, .tbl_addr, .tbl_data, .frame_go, .lines_done,
         .top_raddr(fpt_raddr), .bot_raddr(fpb_raddr), .top_q(fpt_q), .bot_q(fpb_q),
         .fp_clr_req, .fp_clr_addr, .fp_clr_ack, .px_hold, .fp_act, .fp_y, .fp_done, .fp_run,
@@ -497,7 +592,7 @@ module gpu3d_raster #(
     // cycle (the pipeline has that slot's read port then). Quartus does not
     // define SYNTHESIS and takes a hierarchical reference for a declaration.
     always_ff @(posedge clk)
-        if (!rst && pp_rd && u_fpass.fst inside {u_fpass.F_0, u_fpass.F_2, u_fpass.F_3, u_fpass.F_3B} &&
+        if (LB1 == 0 && !rst && pp_rd && u_fpass.fst inside {u_fpass.F_0, u_fpass.F_2, u_fpass.F_3, u_fpass.F_3B} &&
             ((fpt_raddr[9:8] == sl20 && !(TR3 && u_fpass.fst == u_fpass.F_2)) || (u_fpass.fst == u_fpass.F_2 && fpb_raddr[9:8] == sl20)))
             $error("gpu3d_raster: line-buffer slot read by both the pipeline and the final pass");
     // LB2: the final pass's own line (top x = 0 and x+1, the lower layer) is
@@ -535,7 +630,7 @@ module gpu3d_raster #(
     localparam bit SPAN_ENDPOINTS = !AREA && !DSHARE && DS_LIN17 && RECIP && !SPO;
     gpu3d_front #(.AREA(AREA || DSHARE), .RPACK(RPACK), .EDGE_W_PACK(EDGE_W_PACK), .RECIP(RECIP), .DS_TOON(DS_TOON), .DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .SPAN_ENDPOINTS(SPAN_ENDPOINTS), .VYS_M10K(VYS_M10K),
                   .DS_YPERSP(DS_YPERSP), .DS_XPERSP16(DS_XPERSP16), .DS_AACOV(DS_AACOV), .DS_AAYCOV(DS_AAYCOV), .DS_TEXRND(DS_TEXRND),
-                  .FEAT_TOON(FEAT_TOON), .FEAT_SHADOW(FEAT_SHADOW), .VREG(VREG), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .TOONR(TR), .YNW(YNW), .YP16(YP16)) u_front (
+                  .FEAT_TOON(FEAT_TOON), .FEAT_SHADOW(FEAT_SHADOW), .VREG(VREG), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .TOONR(TR), .YNW(YNW), .YP16(YP16), .YE1(EDL)) u_front (
         .clk, .rst, .dispcnt(dcnt), .fill_all(dispcnt[4] || dispcnt[5]), .alpharef(aref), .frame_start,
         .ps_line_req, .ps_line_y, .ps_valid, .ps_ready, .ps_type, .ps_data(render_header), .ps_vdata,
         .fe_desc, .fe_wr, .nx_full(nx_hold), .pipe_idle, .pipe_lp,
@@ -637,13 +732,12 @@ module gpu3d_raster #(
 `ifndef SYNTHESIS
     initial if ($bits(ptag_t) != TGW) $error("gpu3d_raster: TGW");
     initial if (DS_TOON && !RECIP) $error("gpu3d_raster: DS_TOON needs RECIP (the linear toon factor)");
-    initial if (TR3 && (FEAT_EDGE || LB2)) $error("gpu3d_raster: TR3 needs FEAT_EDGE 0 and the four slot RAMs' layout (not LB2)");
+    initial if (TR3 && ((FEAT_EDGE && !EDL) || LB2)) $error("gpu3d_raster: TR3 needs FEAT_EDGE 0 and the four slot RAMs' layout (not LB2)");
     initial if (DS_HILITE && !DS_TOON) $error("gpu3d_raster: DS_HILITE needs DS_TOON (the fill-less red)");
     initial if (DS_LIN17 && !RECIP) $error("gpu3d_raster: DS_LIN17 needs RECIP (ceil(2^37/xdiff))");
     initial if (DS_LINZ && !DS_LIN17) $error("gpu3d_raster: DS_LINZ needs DS_LIN17 (the factor)");
 `endif
     logic [TGW-1:0] tg [0:22];
-    logic         adv;
     // TXD: the P16 pixel through TXD more stages. P17-P20 read only v and
     // ghost of their tags (x, part, covrst come from u_dt20) and P17 first
     // (sd_late2): those three in registers, the texel fields in u_dx
@@ -668,28 +762,33 @@ module gpu3d_raster #(
     logic [11:0] dt_x20;              // {lp (LOV), covrst, part, x} of the P20 pixel
     logic [9:0]  dt_ix10;             // ix of the P10 pixel (registered: the ring is read for P9)
     logic [9:0]  dt_ix9;
-    logic [8:0]  ed_x13;             // early depth's P13 {lp, x}
+    logic [9:0]  ed_x13;             // early depth's P13 {edge flag (EDL), lp, x}
     // the rings are M10Ks with a registered read (gpu3d_dring: the same
     // values as the MLAB rings they were, ~1 LAB per 20 bits); dly_en is
     // the clocks dly_wp moves on
     wire         dly_en = adv && !rst;
     // RMERGE: u_dt10 shares an M10K with u_dz (g_rmz)
     localparam bit RM = RMERGE && TXD > 0 && !AREA;
-    localparam bit PACK_DT = DT20_PACK && DT20_M10K && RM && EDEPTH && NOEDGE && !FEAT_AA;
+    localparam bit PACK_DT = DT20_PACK && DT20_M10K && RM && EDEPTH && (NOEDGE || EDL) && !FEAT_AA;
     logic [23:0] p13_z, p20_z;
     generate if (PACK_DT) begin : g_depth_tag
         // Both fields already belong to P13. Share one K=2 read for P20.
         // Without coverage and edge marking, covrst and part are zero.
-        logic [8:0] depth_xy;
+        // (EDL: part's bit 0, the pixel's edge flag, goes along)
+        localparam int DW = EDL ? 34 : 33;
+        logic [9:0] depth_xy;
 `ifdef G3D_DEPTH_TAG_PHASE_MUT
         localparam int D = 6 + TXD + PXD;
 `else
         localparam int D = 7 + TXD + PXD;
 `endif
-        gpu3d_dring #(.W(33), .AW(5), .D(D), .K(2)) u_depth (
-            .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata({ed_x13, p13_z}),
-            .rdata({depth_xy, p20_z}));
-        assign dt_x20 = {depth_xy[8], 3'b000, depth_xy[7:0]};
+        logic [DW-1:0] dq;
+        gpu3d_dring #(.W(DW), .AW(5), .D(D), .K(2)) u_depth (
+            .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata(DW'({ed_x13, p13_z})),
+            .rdata(dq));
+        assign depth_xy = 10'(dq[DW-1:24]);
+        assign p20_z = dq[23:0];
+        assign dt_x20 = {depth_xy[8], 2'b00, depth_xy[9], depth_xy[7:0]};
     end else begin : g_separate_tag
         gpu3d_dring #(.W(12), .AW(5), .D((AREA ? 17 : 21) + TXD + PXD), .K(2), .STYLE(DT20_M10K ? "M10K" : "MLAB")) u_dt20 (
             .clk, .we(adv), .en(dly_en), .wp(dly_wp), .wdata({LOV && wk_tag.lp, wk_tag.covrst, wk_tag.part, wk_tag.x}),
@@ -782,7 +881,7 @@ module gpu3d_raster #(
         // (P22 reads covrst only for the AA coverage, part also for the edge
         // flags: constant without them)
         wk_tag.covrst = FEAT_AA && !wk_ghost && wk_x == wd.sb[wk_k - 2'd1] && wk_k != 2'd2;
-        wk_tag.part = (FEAT_AA || !NOEDGE) ? wk_k : 2'd0;
+        wk_tag.part = EDL ? {1'b0, wk_k != 2'd2 || wd.yedge != 4'd0} : (FEAT_AA || !NOEDGE) ? wk_k : 2'd0;
         wk_tag.x = wk_x[7:0];
         wk_tag.ix = 10'(wk_x - wd.xs);
     end
@@ -1804,16 +1903,21 @@ module gpu3d_raster #(
         // mask: stencil bit 0 = top fails, bit 1 = lower fails under an edge
         dt_sv = st_rdata;
         if (!t_top) dt_sv = 2'd1;
-        if (ta[3:0] != 0 && !t_bot_ba) dt_sv = dt_sv | 2'd2;
+        if (!NOBOT && ta[3:0] != 0 && !t_bot_ba) dt_sv = dt_sv | 2'd2;
         // shadows: stencil bit 0 picks the layer, bit 1 keeps the edge flags;
         // the attribute tested stays the top one even on the lower layer
         b0 = 1'b0;
         if (FEAT_SHADOW && d21.attr[5:4] == 2'd3 && !s_mask(d21)) begin
-            b0 = !st_rdata[0];
-            if (!st_rdata[1]) ta[3:0] = 4'd0;
+            b0 = !NOBOT && !st_rdata[0];
+            if (!NOBOT && !st_rdata[1]) ta[3:0] = 4'd0;
         end
         dt_pass = 1'b0; dt_bot = b0; dt_attr = ta;
-        if (FEAT_SHADOW && d21.attr[5:4] == 2'd3 && !s_mask(d21) && st_rdata == 0) dt_pass = 1'b0;
+        if (FEAT_SHADOW && d21.attr[5:4] == 2'd3 && !s_mask(d21) &&
+`ifdef G3D_SHL_MUT1
+            1'b0) dt_pass = 1'b0;                        // (mutant: the stencil ignored)
+`else
+            st_rdata == 0) dt_pass = 1'b0;
+`endif
         else if (b0 ? t_bot_ta : t_top) dt_pass = 1'b1;
         else if (ta[3:0] != 0 && !b0 && t_bot_ba) begin   // (FEAT_LOWER = 0: still steps the coverage; the write is dropped)
             dt_pass = 1'b1; dt_bot = 1'b1; dt_attr = ba;
@@ -1884,7 +1988,7 @@ module gpu3d_raster #(
             else                xc0 = (d22.r_cstart == 10'h3FF) ? 11'd0 : 11'(d22.r_cstart);
         end
         w_xcov = xc0;
-        edge_f = NOEDGE ? 4'd0 : d22.yedge | ((T22.part == 2'd1) ? 4'd1 : (T22.part == 2'd3) ? 4'd2 : 4'd0);
+        edge_f = NOEDGE ? 4'd0 : EDL ? {3'd0, T22.part[0]} : d22.yedge | ((T22.part == 2'd1) ? 4'd1 : (T22.part == 2'd3) ? 4'd2 : 4'd0);
         opaque = p22_sh[22:18] == 5'd31;
         if (!T22.v || T22.ghost || p22_kill) ;
         else if (opaque) begin
@@ -2006,14 +2110,14 @@ module gpu3d_raster #(
         // a top pixel with edge flags (AA / edge marking) lets a pixel pass on the lower layer (P21's t_bot_ba), so
         // without NOBOT it is stored as never hiding anything (all ones)
         wire  [23:0] ed_wz = (!NOBOT && lbt_wdata[50:47] != 4'd0)   /* the packed attribute's bits 3-0 */ ? 24'hFFFFFF : e_depth(lbt_wdata);
-        logic [8:0]  ed_x12;                         // {lp, x} at P12 (the ring tap)
-        gpu3d_lram #(.W(9), .AW(5)) u_edx (.clk, .we(adv), .waddr(dly_wp), .wdata({LOV && wk_tag.lp, wk_tag.x}),
+        logic [9:0]  ed_x12;                         // {edge flag (EDL), lp, x} at P12 (the ring tap)
+        gpu3d_lram #(.W(10), .AW(5)) u_edx (.clk, .we(adv), .waddr(dly_wp), .wdata({EDL && wk_tag.part[0], LOV && wk_tag.lp, wk_tag.x}),
             .raddr(dly_wp - 5'd13), .rdata(ed_x12));
         always_ff @(posedge clk) if (adv) ed_x13 <= ed_x12;
         function automatic logic [1:0] ed_sl(input logic lp);
             ed_sl = (!LOV || lp == y[0]) ? s_cur : s_prev;
         endfunction
-        wire  [8:0]  ed_xr = adv ? ed_x12 : ed_x13;  // the pixel P13 holds next clock
+        wire  [8:0]  ed_xr = 9'(adv ? ed_x12 : ed_x13);  // the pixel P13 holds next clock
         wire  [9:0]  ed_ra = {ed_sl(ed_xr[8]), ed_xr[7:0]};
         logic [EDB-1:0] ed_q;
         gpu3d_lram #(.W(EDB), .AW(10), .SY(1'b1)) u_edc (.clk, .we(lbt_we), .waddr(lbt_waddr),
@@ -2067,7 +2171,7 @@ module gpu3d_raster #(
             if (adv) begin
                 if (T13.v && !T13.ghost && s_textured(d13) && !s_mask(d13)) begin ed_px++; if (ed_skip13) ed_sk_n++; end
                 if (T13.v) ed_sk[ed_n - 14] = ed_skip13;
-                if (T13.v && ed_hx[13] != ed_x13) $error("gpu3d_raster EDEPTH: the P13 x %h differs from its history %h", ed_x13, ed_hx[13]);
+                if (T13.v && ed_hx[13] != ed_x13[8:0]) $error("gpu3d_raster EDEPTH: the P13 x %h differs from its history %h", ed_x13, ed_hx[13]);
                 for (int k = 63; k > 0; k--) ed_hx[k] <= ed_hx[k - 1];
                 ed_hx[0] <= {LOV && wk_tag.lp, wk_tag.x};
                 ed_n <= ed_n + 1;
@@ -2108,11 +2212,14 @@ module gpu3d_raster #(
                      (T22.v && !T22.ghost && T22.x == T20.x));
     // LLR: the late-line read has the slot P20 reads
     wire ll20     = ll_ack && T20.v && !T20.ghost && sl20 == ll_slot;
+    // LB1: the final pass waits for its line-buffer read alone (F_0, or F_5 without the next pixel): P20 holds a
+    // clock and the read is the pass's
+    wire lb20     = LB1 != 0 && fp_urg && T20.v;
     // half rate: the pipeline advances at most every other cycle (the
     // divider's two steps per stage need the cycle in between)
     logic hr_t;
     always_ff @(posedge clk) hr_t <= rst ? 1'b0 : !hr_t;
-    assign adv = !lin_hold && (!AREA || hr_t) && !(hold15 || wait17 || take17 || hold17 || wait19 || take19 || hz20 || ll20);
+    assign adv = !lin_hold && (!AREA || hr_t) && !(hold15 || wait17 || take17 || hold17 || wait19 || take19 || hz20 || ll20 || lb20);
     assign tq_pop = take17 || (adv && p17_rd);
     assign pq_pop = take19 || (adv && p19_need);
     // the queues' next pointers and counts with adv and without (take17/take19 only when not advancing)

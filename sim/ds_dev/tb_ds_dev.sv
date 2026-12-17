@@ -30,7 +30,7 @@ module tb_ds_dev #(
 );
     nds_spi u_spi (
         .clk, .rst, .tick, .io_req(spi_req), .io_we, .io_be, .io_wdata, .io_rdata(spi_rdata),
-        .irq(spi_irq), .pwr_off, .fw_req, .fw_addr, .fw_ack, .fw_rdata,
+        .irq(spi_irq), .pwr_off, .fw_req, .fw_half(1'b0), .fw_addr, .fw_ack, .fw_rdata,
         .pen, .tx, .ty, .kx, .ky, .ox, .oy, .pen_down);
     nds_rtc #(.SEC_TICKS(SEC_TICKS)) u_rtc (
         .clk, .rst, .tick, .io_req(rtc_req), .io_we, .io_be, .io_wdata, .io_rdata(rtc_rdata));
