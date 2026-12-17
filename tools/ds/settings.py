@@ -72,8 +72,9 @@ SETTINGS = [
         (1, 'Off'), (0, 'SELECT + A/B/X/Y')]),
     # "Touch: D-Pad Cursor" (2026-12-15; was "Touch: Cursor Speed"), listed above the buttons. None lets
     # the D-pad reach the game instead of moving the cursor; Slow 1, Normal 3, Fast 6 px/frame as before, and
-    # Normal stays the default. The old values shift: 0 was Slow, 2 was Fast
-    ('Touch: D-Pad Cursor', 6, 0x5000_0008, 2, 2, 2, [
+    # Normal stays the default. The old values shift (0 was Slow, 2 was Fast), so id 27, not Cursor Speed's 6: with the old id a
+    # speed saved in 0.5.5 came back one step slower, Slow as None (v0.5.6 as first published)
+    ('Touch: D-Pad Cursor', 27, 0x5000_0008, 2, 2, 2, [
         (0, 'None'), (1, 'Slow'), (2, 'Normal'), (3, 'Fast')]),
     # A/B/X/Y in touch mode (2026-11-06, nds_controls.sv): a game button, the pen, or a gesture drawn
     # from the cursor; A is the pen and B/X/Y reach the game by default, as before. Named "Touch: A
