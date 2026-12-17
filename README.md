@@ -153,16 +153,13 @@ As of 0.5.6:
 - **Some graphics features are still missing** to fit the chip: 3D
   anti-aliasing, the 2D mosaic, and pictures used as the 3D background,
   which show as a plain colour. They come as room is found.
-- **The heaviest 3D scenes can still run a little below full speed.** The
+- **The heaviest 3D scenes can still drop to about half speed.** The
   geometry engine is still about 1.4 times slower than a DS's there, and
   about 4 times slower when many triangles are cut off by the screen edge.
 - **Line glitches:** the busiest 3D scenes can still draw too slowly, which
   shows as grey, black or missing lines, though far less often than in 0.5.3.
 - **2D flicker:** screens that rewrite their 2D graphics very often can
   still flicker slightly.
-- **Games that work the second CPU hard:** a few games run far more code
-  on the DS's ARM7 than most. On the Pocket the ARM7's memory is external,
-  so in those games the music can play slowly and the game can stall.
 - **Loading stutter:** a short stutter can remain when a game loads a lot of
   new data at once.
 - **No sleep mode, save states or firmware menu.** Games start directly.
@@ -185,13 +182,13 @@ timing against a real DS, measured on the Pocket, is listed row by row in
 - Some memory access costs differ from the DS by a cycle or a few: ARM9 I/O
   reads and uncached multi-word loads, some ARM7 stores to VRAM, and ARM7
   multiplies and ALU work running from main RAM.
-- The ARM9 write buffer is not modelled.
+- The ARM9's write buffer holds 8 entries instead of the DS's 10.
 - 2D registers changed in the middle of a line (scroll, palette, map base,
   mosaic, blending and windows) take effect from a snapshot taken at the
   start of the line. Effects that rewrite these mid-line differ.
-- The 3D engine's per-polygon setup is slower than the DS's, and it renders
-  6 lines ahead instead of about 43. A late 3D line can show as a missing
-  line.
+- The 3D engine's per-polygon setup is slower than the DS's. To make up for
+  that it can render up to a whole frame ahead, where a DS stays about 43
+  lines ahead. A late 3D line can show as a missing line.
 - A `BOX_TEST` command inside an open vertex list locks up a real DS. The
   core doesn't reproduce the lock-up.
 - The geometry engine runs behind the DS's timing model, so the polygon
