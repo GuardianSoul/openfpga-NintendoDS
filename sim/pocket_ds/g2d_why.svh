@@ -136,3 +136,14 @@
                     `GW_D.u_gpu2d.u_bg.fill_we[0] ? 0 : `GW_D.u_gpu2d.u_bg.fill_we[1] ? 1 : 2, `GW_D.u_gpu2d.u_bg.fill_fblk);
         end
     end
+// +g2dwhy: each HBlank DMA pulse (nds_disp dma_hblank): HBP,cycle,vcount,2D line in the sequencer,its state,BG busy,the ARM9 channels
+// enabled for HBlank,those still running (their start is lost)
+    int gw_hlost = 0;
+    always @(posedge dut.clk_sys) if (gw_fd != 0 && `GW_D.dma_hblank) begin
+        bit [3:0] e, r;
+        for (int i = 0; i < 4; i++) e[i] = dut.ds.u_sys.u_dma.en[i] && dut.ds.u_sys.u_dma.mode[i] == 3'd2;
+        r = e & dut.ds.u_sys.u_dma.run[3:0];
+        if (r != 0) gw_hlost++;
+        $fdisplay(gw_fd, "HBP,%0d,%0d,%0d,%0d,%0d,%0d,%0d", gw_cyc, dut.ds.vcount, `GW_D.q_line, `GW_D.q, `GW_D.bg_busy, e, r);
+    end
+    final if (gw_fd != 0) $display("g2dwhy HBlank DMA starts lost (channel still running): %0d", gw_hlost);

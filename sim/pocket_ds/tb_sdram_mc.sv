@@ -5,7 +5,8 @@
 // Run by sim/pocket_ds/sdram_mc_test.py (also with planted bugs).
 `timescale 1ns/1ps
 `default_nettype none
-module tb_sdram_mc;
+module tb_sdram_mc #(parameter integer OPEN = 0, OUT_REG = 0, BMAP = 0, AHEAD = 0);
+    function automatic [14:0] rbm(input [14:0] w); rbm = BMAP != 0 ? {w[1:0], w[14:2]} : w; endfunction
     reg clk = 0;
     always #4.973 clk = !clk;                 // 100.54 MHz
     reg init = 1;
@@ -39,8 +40,8 @@ module tb_sdram_mc;
     endfunction
 
     wire [15:0] dq; wire [12:0] a; wire [1:0] ba, dqm; wire nwe, nras, ncas, cke, sclk;
-    nds_sdram_mc #(.POWERUP_CYCLES(400)) dut (.clk, .init, .ready,
-        .c_valid, .c_hurry(1'b0), .c_we, .c_wrap, .c_addr, .c_rb(c_addr[22:8]), .c_n, .c_wdata, .c_be, .c_ready, .r_valid, .r_data, .r_last,
+    nds_sdram_mc #(.POWERUP_CYCLES(400), .OPEN(OPEN), .OUT_REG(OUT_REG), .BMAP(BMAP), .AHEAD(AHEAD)) dut (.clk, .init, .ready,
+        .c_valid, .c_hurry(1'b0), .c_we, .c_wrap, .c_addr, .c_rb(rbm(c_addr[22:8])), .c_n, .c_wdata, .c_be, .c_ready, .r_valid, .r_data, .r_last,
         .bw_valid, .bw_addr(bw_head[55:32]), .bw_data(bw_head[31:0]), .bw_he(bw_head[57:56]), .bw_read,
         .SDRAM_DQ(dq), .SDRAM_A(a), .SDRAM_BA(ba), .SDRAM_DQML(dqm[0]), .SDRAM_DQMH(dqm[1]),
         .SDRAM_nWE(nwe), .SDRAM_nRAS(nras), .SDRAM_nCAS(ncas), .SDRAM_CKE(cke), .SDRAM_CLK(sclk));
@@ -151,7 +152,7 @@ module tb_sdram_mc;
             else if (r < 6) request(0, rnd_addr(4), 4'd4, 0, 0);
             else if (r < 7) request(0, rnd_addr(1), 4'd1, 0, 0);
             else if (r < 9) request(1, rnd_addr(1), 4'd1, $urandom, 4'($urandom_range(1, 15)));
-            else if (bq_w - bq_r < 128) chain(rnd_addr(128), $urandom_range(1, 64) & ~0);
+            else if (bq_w - bq_r < 128) chain(rnd_addr($urandom_range(0, 3) == 0 ? 1 : 128), $urandom_range(1, 64) & ~0);   // (some across a row's end)
         end
         wait (exp_addr.size() == 0 && !bw_valid);
         repeat (40) @(posedge clk);

@@ -1530,6 +1530,45 @@ static bool ExportReferenceSave(NDS* machine, const std::string& path)
     return ok && closed == 0;
 }
 
+// --lid-clobber MASK: lose hidden state in the sleep, as a save state without it would (compare the pictures after the wake).
+// 1 the whole 3D engine but DISP3DCNT and GXSTAT's IRQ mode; 2 the sound channels' positions (each starts over); 4 the timers' counts;
+// 8 the 3D engine's polygon lists alone
+static void LidClobber(u32 mask)
+{
+    if (mask & 1)
+    {
+        auto& g = nds->GPU.GPU3D;
+        u32 cnt = g.Read16(0x04000060), st = g.Read32(0x04000600); bool ge = g.GeometryEnabled, re = g.RenderingEnabled; u64 ts = g.Timestamp;
+        g.Reset();
+        g.GeometryEnabled = ge; g.RenderingEnabled = re; g.Timestamp = ts;
+        g.Write16(0x04000060, cnt & 0x0FFF); g.Write32(0x04000600, st & 0xC0000000);
+    }
+    if (mask & 8) { auto& g = nds->GPU.GPU3D; g.NumPolygons = g.NumVertices = g.RenderNumPolygons = 0; }   // the polygon lists
+    if (mask & 2)
+        for (int i = 0; i < 16; i++)
+        {
+            u32 a = 0x04000400 + 16 * i, c = nds->SPU.Read32(a);
+            if (c >> 31) { nds->SPU.Write32(a, c & 0x7FFFFFFF); nds->SPU.Write32(a, c); }
+        }
+    if (mask & 4)
+        for (int i = 0; i < 8; i++) if (nds->Timers[i].Cnt & 0x80) nds->Timers[i].Counter = (u32)nds->Timers[i].Reload << 10;
+}
+
+void TransplantSleep(NDS* o, NDS* n, const std::string& dir, u32 skip);
+// what still runs when the game has put the DS to sleep (or not)
+static void LidReport(const char* what)
+{
+    printf("LID %s at frame %u line %u: pc9 %08X pc7 %08X IE9 %08X IF9 %08X IE7 %08X IF7 %08X IME %u/%u\n", what, curFrame, nds->GPU.VCount,
+           nds->ARM9.R[15], nds->ARM7.R[15], nds->IE[0], nds->IF[0], nds->IE[1], nds->IF[1], nds->IME[0], nds->IME[1]);
+    printf("LID  dma on:"); for (int i = 0; i < 8; i++) { u32 a = 0x040000B8 + 12 * (i & 3), c = i < 4 ? nds->ARM9Read32(a) : nds->ARM7Read32(a); if (c >> 31) printf(" arm%d.%d(%08X)", i < 4 ? 9 : 7, i & 3, c); }
+    printf("\nLID  timers on:"); for (int i = 0; i < 8; i++) if (nds->Timers[i].Cnt & 0x80) printf(" arm%d.%d(%04X)", i < 4 ? 9 : 7, i & 3, nds->Timers[i].Cnt);
+    printf("\nLID  sound: cnt %04X, channels on:", nds->SPU.Read16(0x04000500)); for (int i = 0; i < 16; i++) if (nds->SPU.Read32(0x04000400 + 16 * i) >> 31) printf(" %d", i);
+    printf("\nLID  capture %02X/%02X\n", nds->SPU.Read8(0x04000508), nds->SPU.Read8(0x04000509));
+    printf("LID  gx: GXSTAT %08X, polys %u verts %u, swap pending %d; POWCNT1 %04X DISPCNT %08X/%08X; cart ROMCNT %08X\n",
+           nds->GPU.GPU3D.Read32(0x04000600), nds->GPU.GPU3D.NumPolygons, nds->GPU.GPU3D.NumVertices, (int)nds->GPU.GPU3D.FlushRequest,
+           nds->ARM9Read16(0x04000304), nds->ARM9Read32(0x04000000), nds->ARM9Read32(0x04001000), nds->ARM9Read32(0x040001A4));
+}
+
 int main(int argc, char** argv)
 {
     if(argc==2 && !strcmp(argv[1],"--build-info")) {
@@ -1789,6 +1828,18 @@ int main(int argc, char** argv)
     u64 last9 = nds->ARM9Timestamp, last7 = nds->ARM7Timestamp;
     u64 t0 = Platform::GetMSCount();
 
+    u32 lidClose = opt.count("lid-close") ? atoi(opt["lid-close"].c_str()) : ~0u, lidOpen = opt.count("lid-open") ? atoi(opt["lid-open"].c_str()) : ~0u;
+    bool lidAsleep = false;
+    // a second machine as the first one was started: the same ROM, BIOS and firmware, nothing else
+    auto fresh = [&]() -> NDS* {
+        NDSArgs a2; a2.ARM9BIOS = std::make_unique<ARM9BIOSImage>(); a2.ARM7BIOS = std::make_unique<ARM7BIOSImage>();
+        memcpy(a2.ARM9BIOS->data(), b9.data(), b9.size()); memcpy(a2.ARM7BIOS->data(), b7.data(), b7.size());
+        a2.Firmware = Firmware(fw.data(), fw.size()); a2.JIT = std::nullopt;
+        NDS* f = new NDS(std::move(a2));
+        NDSCart::NDSCartArgs c2; auto cart2 = NDSCart::ParseROM(rom.data(), rom.size(), nullptr, std::move(c2));
+        f->SetNDSCart(std::move(cart2)); f->Reset(); f->SetupDirectBoot(opt["rom"]); f->Start();
+        return f;
+    };
     for (curFrame = 0; curFrame < frames; curFrame++)
     {
         if (curFrame == saveAt && opt.count("save-state"))
@@ -1810,6 +1861,9 @@ int main(int argc, char** argv)
                 if (l.tx >= 0) { tx = l.tx; ty = l.ty; }
             }
         nds->SetKeyMask(~keys & 0xFFF);
+        // --lid-close N [--lid-open M]: the lid (docs/state-import.md, "Save states ... through the lid")
+        if (curFrame == lidClose) { nds->SetLidClosed(true); printf("LID closed at frame %u\n", curFrame); }
+        if (curFrame == lidOpen)  { nds->SetLidClosed(false); printf("LID opened at frame %u\n", curFrame); }
         if (tx >= 0)
         {
             // melonDS takes raw ADC/16; map pixels through the firmware's calibration
@@ -1843,6 +1897,13 @@ int main(int argc, char** argv)
             break;
         }
         nds->RunFrame();
+        if (lidClose != ~0u && curFrame >= lidClose)
+        {
+            bool z = nds->CPUStop & CPUStop_Sleep;
+            if (z != lidAsleep) { lidAsleep = z; LidReport(z ? "ASLEEP" : "AWAKE"); if (z && opt.count("lid-clobber")) LidClobber(atoi(opt["lid-clobber"].c_str()));
+                if (z && opt.count("lid-transplant")) { NDS* f = fresh(); TransplantSleep(nds, f, out + "/transplant", atoi(opt["lid-transplant"].c_str())); nds = f; printf("LID transplanted into a fresh machine\n"); } }
+            else if (!z && curFrame == lidClose + 300) LidReport("STILL AWAKE after 300 frames");
+        }
         IoFrameEnd(curFrame);
         G2DFrameEnd();
         for (int u = 0; u < UCount; u++) VFlush(u);

@@ -32,6 +32,9 @@ module nds_g3d_ring #(
     // side busy and the needed line's read misses its composition (MKDS's
     // pre-race pan: ~20 lines a frame shown as the rear plane)
     parameter bit          RPRI = 0,
+    // NDQ (timing only, same outputs; nds_top TSP_2D bit 2): the needed line's number is a register, not dline + 1, and sr_a
+    // loads on every clock of E_IDLE, chosen by cp_ok alone (#4403: dline -> need -> rd_ok / cp_ok -> sr_a, -0.401 ns)
+    parameter bit          NDQ = 0,
     // WYLD (with RPRI): a line's write gives way to the needed line's read at
     // each block boundary, not only between lines. A line write is 32 blocks
     // into the SDRAM write FIFO, which drains only while no read waits: one
@@ -60,6 +63,21 @@ module nds_g3d_ring #(
     // (RPRI is the needed line's), and a direct line taking the RAM's write port
     // voids a read (as a copy). 0: two slots by line parity (RC7)
     parameter bit          RING3 = 0,
+    // FENCE: a line counts as in SDRAM once its own last word has left the shared write FIFO (the FIFO's pop count has
+    // reached the write count taken after that word), not only when the whole FIFO is empty: with the bus full of
+    // reads the FIFO, which the bottom screen also writes, is never seen empty for tens of lines and the needed
+    // line is not read (C.O.P. with G3D_TCSK: 33 delivery-late lines). One line's fence at a time
+    parameter bit          FENCE = 0,
+    // FGI: a frame start in E_IDLE also cancels the write, read or copy that clock begins. Without it (0.6.0) the operation runs on into the new
+    // frame without drop: a write ends with wdone at the OLD line + 1, so every line before it counts as in SDRAM and the new frame shows the last
+    // frame's lines until they are drawn; a copy or a read's last block marks an old line as there. Needs a frame started over an unfinished one
+    parameter bit          FGI = 0,
+    // RA: the line's read asks for its next block while the last one's words still come (one ahead), so a request of the
+    // ring waits at the SDRAM bus from the line's first block to its last: a block costs its place on the bus, not a whole
+    // round trip, and no write chain that is not urgent starts between two blocks. Only where the engine's next step is the
+    // read's next block anyway (RPRI, the needed line's read, no line-buffer copy due). The words come in the requests' order.
+    // Not with GX_SPILL (nds_gpu3d's g_sparb takes one block at a time)
+    parameter bit          RA = 0,
     parameter logic [23:0] BASEW = 24'h080000 // SDRAM word (4 bytes) address of byte 0x200000
 ) (
     input  logic         clk,
@@ -99,6 +117,8 @@ module nds_g3d_ring #(
     input  logic         rg_rack,
     input  logic         rg_rvalid,
     input  logic [31:0]  rg_rdata,
+    input  logic [8:0]   rg_wfill,      // FENCE: that FIFO's words written and not popped, and words popped, mod 512 (both
+    input  logic [8:0]   rg_wpcnt,      //   from one view of the pops, so their sum is the words written); a 256-word FIFO
     input  logic         rg_wdrained    // every word written so far has reached SDRAM (lags; drops after a write)
 );
     // ---- the display side: d is the line being composed (as nds_gpu3d's dline)
@@ -114,6 +134,10 @@ module nds_g3d_ring #(
 
     // ---- write side
     logic [8:0]  wdone;             // lines below wdone are written (into the write FIFO)
+    logic        fn_v;              // FENCE: a fence is out: lines below fn_l are in SDRAM at pop count fn_t
+    logic [8:0]  fn_l, fn_t;
+    wire  [8:0]  fn_rem = fn_t - rg_wpcnt;                                // pops still due: at most 256; 0, or 480 and up once passed
+    wire         fn_done = fn_rem == 9'd0 || fn_rem[8:5] == 4'b1111;
     logic [8:0]  wdone_q, wsafe;    // lines below wsafe have reached SDRAM: wdone a clock old, taken while drained
     // staging: 4 lines (slot = y[1:0]). The raster holds about three lines
     // between the store and its final pass, so the store may stream up to
@@ -168,8 +192,29 @@ module nds_g3d_ring #(
     logic        rd_on;             // a line is being read into slot rd_y[0]
     logic [7:0]  rd_y;
     logic [2:0]  rk;                // word within the block
+    logic        ah_q, ah_o;        // RA: the next block is asked for, not taken yet / taken, its words due after this block's
+    logic [4:0]  rqb_r;             // RA: the next request's block
     // the next line the display needs: d + 1 while composing d (0 before the frame's first)
-    wire  [7:0]  need = d_on ? dline + 8'd1 : 8'd0;
+    wire  [7:0]  need_c = d_on ? dline + 8'd1 : 8'd0;
+    wire  [7:0]  need;
+    generate if (NDQ) begin : g_ndq
+        logic [7:0] need_r = 8'd0;      // (dline and d_on change only here too)
+        always_ff @(posedge clk)
+            if (rst || frame_go) need_r <= 8'd0;
+`ifdef RING_NDQ_MUT
+            else if (go_q) need_r <= l3d_line + {7'd0, d_on};       // (mutant: the frame's first composition not counted)
+`else
+            else if (go_q) need_r <= l3d_line + 8'd1;
+`endif
+        assign need = need_r;
+`ifndef ALTERA_RESERVED_QIS
+        always_ff @(posedge clk) if (!rst && need_r !== need_c) $error("nds_g3d_ring NDQ: need %0d, dline + 1 is %0d", need_r, need_c);
+`endif
+    end else begin : g_ndc
+        assign need = need_c;
+    end endgenerate
+    // (NDQ) nothing reads sr_a in E_IDLE (st_ra there is wdone's). A write starts only with cp_ok 0 (RPRI: r_pend has it), a copy only with it 1
+    localparam bit SRI = NDQ && RPRI && !RING3;
     // direct: the raster's line is the one needed next (and not being read):
     // its pixels go into the read buffer as well, so a line finished just in
     // time does not wait for its SDRAM round trip
@@ -318,7 +363,7 @@ module nds_g3d_ring #(
     assign rg_wreq  = est == E_WDAT;
     assign rg_waddr = BASEW + {8'd0, st_t[w_slot], w_slot, blk, w};
     assign rg_wdata = {9'd0, st_q};
-    assign rg_rreq  = est == E_RREQ;
+    assign rg_rreq  = est == E_RREQ || (RA && ah_q);
     logic [11:0] rh_n;              // RH_AT: clocks since the last line's composition began
     // rh_n >= RH_AT (as 12 bits) against the constant's bits from the bottom up, as logic: no carry chain
     function automatic logic rh_late(input logic [11:0] v);
@@ -334,7 +379,7 @@ module nds_g3d_ring #(
     endfunction
     always_ff @(posedge clk) begin
         if (rst || l3d_go || RH_AT == 0) rh_n <= 12'd0;
-        else if (rh_n != 12'hFFF) rh_n <= rh_n + 12'd1;
+        else if (!rh_late(rh_n)) rh_n <= rh_n + 12'd1;   // (stops at RH_AT: rh_late is its only reader; aa-grind 2026-12-19)
 `ifdef S2C_RH_ALL
         // S2c priority-only run (simulation only): every ring read urgent while the display runs
         rg_hurry <= !rst && d_on && rd_on;
@@ -342,16 +387,33 @@ module nds_g3d_ring #(
         rg_hurry <= RH_AT != 0 && !rst && d_on && rd_on && rd_y == need && rh_late(rh_n);
 `endif
     end
-    assign rg_raddr = BASEW + {8'd0, rd_y, rblk, 3'd0};
+`ifdef RING_RA_MUT
+    wire  [4:0]  rqb = rblk;                                                     // (mutant: the block whose words come now asked for again)
+`else
+    wire  [4:0]  rqb = RA ? rqb_r : rblk;
+`endif
+    wire         ah_go = RA && RPRI && r_pend && rqb != 5'd0 && !drop && !lc_pend && !frame_go;
+    assign rg_raddr = BASEW + {8'd0, rd_y, rqb, 3'd0};
 
     always_ff @(posedge clk) begin
         if (rst) begin
             wdone <= 9'd0; wdone_q <= 9'd0; wsafe <= 9'd0;
             st_full <= 4'b0000; rb_v <= 3'b000; rd_on <= 1'b0; est <= E_IDLE; drop <= 1'b0; dir <= 1'b0; rb_p <= 3'b000;
-            st_pres <= 4'b0000; w_mid <= 1'b0;
+            st_pres <= 4'b0000; w_mid <= 1'b0; fn_v <= 1'b0; ah_q <= 1'b0; ah_o <= 1'b0;
         end else begin
             wdone_q <= wdone;
             if (rg_wdrained) wsafe <= wdone_q;
+            else if (FENCE && fn_v && fn_done) wsafe <= fn_l;
+            // (wdone_q: a clock after the line's last word was taken, which the write count then holds)
+            if (fn_v && (fn_done || rg_wdrained)) fn_v <= 1'b0;
+            else if (FENCE && !fn_v && wdone_q == wdone && wdone_q != wsafe) begin
+                fn_v <= 1'b1; fn_l <= wdone_q;
+`ifdef RING_FENCE_MUT
+                fn_t <= rg_wpcnt;                       // (mutant: the line's words not waited for)
+`else
+                fn_t <= rg_wpcnt + rg_wfill;
+`endif
+            end
             if (px_valid && px_x == 8'd0) dir <= dir_now;
             if (px_valid && px_x == 8'd0) st_pres[px_y[1:0]] <= 1'b0;   // the slot's new line begins
             if (px_valid && px_x == 8'hFF) begin
@@ -362,6 +424,11 @@ module nds_g3d_ring #(
                 // writes first (a full staging stops the raster; the read has
                 // the rest of the line), and a read gives way after each block
                 E_IDLE: begin
+`ifdef RING_SRI_MUT
+                    if (SRI) sr_a <= {wdone[1:0], WYLD && w_mid ? blk : 5'd0, 3'd0};      // (mutant: a copy from the write's slot)
+`else
+                    if (SRI) sr_a <= cp_ok ? {tgt[1:0], 8'd0} : {wdone[1:0], WYLD && w_mid ? blk : 5'd0, 3'd0};
+`endif
                     // LLR: a late line's copy first (its composition is near)
                     if (lc_pend && lc_ok) begin
                         lc_y_raw <= need; lc_y3_raw <= m3(need); lc_x_raw <= 9'd0;
@@ -375,15 +442,16 @@ module nds_g3d_ring #(
                         // (WYLD: a paused write resumes at its block; w_slot is wdone[1:0] then too)
                         w_mid <= 1'b0;
                         blk <= WYLD && w_mid ? blk : 5'd0;
-                        sr_a <= {wdone[1:0], WYLD && w_mid ? blk : 5'd0, 3'd0};
+                        if (!SRI) sr_a <= {wdone[1:0], WYLD && w_mid ? blk : 5'd0, 3'd0};
                         est <= E_WDAT;
                     end else if (rd_on && !drop) begin
                         est <= E_RREQ;                        // the line being read: its next block
                     end else if (cp_ok) begin
                         cp_y <= tgt; cp_s <= tgt[1:0]; cp_x_q <= 9'd0; cp_ab <= 1'b0; rb_v[tgt_s] <= 1'b0; cp_r <= tgt_s;
-                        sr_a <= {tgt[1:0], 8'd0}; est <= E_COPY;
+                        if (!SRI) sr_a <= {tgt[1:0], 8'd0};
+                        est <= E_COPY;
                     end else if (rd_ok) begin
-                        rd_y <= tgt; rd_on <= 1'b1; rb_v[tgt_s] <= 1'b0; rblk <= 5'd0; est <= E_RREQ; rd_s <= tgt_s; rd_ab <= 1'b0;
+                        rd_y <= tgt; rd_on <= 1'b1; rb_v[tgt_s] <= 1'b0; rblk <= 5'd0; rqb_r <= 5'd0; est <= E_RREQ; rd_s <= tgt_s; rd_ab <= 1'b0;
                     end
                 end
                 E_WDAT: if (rg_wack) begin
@@ -396,7 +464,7 @@ module nds_g3d_ring #(
                         end else if (WYLD && RPRI && r_pend) begin est <= E_IDLE; w_mid <= 1'b1; end
                     end
                 end
-                E_RREQ: if (rg_rack) begin rk <= 3'd0; est <= E_RDAT; end
+                E_RREQ: if (rg_rack) begin rk <= 3'd0; est <= E_RDAT; rqb_r <= rqb_r + 5'd1; end
                 E_LCOPY: begin
                     lc_pv <= ll_ack; lc_px <= lc_x[7:0];
                     if (ll_ack) begin lc_x_raw <= lc_x + 9'd1; if (COPY_SHARE) cp_x_q <= lc_x + 9'd1; end
@@ -420,27 +488,46 @@ module nds_g3d_ring #(
                         est <= E_IDLE;
                     end
                 end
-                default: if (rg_rvalid) begin           // E_RDAT
+                default: begin                          // E_RDAT
+                  if (RA && ah_q && rg_rack) begin ah_q <= 1'b0; ah_o <= 1'b1; rqb_r <= rqb_r + 5'd1; end
+                  else if (ah_go && !ah_q && !ah_o && !(rg_rvalid && rk == 3'd7)) ah_q <= 1'b1;
+                  if (rg_rvalid) begin
                     rk <= rk + 3'd1;
                     if (RING3 && rb_we_px) rd_ab <= 1'b1;   // the direct line took the word's write: void
                     if (rk == 3'd7) begin
                         rblk <= rblk + 5'd1;
-                        if (drop) begin drop <= 1'b0; rd_on <= 1'b0; end
+`ifdef RING_RA_DROP_MUT
+                        if (drop) begin drop <= 1'b0; rd_on <= 1'b0; end                       // (mutant: only one of the two blocks out swallowed)
+`else
+                        if (drop) begin if (!(RA && (ah_q || ah_o))) begin drop <= 1'b0; rd_on <= 1'b0; end end   // (RA: once no other is out)
+`endif
                         else if (rblk == 5'd31) begin
                             if (!(RING3 && (rd_ab || rb_we_px))) begin rb_v[rd_rs] <= 1'b1; rb_y[rd_rs] <= rd_y; rb_p[rd_rs] <= 1'b0; end
                             rd_on <= 1'b0;
                         end
-                        est <= E_IDLE;
+                        // RA: on with the block asked for: its words come next, or its request still waits
+`ifdef RING_RA_DROP_MUT
+                        if (drop) begin ah_o <= 1'b0; ah_q <= 1'b0; est <= E_IDLE; end else
+`endif
+                        if (RA && (ah_o || (ah_q && rg_rack))) ah_o <= 1'b0;
+                        else if (RA && ah_q) begin ah_q <= 1'b0; est <= E_RREQ; end
+                        else est <= E_IDLE;
                     end
+                  end
                 end
             endcase
             if (frame_go) begin
                 wdone <= 9'd0; wdone_q <= 9'd0; wsafe <= 9'd0; st_full <= 4'b0000; rb_v <= 3'b000; rb_p <= 3'b000; dir <= 1'b0;
                 if (est == E_LCOPY) est <= E_IDLE;              // (a line-buffer copy: dropped)
-                st_pres <= 4'b0000; w_mid <= 1'b0;
+                st_pres <= 4'b0000; w_mid <= 1'b0; fn_v <= 1'b0;
                 if (est == E_COPY) begin cp_ab <= 1'b1; end    // (the copy's last clock leaves rb_v clear)
                 else if (est != E_IDLE) drop <= 1'b1;          // a request once out completes
-                else rd_on <= 1'b0;                            // a read between its blocks: dropped
+                else begin
+                    rd_on <= 1'b0;                             // a read between its blocks: dropped
+`ifndef RING_FGI_MUT
+                    if (FGI) est <= E_IDLE;                    // ... and what this clock was about to begin (mutant: only the read)
+`endif
+                end
             end
         end
     end

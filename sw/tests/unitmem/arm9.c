@@ -45,6 +45,17 @@ K static void k_raw(u32 b, u32 it)   /* STR then LDR of the same word, 32 pairs 
 K static void k_fix(u32 b, u32 it)   { BODY("", ".rept 64\nldr r0, [r1]\n.endr\n", ""); }
 K static void k_fixs(u32 b, u32 it)  { BODY("", ".rept 64\nstr r0, [r1]\n.endr\n", ""); }
 
+/* 8 stores an iteration, round BG0OFS..BG3OFS and BG2PA..BG2Y: never the same register twice in a row (a queue of
+   register copies can't merge them: nds_fabric SS_Q) */
+K static void k_ior(u32 b, u32 it)   { BODY("", ".set i, 0\n.rept 8\nstr r0, [r1, #i]\n.set i, i + 4\n.endr\n", ""); }
+
+#ifdef UNITVR
+K static void k_ldrh64(u32 b, u32 it) { BODY("", ".set i, 0\n.rept 64\nldrh r0, [r1, #i]\n.set i, i + 2\n.endr\n", ""); }
+K static void k_rmwh(u32 b, u32 it)   { BODY("", ".set i, 0\n.rept 32\nldrh r0, [r1, #i]\nstrh r0, [r1, #i]\n.set i, i + 2\n.endr\n", ""); }
+K static void k_rmwo(u32 b, u32 it)   { BODY("", ".set i, 0\n.rept 32\nldrh r0, [r1, #i]\nstrh r0, [r1, #(i ^ 16)]\n.set i, i + 2\n.endr\n", ""); }
+K static void k_rmwf(u32 b, u32 it)   { BODY("add r3, r1, #4096\n", ".set i, 0\n.rept 32\nldrh r0, [r1, #i]\nstrh r0, [r3, #i]\n.set i, i + 2\n.endr\n", ""); }
+#endif
+
 /* NOP sled: entry at sled + 4 (1024 - n) runs n NOPs */
 __attribute__((target("arm"), naked, aligned(32))) static void sled(void)
 {
@@ -116,6 +127,20 @@ static u32 time_k(Kern k, u32 b, u32 it, int flush)
     }
     return best;
 }
+/* one run of it iterations after a pause long enough to empty such a queue */
+static u32 time_q(Kern k, u32 b, u32 it)
+{
+    u32 best = ~0u;
+    for (int r = 0; r <= REPS; r++) {
+        k(b, 1);
+        for (volatile int w = 0; w < 400; w++) ;
+        u32 t0 = now32();
+        k(b, it);
+        u32 t = now32() - t0;
+        if (r && t < best) best = t;
+    }
+    return best;
+}
 static u32 per_x100(u32 t1, u32 t2, u32 d) { return ((t2 - t1) * 100 + d / 2) / d; }   /* t2 - t1 < 40M */
 
 static u32 sled_time(u32 n, int cold)
@@ -175,6 +200,63 @@ int main(void)
     R8(0x04000241) = 0x80;                       /* VRAM B: LCDC */
     POWCNT1 = POWCNT1 | (1u << 2) | (1u << 3);   /* 3D render + geometry on */
     u32 m = (u32)s_main;
+#ifdef UNITIO                                    /* the ROM unitio: ordinary I/O alone (unitmem's result block is full) */
+    res_begin("UNITIO", 4);
+    res_record(0, "LDRIO", per_x100(time_k(k_fix, 0x04000004, N1, 0), time_k(k_fix, 0x04000004, N2, 0), (N2 - N1) * 64), 1);
+    res_record(1, "STRIO", per_x100(time_k(k_fixs, 0x04000010, N1, 0), time_k(k_fixs, 0x04000010, N2, 0), (N2 - N1) * 64), 1);
+    /* stores to changing registers, the loop included: 8 -> 32 in a row, 64 -> 192 in a row (R84: 403 each) */
+    res_record(2, "STRIO8R",  per_x100(time_q(k_ior, 0x04000010, 1), time_q(k_ior, 0x04000010, 4), 24), 1);
+    res_record(3, "STRIOLNG", per_x100(time_q(k_ior, 0x04000010, 8), time_q(k_ior, 0x04000010, 24), 128), 1);
+    res_finish();
+    for (;;)
+        ;
+#endif
+#ifdef UNITVR                                    /* the ROM unitvr: VRAM read-modify-write, and LDM8 from VRAM, palette, OAM */
+    {
+        static const struct { const char *name; Kern k; u32 base, per; } vr[] = {
+            { "LDRHV",  k_ldrh64, 0x06820000, 64 },     /* one halfword after the other */
+            { "RMWH",   k_rmwh,   0x06820000, 32 },     /* a pair LDRH + STRH of it, one halfword after the other (DS 11.1-11.9 with its loop) */
+            { "RMWSAME", k_rmwo,  0x06820000, 32 },     /* a pair: LDRH, STRH of the halfword 16 bytes on, in the line it reads */
+            { "RMWFAR", k_rmwf,   0x06820000, 32 },     /* a pair: LDRH, STRH 4 KB on: another line */
+            { "LDM8V",  k_ldm,    0x06820000, 16 },     /* DS 1910 */
+            { "LDM8P",  k_ldm,    0x05000000, 16 },
+            { "LDM8O",  k_ldm,    0x07000000, 16 },     /* DS 1110 */
+            { "LDM8IO", k_ldm,    0x04000000, 16 },
+        };
+        res_begin("UNITVR", 8);
+        for (int i = 0; i < 8; i++)
+            res_record(i, vr[i].name, per_x100(time_k(vr[i].k, vr[i].base, N1, 0), time_k(vr[i].k, vr[i].base, N2, 0), (N2 - N1) * vr[i].per), 1);
+        res_finish();
+        for (;;)
+            ;
+    }
+#endif
+#ifdef UNITPH                                    /* the ROM unitph: VRAM rows at 32 start times each: least, mean, most a unit (x 100) */
+    dc_flush_all();
+    res_begin("UNITPH", 12);
+    for (int k = 0; k < 4; k++) {
+        static const char *const nm[12] = { "VMMIN", "VMMEAN", "VMMAX", "LVMIN", "LVMEAN", "LVMAX", "SHMIN", "SHMEAN", "SHMAX", "SVMIN", "SVMEAN", "SVMAX" };
+        u32 lo = ~0u, hi = 0, sum = 0;
+        for (int r = 0; r < 33; r++) {
+            for (volatile int w = 0; w < 7 + 11 * r; w++) ;
+            u32 t0 = now32();
+            if (k == 0) {
+                R32(0x040000D4) = 0x06820000; R32(0x040000D8) = m + 0x18000;
+                R32(0x040000DC) = (1u << 26) | 1024 | (1u << 31);
+                while (R32(0x040000DC) & (1u << 31)) ;
+            } else (k == 1 ? k_ldr : k == 2 ? k_strh : k_str)(0x06820000, N2);
+            u32 t = now32() - t0;
+            if (!r) continue;                    /* the code into the I-cache */
+            sum += t; if (t < lo) lo = t; if (t > hi) hi = t;
+        }
+        res_record(k * 3, nm[k * 3], (lo * 100 + 512) / 1024, 1);
+        res_record(k * 3 + 1, nm[k * 3 + 1], (sum * 25 + 4096) / 8192, 1);
+        res_record(k * 3 + 2, nm[k * 3 + 2], (hi * 100 + 512) / 1024, 1);
+    }
+    res_finish();
+    for (;;)
+        ;
+#endif
     const Row rows[] = {
         { "LDRDTCM",  k_ldr,      DTCM_DATA, 0, 64 },   /* DS 54 */
         { "LDM8DTCM", k_ldm,      DTCM_DATA, 0, 16 },   /* 416 */

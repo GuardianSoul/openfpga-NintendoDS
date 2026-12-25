@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # nds_psram B8 + BW (block writes) against a shadow memory (tb_bw.sv).
-#   bw_test.sh [seeds] [reqs]        bw_test.sh mutate [seeds] [reqs]   (planted faults must fail)
+#   bw_test.sh [seeds] [reqs]        bw_test.sh mutate [seeds] [reqs]   (planted faults must fail; env ONLY="11 12": these)
 # env: STREAM, CWF (block reads from their word, as the card), BW_EARLY (the chips start on a block's first word),
 # SBW (nds_psram SBW: block writes as synchronous bursts at LC 6, write latency 7; the chips modelled as the Pocket's, W_ADJ 1);
 # a seed passes when the tb says PASS and nds_psram printed no ERROR (its BW_EARLY word-order check)
@@ -11,8 +11,8 @@ mode=check; [ "${1:-}" = mutate ] && { mode=mutate; shift; }
 seeds=${1:-8}; reqs=${2:-3000}
 out=build/bw_test${OUT_SFX:-}; rm -rf "$out"; mkdir -p "$out"
 run() {   # run DIR DUT [DEFINE]
-    nice -n 10 verilator --binary --timing -O2 -j 3 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
-        --top-module tb_bw -GSTREAM=${STREAM:-0} -GCWF=${CWF:-0} -GBW_EARLY=${BW_EARLY:-0} -GSBW=${SBW:-0} ${3:+-D$3} --Mdir "$1/obj" \
+    nice -n 10 tools/verilator-locked --binary --timing -O2 -j 3 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+        --top-module tb_bw -GSTREAM=${STREAM:-0} -GCWF=${CWF:-0} -GBW_EARLY=${BW_EARLY:-0} -GSBW=${SBW:-0} -GB16=${B16:-0} -GSBW_LC=${SBW_LC:-6} ${3:+-D$3} --Mdir "$1/obj" \
         rtl/mem/psx_pq_psram.sv "$2" sim/phase1/cram_model.sv sim/phase1/sim_prims.sv \
         sim/pocket/psram_eq/tb_h1_eq.sv sim/pocket/psram_eq/tb_bw.sv > "$1/build.log" 2>&1 \
         || { grep -E "%Error" "$1/build.log" | head >&2; echo 0; return; }
@@ -29,12 +29,15 @@ if [ $mode = check ]; then
     echo "bw_test (STREAM ${STREAM:-0} CWF ${CWF:-0} BW_EARLY ${BW_EARLY:-0} SBW ${SBW:-0}): $p/$seeds PASS"; [ "$p" = "$seeds" ]; exit
 fi
 verdict() { if [ "$2" = "$seeds" ]; then echo "mutant $1 MISSED"; else echo "mutant $1 caught ($((seeds - $2))/$seeds seeds fail)"; fi; }
+ONLY=${ONLY:-}
 mut() {   # mut N OLD NEW: a text mutant of nds_psram.sv
+    [ -z "$ONLY" ] || [[ " $ONLY " == *" $1 "* ]] || return 0
     mkdir -p "$out/m$1"; python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); assert s.count(sys.argv[2])==1, 'mutant $1 not applied'; open(sys.argv[4],'w').write(s.replace(sys.argv[2], sys.argv[3]))" \
         rtl/pocket/nds_psram.sv "$2" "$3" "$out/m$1/dut.sv"
     verdict "$1" "$(run "$out/m$1" "$out/m$1/dut.sv")"
 }
 mutd() {  # mutd N DEFINE: a mutant behind `ifdef DEFINE in nds_psram.sv
+    [ -z "$ONLY" ] || [[ " $ONLY " == *" $1 "* ]] || return 0
     mkdir -p "$out/m$1"; verdict "$1 ($2)" "$(run "$out/m$1" rtl/pocket/nds_psram.sv "$2")"
 }
 mut 1 "if (req_n8w && wi != {!req_w4, 2'b11}) begin wi <= wi + 3'd1; state <= WR; end" "if (req_n8w && wi != {!req_w4, 2'b10}) begin wi <= wi + 3'd1; state <= WR; end"
@@ -52,4 +55,7 @@ mutd 8 PSRAM_BWW_MUT
 # SBW: the burst's words a word late; the write latency at LC (the Pocket's chips write at LC + 1)
 [ "${SBW:-0}" != 0 ] && mutd 9 PSRAM_SWQ_MUT
 [ "${SBW:-0}" != 0 ] && mut 10 ".wlat(PSB != 0 ? wlat_rt : 4'(SBW_LC + 1))" ".wlat(PSB != 0 ? wlat_rt : 4'(SBW_LC))"
+# B16: the second burst from the first's line; a 64-byte read starting at its word
+[ "${B16:-0}" != 0 ] && mut 11 "b_word[3] | (B16 != 0 && sec)" "b_word[3]"
+[ "${B16:-0}" != 0 ] && mut 12 "B16 != 0 && s_n16 ? {s_addr[BWW-1:4], 4'b0000}" "B16 != 0 && s_n16 ? {s_addr[BWW-1:4], 1'b0, s_addr[2:0]}"
 true

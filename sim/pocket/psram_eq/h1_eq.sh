@@ -9,7 +9,7 @@ mode=check; [ "${1:-}" = mutate ] && { mode=mutate; shift; }
 seeds=${1:-8}; reqs=${2:-3000}
 out=build/h1_eq; rm -rf "$out"; mkdir -p "$out"
 run() {   # run DIR DUT: build, run the seeds, print the pass count
-    verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+    tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
         --top-module tb_h1_eq --Mdir "$1/obj" rtl/mem/psx_pq_psram.sv rtl/mem/psx_psram_pair.sv rtl/pocket/nds_x2b.sv "$2" \
         sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_h1_eq.sv > "$1/build.log" 2>&1 \
         || { grep -E "%Error" "$1/build.log" | head >&2; echo 0; return; }

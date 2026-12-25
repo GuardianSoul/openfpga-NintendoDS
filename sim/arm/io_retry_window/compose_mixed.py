@@ -5,7 +5,7 @@ exec(compile(Path(__file__).with_name('run.py').read_text().split('models={}')[0
 import importlib.util
 BASE='6c9a40e25c7d96f708041dc25f6a21a5f3a99eed'
 CPU=['rtl/arm/'+x+'.sv'for x in 'arm_pkg arm_regfile arm_mul arm_thumb arm_core arm9_ram arm9_mem arm_cpu'.split()]
-FILES=CPU+['rtl/mem/psx_pq_psram.sv','sim/phase1/sim_prims.sv','sim/pocket/psram_if4/cram_model.sv','rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv','rtl/ds/nds_fabric.sv','rtl/ds/nds_mr_arb.sv','rtl/pocket/nds_psram.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_io.sv']
+FILES=CPU+['rtl/mem/psx_pq_psram.sv','sim/phase1/sim_prims.sv','sim/pocket/psram_if4/cram_model.sv','rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv','rtl/ds/nds_fabric.sv','rtl/ds/nds_mr_arb.sv','rtl/pocket/nds_psram.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_io.sv']
 def build(n):
  d=G/('mixed-'+n);d.mkdir(exist_ok=True);inputs=[]
  for f in FILES:

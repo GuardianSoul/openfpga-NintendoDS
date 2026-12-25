@@ -1,11 +1,15 @@
-"""The lighting unit's start behind a stop (gpu3d_gxlight `quiet`): how close to a dispatch (NX = DISP) the card image
-(up3mc) writes a word the unit snoops. A DISP in I at clock t writes the register file at t + 2; the front pops a waiting
+"""The lighting unit's start behind a stop (gpu3d_gxlight `quiet`): how close to a dispatch (NX = DISP) an image
+(luq.py up3mc | up3mfn | up3mx; up3mc by default) writes a word the unit snoops. A DISP in I at clock t writes the register file at t + 2; the front pops a waiting
 NORMAL at t + 1 at the earliest, and the unit reads its light mask at that edge and its tables from t + 2 on (a table read
 sees writes up to the clock before). So without S_DLY the light mask (CATTR) must not be written in the DISP word or the
 one before it, nor any other snooped word in the DISP word itself. Prints every violation; exit 1 if there is one."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.update(GX_USORT="1", GX_LUNIT="1", GX_VFIN="2", GX_FF="1", GX_PAR="3", GX_MS="1", GX_CM="1")
+im = sys.argv[1] if len(sys.argv) > 1 else "up3mc"
+if im not in ("up3mc", "up3mfn", "up3mx"): sys.exit("no such image")
+if im != "up3mc": os.environ.update(GX_FBS="1", GX_LFU="1")
+if im == "up3mx": os.environ.update(GX_VMM="1", GX_CLU="1", GX_CULU="1", GX_TG3="1", GX_M32="1")
 import ucode as u
 E, P = u.E, u.P_
 P.assemble()
@@ -39,5 +43,5 @@ for a in sorted(P.reached):
     if hit(a, TAB | {u.CATTR}): bad += 1; print(f"DISP word {a:#x} ({lab(a)}) writes {writes(a)}")
     for p in pred.get(a, ()):
         if writes(p) == (u.CATTR, 0): bad += 1; print(f"the word before DISP {a:#x} ({lab(a)}), {p:#x}, writes CATTR")
-print(f"{n} dispatches reached, {bad} too close")
+print(f"{im}: {n} dispatches reached, {bad} too close")
 sys.exit(1 if bad else 0)

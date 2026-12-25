@@ -251,7 +251,22 @@ module gpu3d_edge #(
     wire        toon_e = STAGE == 2 ? l_toon : toon_i;
     wire        plus = sd ? ~facing : facing;
     logic [3:0] cur, nxt;
-    logic [115:0] va, vb;
+    // VBR (STAGE 2 with PFE and VREG): vb is the vertex RAM's registered output itself, not a copy of it. The
+    // prefetch reads cur, then nxt (vb, from pf_st 2 on) and leaves the read address on nxt; the address moves
+    // only when the next prefetch starts (pf_st 1: cur), whose data reaches vm_rdata three clocks after that
+    // start, where the copy changed four clocks after it. The edge's last read of va/vb (an item's iab load) is at
+    // most two clocks after the start (PFE's rule above), so every read sees the same vertex. Exact: the copy's
+    // 74 registers go (docs/results/ndsplay059-room); the sim check VBR below compares the copy it replaces.
+    // STAGE 1 with VREG likewise: X_L2 reads nxt (vb) and the address stays on {bank, nxt} until the next start's
+    // walk (WL0) or X_L0 asks for cur; everything after X_L2 that reads vb (W in X_E - X_H, the handover's W) is
+    // before that, as the handover is taken in the clock the next start can be (its data lands two clocks later)
+    localparam bit VBR = (STAGE == 2 && PFE && VREG) || (STAGE == 1 && VREG);
+    logic [115:0] va, vb_r;
+`ifdef G3D_VBR_MUT
+    wire  [115:0] vb = VBR ? vm_ram : vb_r;             // (mutant: the RAM's output a clock before its register)
+`else
+    wire  [115:0] vb = VBR ? vm_rdata : vb_r;
+`endif
     logic [9:0] t_xmin, t_xmax, ix_q;
     logic       xv_go;               // X_E done: xval is formed next cycle
     logic [9:0] ixp;                    // ix, formed in X_D (the factor's multiply starts from it)
@@ -315,6 +330,14 @@ module gpu3d_edge #(
         else if (kv == 4'd7 || (TOONR && kv == 4'd1 && toon_e)) sel_ab = {25'(v_a(va, 3'd0) & ~17'hF), 25'(v_a(vb, 3'd0) & ~17'hF)};
         else                 sel_ab = {25'(v_a(va, 3'(kv - 4'd1))), 25'(v_a(vb, 3'(kv - 4'd1)))};
     endfunction
+    // STAGE2_PRE_SUB (X_IL unused): every iab load is sel_ab of the k it loads, X_YF's (0, or the linear edge's first
+    // item) or X_IP's next, so one sel_ab of that k instead of three selects and a 3:1 load mux (aa-grind 2026-12-19)
+    wire  [3:0] k_ip_n = (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1;
+`ifdef G3D_KLD_MUT
+    wire  [3:0] k_ld = (xs == X_IP) ? k_ip_n : 4'd1;   // (mutant: a perspective edge starts at item 1)
+`else
+    wire  [3:0] k_ld = (xs == X_IP) ? k_ip_n : (lin ? ((wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1) : 4'd0);
+`endif
     assign it_a = iab[49:25];
     assign it_b = iab[24:0];
     // The split edge interpolator uses this multiplier only for depth
@@ -369,8 +392,16 @@ module gpu3d_edge #(
         $error("gpu3d_edge: handover width %0d is too small", HW);
 `endif
     always_comb begin
+`ifdef G3D_VBR_MUT2
+        if (STAGE == 2) vm_raddr = {ld_idx[BKW+7:8], (pf_st == 3'd1 || xs == X_YF || (!PFE && xs == X_BL0)) ? ld_idx[7:4] : ld_idx[3:0]};  // (mutant: the address leaves nxt in X_YF)
+`else
         if (STAGE == 2) vm_raddr = {ld_idx[BKW+7:8], (pf_st == 3'd1 || (!PFE && xs == X_BL0)) ? ld_idx[7:4] : ld_idx[3:0]};
+`endif
+`ifdef G3D_VBR1_MUT
+        else            vm_raddr = {bank, (xs == X_L0 || xs == X_E || (WL0 && xs == X_WALK)) ? cur : nxt};   // (mutant: stage 1's address leaves nxt in X_E)
+`else
         else            vm_raddr = {bank, (xs == X_L0 || (WL0 && xs == X_WALK)) ? cur : nxt};
+`endif
         rom_addr = 9'(v_y(vm_rdata) - v_y(va) - 8'd1);
     end
     wire dv_idle = !dv_busy && !dv_start;
@@ -534,7 +565,7 @@ module gpu3d_edge #(
         X_BL0: if (STAGE != 1 && !PFE) xs <= VREG ? X_BLW : X_BL1;
         X_BLW: if (STAGE != 1 && !PFE) xs <= X_BL1;
         X_BL1: if (STAGE != 1 && !PFE) begin va <= vm_rdata; xs <= X_BL2; end
-        X_BL2: if (STAGE != 1 && !PFE) begin vb <= vm_rdata; xs <= X_Z; end
+        X_BL2: if (STAGE != 1 && !PFE) begin vb_r <= vm_rdata; xs <= X_Z; end
         X_WALK: if (STAGE != 2) begin
             if (!dummy && y >= vys_q && cur != vbot) cur <= nxt;            // (nxt: vys_ra_n, below)
             else xs <= !WL0 ? X_L0 : VREG ? X_LW : X_L1;
@@ -545,7 +576,7 @@ module gpu3d_edge #(
         X_L2: if (STAGE != 2) begin
             logic [8:0] x0, x1, lo, hi, distance;
             logic descending, coincident;
-            vb <= vm_rdata;
+            vb_r <= vm_rdata;
             x0 = v_x(va); x1 = v_x(vm_rdata);
             descending = x1 < x0;
             coincident = x1 == x0;
@@ -779,13 +810,16 @@ module gpu3d_edge #(
                 if (aa_e && xmaj) begin
                     dv_start <= 1'b1; dv_num_q <= {14'b0, ylen, 10'b0}; dv_den <= 25'(xlen);
                 end
-                k <= 4'd0; iab <= sel_ab(4'd0); c_v <= 1'b0; c2_v <= 1'b0; lop <= 3'd0;
+                k <= 4'd0; c_v <= 1'b0; c2_v <= 1'b0; lop <= 3'd0;
+                if (!STAGE2_PRE_SUB) iab <= sel_ab(4'd0);
                 if (lin) begin
                     // W is constant on a linear edge; Z (W-buffer) is the one
                     // perspective item, done first (on X_IL; X_IP does it in turn)
                     w <= edge_w0;
-                    k <= (wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1; iab <= sel_ab((wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1);
+                    k <= (wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1;
+                    if (!STAGE2_PRE_SUB) iab <= sel_ab((wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1);
                 end
+                if (STAGE2_PRE_SUB) iab <= sel_ab(k_ld);
                 xs <= (lin && !DS_LIN17) ? X_IL : X_IP;
             end
         end
@@ -803,7 +837,7 @@ module gpu3d_edge #(
                 c_tb <= DS_TEXRND && it_lsh && (k == 4'd4 || k == 4'd5);
                 c_direct <= STAGE2_PRE_SUB ? (ylen == 0) : it_dir;
                 c_base <= STAGE2_PRE_SUB || it_dir ? it_a : (it_lt ? it_a : it_b);
-                k <= (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1; iab <= sel_ab((k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1);
+                k <= (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1; iab <= sel_ab(STAGE2_PRE_SUB ? k_ld : (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1);
             end else if (!c_v) xs <= X_FIN;
         end
         // linear: base + floor(d * factor / ylen), the quotient from the
@@ -859,7 +893,16 @@ module gpu3d_edge #(
             xs <= X_IDLE;
         end
         X_FIN: if (STAGE != 1 && (!cov_pend || dv_idle)) begin
-            if (cov_pend) xcovinc <= dv_q;
+            // (a Y-major edge, or AA off: step 0, gpu3d_front folds a Y-major edge's coverage into the start)
+            // a Y-major side's step is never read (aa-grind 2026-12-19): its parts 1 / 3 are one pixel, each starting with
+            // the coverage reset, and part 2 takes coverage 31 without it; so it is not cleared
+`ifdef G3D_XCI_DC
+            xcovinc <= cov_pend ? 10'(dv_q) : 10'h2A5;   // (the don't-care check: any value, the same frames)
+`elsif G3D_XCI_MUT
+            if (cov_pend) xcovinc <= 10'(dv_q) + 10'd1;   // (mutant: an X-major step one more)
+`else
+            if (cov_pend) xcovinc <= 10'(dv_q);
+`endif
             cov_pend <= 1'b0;
             busy <= 1'b0;
             xs <= X_IDLE;
@@ -900,9 +943,19 @@ module gpu3d_edge #(
                 3'd1: pf_st <= VREG ? 3'd2 : 3'd3;   // cur's address out
                 3'd2: pf_st <= 3'd3;
                 3'd3: begin va <= vm_rdata; pf_st <= 3'd4; end
-                default: begin vb <= vm_rdata; pf_ok <= 1'b1; pf_st <= 3'd0; end
+                default: begin vb_r <= vm_rdata; pf_ok <= 1'b1; pf_st <= 3'd0; end
             endcase
         end
+`ifndef SYNTHESIS
+        // VBR's check: in every clock that reads vb (Z's X_Z, X_YF's item 0/1 load, each X_IP item's iab load) the
+        // RAM's output is the copy the prefetch made (vb_r, kept in simulation)
+        if (VBR && STAGE == 1 && !rst && (xs == X_C || xs == X_D || xs == X_E || xs == X_F || xs == X_G || xs == X_H || xs == X_HO || ho_valid) && vb !== vb_r)
+            $error("gpu3d_edge VBR: stage 1's vb (the vertex RAM's output) differs from its copy (xs %0d)", xs);
+        if (VBR && STAGE == 2 && !rst && (xs == X_Z || xs == X_YF ||
+                (xs == X_IP && (k <= 4'd5 || (k == 4'd6 && wbuf_e) || (k == 4'd7 && toon_e && !TOONR)))) && vb !== vb_r)
+            $error("gpu3d_edge VBR: vb (the vertex RAM's output) differs from the prefetch's copy (xs %0d k %0d pf_st %0d)",
+                   xs, k, pf_st);
+`endif
         if (pw) case (pk)
             4'd0: w <= pv[15:0];
             4'd6: z <= pv[23:0];

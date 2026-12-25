@@ -84,7 +84,22 @@ module nds_arm7_port #(
     // fetch port (in a clock without a fetch, or taking the fetch's when two wait) and clears the matching way's valid
     // bit there the next clock (a fetch then is replayed); a fill writing that word meanwhile supersedes the clear.
     // A reset scrub clears every word first
-    parameter bit ITD = 1'b0
+    parameter bit ITD = 1'b0,
+    // PH0 (arm7_ds): the CPU asks only in its ph 0 clock and holds i_addr / d_addr through the next (they move at the
+    // edge that ends ph 1), the clock every ia_xa / da_xa use is in (under ia_v, da_v, su_v). The SRAM addresses' low
+    // bits [13:0] are the address's own in every region (xa_of), so they are the live address, not a register; only
+    // [17:14] (by region and WRAMCNT at the request) stay registered. A store's accept (ph 0) is followed by a ph 1
+    // clock without d_req, so da_x (a load the same clock as last clock's store update) is 0
+    parameter bit PH0 = 1'b0,
+    // 1 (with TPUMP): the data tags' clears do not write the old tag back (nds_lcache TDROP)
+    parameter bit TDROP = 1'b0,
+    // 1 (PH0, arm7_ds only): the core asks a refused load again with the same address and byte enables until it is answered (it stays in
+    // ES_MEM: an interrupt waits for the instruction's end, run low only pauses it), and holds them in between. So the port keeps no
+    // copy (rb_a, rp_be) and a waiting word (rb_v) is always the asking load's. arm_cpu's other cores drop loads: not for them
+    parameter bit LDH = 1'b0,
+    // 1: the store queue's 40 bits of address and data in an M10K block, not MLABs; 2: the fetch line's words too. The same registered
+    // read with the old word on a collision, as until 2026-12-20: spends a block each for about two LABs
+    parameter int SF_M10K = 0
 ) (
     input  logic        clk,
     input  logic        clk2,           // TPUMP: 2 x clk, phase 0, from the same PLL (nds_top clk_2x); else unused
@@ -200,6 +215,13 @@ module nds_arm7_port #(
     // the address is under su_v; it was su_a, a copy of dxa[17:2] taken at the accept)
     logic        su_v;
     logic [17:0] ia_xa, da_xa;          // last cycle's requests' SRAM addresses
+    logic [17:0] ia_xr, da_xr;          // (their registers; PH0: [17:14] only)
+`ifdef A7P_PH0_MUT
+    assign ia_xa = PH0 ? {ia_xr[17:14], dxa[13:0]} : ia_xr;     // (mutant: the data request's address)
+`else
+    assign ia_xa = PH0 ? {ia_xr[17:14], ixa[13:0]} : ia_xr;
+`endif
+    assign da_xa = PH0 ? {da_xr[17:14], dxa[13:0]} : da_xr;
     logic [3:0]  su_be;
     logic [31:0] su_d;
     // ---- caches: data, and tags with valid state (nds_lcache, M3)
@@ -328,7 +350,7 @@ module nds_arm7_port #(
     logic [31:0] wb_d;
     logic [3:0]  wb_be;
     logic        rp_v, rp_i;            // read on the fabric: fetch line (1) or data word (0)
-    logic [27:0] rp_a;
+    logic [27:4] rp_a;                  // the fetch line's address (a data read's is rb_a, loaded at its issue)
     logic [3:0]  rp_be;                 // a data read's byte enables (I/O reads with side effects)
     logic [1:0]  rp_k;                  // fetch line: word being read
     logic        rb_v;                  // finished data read
@@ -357,10 +379,10 @@ module nds_arm7_port #(
 
     wire il_hit0 = il_v[0] && il_a[0] == i_addr[27:4];
     wire il_hit1 = il_v[1] && il_a[1] == i_addr[27:4];
-    wire i_pend  = rp_v && rp_i && rp_a[27:4] == i_addr[27:4];   // its line is on its way
+    wire i_pend  = rp_v && rp_i && rp_a == i_addr[27:4];   // its line is on its way
     logic       d_blk;               // a main-RAM data read was refused the read slot (below)
     logic [4:0] d_blk_n;
-    wire d_hit   = rb_v && rb_a[27:2] == d_addr[27:2];
+    wire d_hit   = rb_v && (LDH || rb_a[27:2] == d_addr[27:2]);
 
     // hits of last cycle's requests
     generate if (ISA) begin : g_ihw
@@ -562,7 +584,7 @@ module nds_arm7_port #(
     always_ff @(posedge clk) if (!rst && ISA && ia_c && (ihw & (ihw - 4'd1)) != 4'd0) $error("nds_arm7_port: two fetch ways hit (%b)", ihw);
     // synthesis translate_on
     generate if (DW == 1) begin : g_dt1
-    nds_lcache #(.LB(DL), .TW(DTW), .CHECK(1), .CQ(2), .STYLE(TPUMP ? "M10K" : TAG_STYLE), .WLATE(TAG_WLATE), .PUMP(TPUMP), .INV_TAGGED(TPUMP), .MATCH_ONLY(TPUMP)) u_dtag (.clk, .clk2(TPUMP ? clk2 : 1'b0), .rst,
+    nds_lcache #(.LB(DL), .TW(DTW), .CHECK(1), .CQ(2), .STYLE(TPUMP ? "M10K" : TAG_STYLE), .WLATE(TAG_WLATE), .PUMP(TPUMP), .INV_TAGGED(TPUMP), .MATCH_ONLY(TPUMP), .TDROP(TDROP && TPUMP)) u_dtag (.clk, .clk2(TPUMP ? clk2 : 1'b0), .rst,
         .l_en(1'b1), .l_idx(dxa[DL+3:4]), .l_v(dv_q), .l_m(), .l_vn(), .l_tag(dtq),
         .c_idx(inv_addr[DL+3:4]), .c_v(dc_cv), .c_tag(dtq2), .c_hit(dc_match),
         .f_busy(fl_v && !fl_i), .f_idx(fl_a[DL+3:4]), .f_end(dt_we), .f_ok(fl_good), .f_tag(fl_a[17:DL+4]),
@@ -572,7 +594,7 @@ module nds_arm7_port #(
         localparam int DFW = DTW + 1;                 // a way's {valid, tag}
         logic [2*DFW-1:0] dtqp, dtq2p, d_word;
         logic             dvp, dmp;
-        nds_lcache #(.LB(DL), .TW(2 * DFW), .CHECK(1), .CQ(1), .STYLE("M10K"), .WLATE(TAG_WLATE), .PUMP(1'b1), .INV_TAGGED(1'b1), .MATCH_ONLY(1'b1), .WAYS(2)) u_dtag (.clk, .clk2(clk2), .rst,
+        nds_lcache #(.LB(DL), .TW(2 * DFW), .CHECK(1), .CQ(1), .STYLE("M10K"), .WLATE(TAG_WLATE), .PUMP(1'b1), .INV_TAGGED(1'b1), .MATCH_ONLY(1'b1), .WAYS(2), .TDROP(TDROP)) u_dtag (.clk, .clk2(clk2), .rst,
             .l_en(1'b1), .l_idx(dxa[DL+3:4]), .l_v(dvp), .l_m(dmp), .l_vn(), .l_tag(dtqp),
             .c_idx(inv_addr[DL+3:4]), .c_v(dc_cv), .c_tag(dtq2p), .c_hit(dc_match),
             .f_busy(fl_v && !fl_i), .f_idx(fl_a[DL+3:4]), .f_end(dt_we), .f_ok(1'b1), .f_tag(d_word),
@@ -600,7 +622,7 @@ module nds_arm7_port #(
         logic [DW-1:0]  dcvw, dmw, dmw_m;
         genvar w;
         for (w = 0; w < DW; w++) begin : g_w
-            nds_lcache #(.LB(DL), .TW(DTW), .CHECK(1), .CQ(2), .STYLE(TPUMP ? "M10K" : TAG_STYLE), .WLATE(TAG_WLATE), .PUMP(TPUMP), .INV_TAGGED(TPUMP), .MATCH_ONLY(TPUMP)) u_dtag (.clk, .clk2(TPUMP ? clk2 : 1'b0), .rst,
+            nds_lcache #(.LB(DL), .TW(DTW), .CHECK(1), .CQ(2), .STYLE(TPUMP ? "M10K" : TAG_STYLE), .WLATE(TAG_WLATE), .PUMP(TPUMP), .INV_TAGGED(TPUMP), .MATCH_ONLY(TPUMP), .TDROP(TDROP && TPUMP)) u_dtag (.clk, .clk2(TPUMP ? clk2 : 1'b0), .rst,
                 .l_en(1'b1), .l_idx(dxa[DL+3:4]), .l_v(dvw[w]), .l_m(dmw_m[w]), .l_vn(), .l_tag(dtqw[w]),
                 .c_idx(inv_addr[DL+3:4]), .c_v(dcvw[w]), .c_tag(dtq2w[w]), .c_hit(dmw[w]),
                 .f_busy(fl_v && !fl_i && fl_dw == 1'(w)), .f_idx(fl_a[DL+3:4]), .f_end(dt_we && fl_dw == 1'(w)), .f_ok(fl_good), .f_tag(fl_a[17:DL+4]),
@@ -629,14 +651,14 @@ module nds_arm7_port #(
     wire dm_set = !fs_dm && d_miss && (fl_v || i_miss) && !(fl_v && !fl_i && dx_fl);
 
     always_ff @(posedge clk) begin
-        ia_v <= i_req; ia_r <= ireg; ia_ok <= 1'b0; ia_xa <= ixa;
+        ia_v <= i_req; ia_r <= ireg; ia_ok <= 1'b0; ia_xr <= ixa;
         // ER: this lookup's word of the line being filled has landed (written by last clock: the read sees it)
 `ifdef A7P_ER_MUT
         ia_er <= ER && !ITD && i_req && ireg == 2'd2 && fl_v && fl_i && !fl_bad && !fl_kill && ixa[17:4] == fl_a;   // (mutant: any word)
 `else
         ia_er <= ER && !ITD && i_req && ireg == 2'd2 && fl_v && fl_i && !fl_bad && !fl_kill && ixa[17:4] == fl_a && fl_landed(ixa[3:2], fl_ws, fl_k);
 `endif
-        da_v <= d_req; da_r <= dreg; da_ok <= 1'b0; da_xa <= dxa;
+        da_v <= d_req; da_r <= dreg; da_ok <= 1'b0; da_xr <= dxa;
         // ERD: this load's word of the data line being filled has landed (written by last clock: the read sees it)
 `ifdef A7P_ERD_MUT
         da_er <= ERD && d_req && !d_we && dreg == 2'd2 && fl_v && !fl_i && !fl_bad && !fl_kill && dxa[17:4] == fl_a;   // (mutant: any word)
@@ -708,6 +730,8 @@ module nds_arm7_port #(
                     if (fs_dm || (dvw[0] && dvw[DW-1])) d_rr <= !d_rr;
 `ifdef A7P_DPKDM_MUT
                     fl_snap <= SNW'((dv_q && !fs_dm) || fs_dm ? dtqp_m : '0);              // (mutant: a remembered miss keeps the current lookup)
+`elsif A7P_TDSN_MUT
+                    fl_snap <= SNW'(!fs_dm ? dtqp_m : '0);                                 // (mutant: an invalid set's old tags come back)
 `else
                     fl_snap <= SNW'((dv_q && !fs_dm) ? dtqp_m : '0);
 `endif
@@ -757,12 +781,12 @@ module nds_arm7_port #(
                 busy <= 1'b0;
                 if (busy_w) wb_v <= 1'b0;
                 else if (!rp_i) begin
-                    rp_v <= 1'b0; rb_v <= 1'b1; rb_a <= rp_a; rb_d <= f_rdata;
+                    rp_v <= 1'b0; rb_v <= 1'b1; rb_d <= f_rdata;
                 end else begin
                     rp_k <= rp_k + 2'd1;
                     if (rp_k == 2'd3) begin
                         rp_v <= 1'b0;
-                        il_v[il_new] <= 1'b1; il_a[il_new] <= rp_a[27:4];
+                        il_v[il_new] <= 1'b1; il_a[il_new] <= rp_a;
                         il_new <= !il_new;
                     end
                 end
@@ -793,7 +817,7 @@ module nds_arm7_port #(
                         end
                     end else
                         // a word the store update writes this cycle reads stale
-                        da_x <= su_v && da_xa[DL+3:2] == dxa[DL+3:2];
+                        da_x <= !PH0 && su_v && da_xa[DL+3:2] == dxa[DL+3:2];
                 end else if (d_we) begin
                     if (!wb_v) begin
                         wb_v <= 1'b1; wb_a <= d_addr[27:0]; wb_d <= d_wdata; wb_be <= d_be; da_ok <= 1'b1;
@@ -804,7 +828,13 @@ module nds_arm7_port #(
                     // a different word may be waiting: it is dropped (its
                     // access was not replayed, e.g. an IRQ came in between)
                     rb_v <= 1'b0;
-                    rp_v <= 1'b1; rp_i <= 1'b0; rp_a <= d_addr[27:0]; rp_be <= d_be;
+                    // rb_a: rb_v is 0 from here to the read's end, and nothing else loads rb_a, so it is the address the
+                    // read had (it was rp_a's copy at the end); f_addr reads it while the read is on the fabric
+`ifdef A7P_RBA_MUT
+                    rp_v <= 1'b1; rp_i <= 1'b0; rb_a <= {d_addr[27:3], 1'b0, d_addr[1:0]}; rp_be <= d_be;   // (mutant)
+`else
+                    rp_v <= 1'b1; rp_i <= 1'b0; rb_a <= d_addr[27:0]; rp_be <= d_be;
+`endif
                 end
             end
             // a main-RAM data read found the read slot busy: no fetch refill
@@ -825,7 +855,7 @@ module nds_arm7_port #(
                     ia_ok <= 1'b1;
                     il_new <= !il_hit1;              // keep the line in use
                 end else if (!rp_v && !wb_v && !(d_req && dreg == 2'd0) && !d_blk && !i_pend) begin
-                    rp_v <= 1'b1; rp_i <= 1'b1; rp_a <= {i_addr[27:4], 4'd0}; rp_k <= 2'd0;
+                    rp_v <= 1'b1; rp_i <= 1'b1; rp_a <= i_addr[27:4]; rp_k <= 2'd0;
                     il_v[il_new] <= 1'b0;            // the line being refilled
                 end
             end
@@ -837,6 +867,25 @@ module nds_arm7_port #(
         end
     end
 
+`ifndef ALTERA_RESERVED_QIS
+    // TDROP: no check in the clock a data fill of its set ends (nds_lcache: that check would compare an old tag). In every
+    // simulation with TDROP, or without it by +tdchk
+    logic tdchk = TDROP;
+    initial if ($test$plusargs("tdchk")) tdchk = 1'b1;
+    always_ff @(posedge clk) if (tdchk && !rst && inv && dt_we && inv_addr[DL+3:4] == fl_a[DL+3:4])
+        $error("nds_arm7_port: a write by others is checked in the clock a data fill of its set ends (TDROP)");
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    // LDH's claim, in every simulation with LDH, or without it by +ldhchk: rb_a and rp_be (still kept there) are what the core
+    // holds, from the read's issue to the answer
+    logic ldhchk = LDH;
+    initial begin
+        if ($test$plusargs("ldhchk")) ldhchk = 1'b1;
+        if (LDH && !PH0) $error("nds_arm7_port: LDH needs PH0 (arm7_ds)");
+    end
+    always_ff @(posedge clk) if (ldhchk && !rst && ((rp_v && !rp_i) || rb_v) && (d_addr[27:0] != rb_a || d_be != rp_be || (d_req && d_we)))
+        $error("nds_arm7_port: a waiting load's address moved: %h be %b, now %h be %b we %b (LDH)", rb_a, rp_be, d_addr, d_be, d_we);
+`endif
 `ifndef ALTERA_RESERVED_QIS   // (Quartus rejects $test$plusargs)
     // simulation (+a7dbg): the port's state once nothing has been answered
     // for 200K cycles
@@ -881,13 +930,14 @@ module nds_arm7_port #(
     wire sf_push = su_v && da_xa[17:14] != 4'b0110;
     logic [39:0] sf_payload;
     logic [11:0] sf_meta;
-    // Both halves keep the same registered read and old data on a collision.
+    // Both halves keep the same registered read and old data on a collision. (u_sf and u_il in MLAB since 2026-12-20:
+    // -2 M10K, +4 LABs toward the 256-block 2D OBJ texel cache; the style only, the same registered read)
 `ifdef A7P_XH_MUT
     wire [1:0] sf_ra = sf_rp;                                   // (mutant: no look-ahead)
 `else
     wire [1:0] sf_ra = (XH && xs_busy && x_done && xs_w) ? sf_rp + 2'd1 : sf_rp;
 `endif
-    gpu2d_mlab #(.W(40), .AW(2), .STYLE("M10K")) u_sf (.clk, .we(sf_push), .waddr(sf_wp),
+    gpu2d_mlab #(.W(40), .AW(2), .STYLE(SF_M10K != 0 ? "M10K" : "MLAB")) u_sf (.clk, .we(sf_push), .waddr(sf_wp),
         .wdata({da_xa[9:2], su_d}), .raddr(sf_ra), .rdata(sf_payload));
     gpu2d_mlab #(.W(12), .AW(2), .STYLE("MLAB")) u_sf_meta (.clk, .we(sf_push), .waddr(sf_wp),
 `ifdef A7P_SUA_MUT
@@ -896,7 +946,7 @@ module nds_arm7_port #(
         .wdata({da_xa[17:10], su_be}), .raddr(sf_ra), .rdata(sf_meta));
 `endif
     assign sf_q = {sf_meta[11:4], sf_payload[39:32], sf_meta[3:0], sf_payload[31:0]};
-    gpu2d_mlab #(.W(32), .AW(3), .STYLE("M10K")) u_il (.clk, .we(busy && f_ack && !busy_w && rp_i), .waddr({il_new, rp_k}),
+    gpu2d_mlab #(.W(32), .AW(3), .STYLE(SF_M10K >= 2 ? "M10K" : "MLAB")) u_il (.clk, .we(busy && f_ack && !busy_w && rp_i), .waddr({il_new, rp_k}),
         .wdata(f_rdata), .raddr({il_hit1, i_addr[3:2]}), .rdata(il_q));
     assign x_addr  = xs_w ? sf_q[51:36] : {fl_a, fl_wi};
     assign x_be    = xs_w ? sf_q[35:32] : 4'hF;
@@ -904,11 +954,19 @@ module nds_arm7_port #(
 
     assign f_req   = busy;
     assign f_we    = busy_w;
-    assign f_addr  = {4'd0, busy_w ? wb_a : rp_i ? {rp_a[27:4], rp_k, 2'b00} : rp_a};
+`ifdef A7P_LDHA_MUT
+    assign f_addr  = {4'd0, busy_w ? wb_a : rp_i ? {rp_a, rp_k, 2'b00} : LDH ? {d_addr[27:2], 2'b00} : rb_a};   // (mutant: a byte's or halfword's address rounded down)
+`else
+    assign f_addr  = {4'd0, busy_w ? wb_a : rp_i ? {rp_a, rp_k, 2'b00} : LDH ? d_addr[27:0] : rb_a};
+`endif
     // a data read goes out with the load's own byte enables (a 16-bit read
     // of a register with read side effects must stay 16 bits); fetch lines
     // read whole words
-    assign f_be    = busy_w ? wb_be : rp_i ? 4'hF : rp_be;
+`ifdef A7P_LDHB_MUT
+    assign f_be    = busy_w ? wb_be : rp_i || LDH ? 4'hF : rp_be;                       // (mutant: every load reads the whole word)
+`else
+    assign f_be    = busy_w ? wb_be : rp_i ? 4'hF : LDH ? d_be : rp_be;
+`endif
     assign f_wdata = wb_d;
 
     // ---- answers

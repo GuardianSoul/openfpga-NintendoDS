@@ -10,7 +10,7 @@ module tb_walk;
     reg [3:0] ctype = 4'h1;
     reg [31:0] joy = 32'h8080_8080;
     reg frame = 0;
-    reg [1:0] csel = 0, toggle = 0, rot = 0;
+    reg [1:0] csel = 0, rot = 0;
     reg pen_take = 0;
     reg setup_t = 0;                       // Touch: Mark Points, the menu's check
     reg [15:0] gest = 16'h0001;            // {Y,X,B,A} 4 bits each: A = Touch (1), the rest None (0)
@@ -24,9 +24,9 @@ module tb_walk;
     wire c_we1, c_take, c_sel, c_pend, c_pen;
     wire [31:0] c_r0, m_wdata;
     nds_controls #(.FW(1)) dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel(csel), .toggle, .setup_t, .setup(tp_setup), .card(tp_card), .cur_col,
+        .combo_sel(csel), .setup_t, .setup(tp_setup), .card(tp_card), .cur_col,
         .gest, .dpad, .rotation(rot), .layout_set(2'd0), .set_new(1'b0),
-        .pip_on(1'b0), .pip_main(1'b0), .pip_pos(),
+        .pip_on(1'b0), .focus_on(1'b0), .focus_bot(), .pip_show(), .pip_pos(), .pip_alpha(),
         .layout, .touch, .cursor, .pen, .cur_x(), .cur_y(), .pen_x(px), .pen_y(py), .ds_keys, .pen_take,
         .io_we1(c_we1), .io_take(c_take), .io_sel(c_sel), .io_wd(m_wdata), .io_pend(c_pend), .io_r0(c_r0), .io_pen(c_pen));
 
@@ -41,7 +41,7 @@ module tb_walk;
     wire [3:0] m_be;
     reg start = 0, c_valid = 0, fc_busy = 0, mk_valid = 0, m_ready = 0, m_rvalid = 0;
     reg [31:0] c_addr = 0, m_rdata = 0;
-    nds_cart_scpu #(.SLOTS(8)) cache (.clk, .reset, .start, .rom_size(ROM), .ready, .fail,
+    nds_cart_scpu #(.SLOTS(24)) cache (.clk, .reset, .start, .rom_size(ROM), .ready, .fail,
         .c_valid, .c_addr, .c_ready, .r_valid, .r_data, .fc_send, .fc_data, .fc_sel(3'd0), .fc_slot, .fc_busy,
         .mk_valid, .mk_err(3'd0), .m_valid, .m_write, .m_quad, .m_addr, .m_wdata, .m_be, .m_ready, .m_rvalid,
         .m_rdata, .stat_clear(1'b0), .tick_ms(1'b0), .st_lookups(), .st_cmds(), .st_blocks(), .st_wait(),
@@ -162,7 +162,7 @@ module tb_walk;
         c_addr = a; c_valid = 1; @(posedge clk); while (!c_ready) @(posedge clk);
         c_valid = 0; while (!r_valid) @(posedge clk); repeat (20) @(posedge clk);
     endtask
-    localparam [23:0] PTS = 24'h14_0000;
+    localparam [23:0] PTS = 24'h0E_0000;
     task automatic pts_file(input [15:0] a, b, x, y);
         mem[PTS] = 32'h3150_5444; mem[PTS + 1] = {b, a}; mem[PTS + 2] = {y, x};
         mem[PTS + 3] = 32'h3150_5444 ^ {b, a} ^ {y, x};
@@ -186,12 +186,12 @@ module tb_walk;
     endtask
 
     initial begin
-        reg [31:0] img [0:2047];
-        for (int i = 0; i < 2048; i++) img[i] = 0;
+        reg [31:0] img [0:3071];
+        for (int i = 0; i < 3072; i++) img[i] = 0;
         if (!$value$plusargs("fw=%s", plusarg)) $fatal(1, "+fw= missing");
         void'($value$plusargs("slow=%d", slow));
         $readmemh(plusarg, img);
-        for (int i = 0; i < 2048; i++) mem[FW_W + i] = img[i];
+        for (int i = 0; i < 3072; i++) mem[FW_W + i] = img[i];
         for (int i = 0; i < 4; i++) mem[PTS + i] = $urandom;     // no file: SDRAM as it powers up
 
         for (int i = 0; i < 24576; i++) mem[MK + i] = $urandom;
@@ -286,10 +286,24 @@ module tb_walk;
         setup_t = 1; frames(2);           check("on: setup", tp_setup, 1);
         setup_t = 0; frames(2);           check("off during setup ends it", tp_setup, 0);
 
+        // ---- 5b. the setting Off with points in the file (marked with another core: the file is every core's): not used,
+        // kept in the file, and On starts setup at once (the maintainer on hardware, 2026-12-17: Off, the points worked; On did nothing)
+        pts_file({8'd100, 8'd60}, {8'd90, 8'd200}, {8'd50, 8'd20}, {8'd150, 8'd220}); setup_t = 0;
+        boot();                           tap("Off at launch: A taps the cursor", K_A, 128, 96);
+        tap("Off at launch: Y taps the cursor", K_Y, 128, 96);
+        check("Off at launch: the file stays", mem[PTS], 32'h3150_5444);
+        frames(200); setup_t = 1; frames(2); check("On with points in the file: setup", tp_setup, 1);
+        frames(60);                       check("... without the old points", mem[PTS], 0);
+        ax = 0; while (!tp_card && ax < 300) begin frames(1); ax++; end
+        picture("On with points in the file: none is shown", 2, 0, '{16'hFFFF, 16'hFFFF, 16'hFFFF, 16'hFFFF});
+        hold(K_A, 2); hold(K_RIGHT, 1); hold(K_B, 2); hold(K_X, 2); hold(K_Y, 2); frames(110);
+        check("... setup ends", tp_setup, 0); hold(K_DOWN, 10); tap("... A's new point", K_A, 128, 96);
+        setup_t = 0; frames(2);
+
         // ---- 6. a gesture starts at its button's point; one taking over lifts the pen first; a turned swipe
         gest = 16'h8732;                  // A Circle, B Big Circle, X Swipe Right, Y Rub
         pts_file({8'd100, 8'd60}, {8'd90, 8'd200}, {8'd50, 8'd20}, {8'd150, 8'd220});
-        boot();
+        setup_t = 1; boot();
         keys[K_A] = 1; frames(1);         check("Circle: its first point", {pen, px, py}, {1'b1, 8'd60, 8'd76});
         frames(4);                        check("Circle: a quarter turn", {pen, px, py}, {1'b1, 8'd84, 8'd100});
         keys[K_Y] = 1; frames(1);         check("Rub takes over: the pen lifts", pen, 0);

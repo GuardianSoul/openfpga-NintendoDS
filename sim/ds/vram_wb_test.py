@@ -35,6 +35,12 @@ MUTANTS_HPAIR = [   # (with VR_WBQ 4 and --hpair)
     # reads do not wait for the staged half
     ("                else if (VR_HPAIR && hp_v) ;                              // reads and the rest wait for the staged half\n", ""),
 ]
+MUTANTS_CAP = [   # (with --cap)
+    # the pair's low half taken from the odd pixel
+    ("                if (!cap_addr[0]) cap_pd <= cap_data;\n", "                cap_pd <= cap_data;\n"),
+    # a pixel taken while the word before it still waits for the FIFO
+    ("assign cap_ready = CAP_PO ? !cap_v :", "assign cap_ready = CAP_PO ? 1'b1 :"),
+]
 DEFINES = []
 
 
@@ -71,10 +77,13 @@ def main():
     ap.add_argument('--wbq', default='0,4')
     ap.add_argument('--mutate', action='store_true')
     ap.add_argument('--hpair', action='store_true', help='VR_HPAIR 1 (tb TB_HPAIR) and its mutants')
+    ap.add_argument('--cap', action='store_true', help='display capture lines beside the rest (tb TB_CAP) and its mutants')
     a = ap.parse_args()
     global BUILD
     if a.hpair:
         DEFINES.append('TB_HPAIR'); MUTANTS[:] = MUTANTS_HPAIR; BUILD = BUILD.with_name(BUILD.name + '-hpair')
+    if a.cap:
+        DEFINES.append('TB_CAP'); MUTANTS[:] = MUTANTS_CAP; BUILD = BUILD.with_name(BUILD.name + '-cap')
     BUILD.mkdir(parents=True, exist_ok=True)
     src = ROOT / 'rtl/ds/nds_vram.sv'
     bad = False

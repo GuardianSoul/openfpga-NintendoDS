@@ -87,6 +87,7 @@ def main():
         if name in over:
             expr = over.pop(name)
         if expr.startswith('"'):
+            env[name] = expr.strip()        # a string (A9_RF): passed through as it is
             continue
         try:
             env[name] = ev(expr, env)
@@ -105,11 +106,12 @@ def main():
         name = p.group(1)
         if name not in top:
             sys.exit(f'pocket_params: nds_top has no parameter {name}')
-        sets[name] = ev(p.group(2), env)
+        v = p.group(2).strip()
+        sets[name] = env[v] if isinstance(env.get(v), str) else ev(v, env)
     # ds.mk's own knobs for the parameters it always passes; the rest by -G
     knob = {'SOUND': 'DS_SOUND', 'GPU3D': 'DS_3D', 'CPU_FAST': 'DS_FAST', 'ARM7_CACHE': 'DS_A7C', 'GX_USORT': 'DS_USORT'}
     lines = [f'{knob[n]}={v}' for n, v in sets.items() if n in knob]
-    g = ' '.join(f'-G{n}={v}' for n, v in sets.items() if n not in knob)
+    g = ' '.join(f"-G{n}='{v}'" if isinstance(v, str) else f'-G{n}={v}' for n, v in sets.items() if n not in knob)
     lines.append('DS_G=' + g)
     lines.append('DS_B=build/ds-pocket' + ('-3d' if sets.get('GPU3D') else '-2d'))
     print('\n'.join(lines))

@@ -17,7 +17,7 @@ def call(cmd,log,allowed=False):
   rc=wait_owned(p)
  if not allowed:assert rc==0,(str(log),rc,log.read_text()[-2000:])
  return rc
-FILES=['rtl/arm/'+x+'.sv'for x in 'arm_pkg arm_regfile arm_mul arm_thumb arm_core arm9_ram arm9_mem arm_cpu'.split()]+['rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_fabric.sv','rtl/ds/nds_io.sv']
+FILES=['rtl/arm/'+x+'.sv'for x in 'arm_pkg arm_regfile arm_mul arm_thumb arm_core arm9_ram arm9_mem arm_cpu'.split()]+['rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_fabric.sv','rtl/ds/nds_io.sv']
 BASE='27340ba41414cba3e53c8eab962b733b8a0b2df2'
 models={}
 names=['default']if '--default'in sys.argv else ['replay']if '--replay'in sys.argv else ['detail']if '--detail'in sys.argv else ['stages','mutant'] if '--stages'in sys.argv else ['before','window']

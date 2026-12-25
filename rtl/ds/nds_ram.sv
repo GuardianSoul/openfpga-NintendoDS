@@ -22,6 +22,8 @@ module nds_tdp_ram #(
     input  logic [31:0]   a_d,
     output logic [31:0]   a_q,
     input  logic [AW-1:0] b_addr,
+    input  logic          b_astall,   // port B keeps its registered address and reads it again (the M10K's address
+                                      // clock enable: a gpu2d palette read held over a stall); 0 elsewhere
     input  logic [3:0]    b_we,
     input  logic [31:0]   b_d,
     output logic [31:0]   b_q
@@ -60,6 +62,7 @@ module nds_tdp_ram #(
         .byteena_a (a_we),
         .q_a       (a_q),
         .address_b (b_addr),
+        .addressstall_b (b_astall),
         .data_b    (b_d),
         .wren_b    (|b_we),
         .byteena_b (b_we),
@@ -81,13 +84,20 @@ module nds_tdp_ram #(
         if (|b_we && b_addr == a_addr && MIXED != "OLD_DATA") a_q <= ~mem[a_addr];
         else a_q <= w;
     end
+    logic [AW-1:0] b_ah = '0;       // port B's address register
+`ifdef G2D_RAM_AS_MUT
+    wire  [AW-1:0] b_ra = b_addr;   // (mutant: the stall ignored)
+`else
+    wire  [AW-1:0] b_ra = b_astall ? b_ah : b_addr;
+`endif
     always_ff @(posedge clk) begin
         logic [31:0] w;
-        w = mem[b_addr];
+        w = mem[b_ra];
         for (int l = 0; l < 4; l++) if (b_we[l]) w[l*8 +: 8] = b_d[l*8 +: 8];
-        if (|b_we) mem[b_addr] <= w;
-        if (|a_we && a_addr == b_addr && MIXED != "OLD_DATA") b_q <= ~mem[b_addr];
+        if (|b_we) mem[b_ra] <= w;
+        if (|a_we && a_addr == b_ra && MIXED != "OLD_DATA") b_q <= ~mem[b_ra];
         else b_q <= w;
+        if (!b_astall) b_ah <= b_addr;
     end
 `endif
 endmodule

@@ -54,6 +54,8 @@ module cram_model #(parameter integer LAT = 4, parameter integer ROW_WAIT = 2,
     integer f_stuck = 0, f_stuckn = 1, f_flip = 0, f_flipbit = 5, f_wwords = 0, soft_errors = 0;
     bit rec_soft = 0;
     initial rec_soft = $test$plusargs("cram_rec_soft");
+    integer r_wait = 0;                      // +cram_rwait=N: a read burst's first word 0 to N clocks later (WAIT held), another number each burst
+    initial void'($value$plusargs("cram_rwait=%d", r_wait));
     reg stuck_b = 0;
     initial begin
         void'($value$plusargs({NAME, "_stuck=%d"}, f_stuck)); void'($value$plusargs({NAME, "_stuckn=%d"}, f_stuckn));
@@ -185,7 +187,8 @@ module cram_model #(parameter integer LAT = 4, parameter integer ROW_WAIT = 2,
         end
         if (!ce) bursting = 0;
         else if (!adv_n && we_n && !bcr[die_now][15]) begin
-            bursting = 1; baddr = {a, dq}; bdie = die_now; n = 0; k = 0; stall = 0; bursts++;
+            bursting = 1; baddr = {a, dq}; bdie = die_now; n = 0; k = 0; bursts++;
+            stall = r_wait == 0 ? 0 : (bursts * 7 + bursts / 3) % (r_wait + 1);
             stuck_b = f_stuck != 0 && bursts >= f_stuck && bursts < f_stuck + f_stuckn;
             if (stuck_b) $display("FAULT %0s: read burst %0d at %h: WAIT held, no data at %0t", NAME, bursts, {a, dq}, $time);
             dout_v <= #(T_CK) 0; wait_r <= #(T_CK) 1;

@@ -86,8 +86,7 @@ struct Rtl
     std::mt19937 rng{1};
     std::function<u32(u32)> fetch;              // byte address -> word
     std::function<void(u32, u32)> capw;         // capture write
-    struct Resp { u64 at; u32 data; };
-    std::deque<Resp> resp;
+    long long mem_at = -1;                    // the held request's answer clock
     u64 reads = 0, max_busy = 0, busy_sum = 0, steps = 0, late = 0;   // late: busy > 1,024 clocks
     u64 reg_n = 0, reg_sum = 0, reg_max = 0;   // ARM7 register accesses: clocks to the ack
     u64 ent_max = 0, last_bound = 0; bool in_bound = false, seen_bound = false;
@@ -108,12 +107,16 @@ struct Rtl
     {
         m->clk = 0;
         m->power = power;
-        // memory model: accept every request; reads answer in order after the latency
-        m->mem_ack = m->mem_req;
-        m->mem_rvalid = !resp.empty() && resp.front().at <= cyc;
-        m->mem_rdata = m->mem_rvalid ? resp.front().data : 0;
+        // memory model, the parent's (nds_top g_snd): a request is held until its ack, after the latency; a read's
+        // data comes with it
+        if (m->mem_req && mem_at < 0) mem_at = (long long)(cyc + g_lat + (g_jitter ? rng() % (g_jitter + 1) : 0));
+        bool ack = m->mem_req && (u64)mem_at <= cyc;
+        m->mem_ack = ack;
+        m->mem_rvalid = ack && !m->mem_we;
+        m->mem_rdata = m->mem_rvalid ? fetch(m->mem_addr << 2) : 0;
+        if (ack) mem_at = -1;
         m->eval();
-        bool req = m->mem_req, we = m->mem_we, rv = m->mem_rvalid;
+        bool we = m->mem_we;
         u32 addr = m->mem_addr << 2, wd = m->mem_wdata;
         m->clk = 1; m->eval();
         if (g_cehalf)
@@ -145,18 +148,7 @@ struct Rtl
             if (m->rootp->sound__DOT__st == 1) seen_bound = false;   // S_IDLE: between steps
             in_bound = b;
         }
-        if (rv) resp.pop_front();
-        if (req)
-        {
-            if (we) capw(addr, wd);
-            else
-            {
-                u64 at = std::max<u64>(cyc + g_lat + (g_jitter ? rng() % (g_jitter + 1) : 0),
-                                       resp.empty() ? 0 : resp.back().at);
-                resp.push_back({at, fetch(addr)});
-                reads++;
-            }
-        }
+        if (ack) { if (we) capw(addr, wd); else reads++; }
     }
 
     u32 reg(bool we, int bits, u32 addr, u32 val)
@@ -206,7 +198,7 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
 {
     auto& r = *m->rootp;
     auto& cram = r.sound__DOT__u_cpu__DOT__mem;   // word k of entry e at k*32 + e
-    auto& run = r.sound__DOT__u_run__DOT__mem;   // row e: w4-w7 (40 bits each)
+    auto& run = r.sound__DOT__u_run__DOT__mem;   // row e: {w7[23:0], w6, w5, w4[31:0]}; row 32 + e: the ADPCM loop state in w7's bits
     auto& cb = r.sound__DOT__g_cb__DOT__u_cb__DOT__mem;     // capture buffers: 4u + word
     auto& ff = r.sound__DOT__u_fifo__DOT__mem;
     for (int i = 0; i < 16; i++)
@@ -236,7 +228,9 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
         w[6] = ((c.roff >> 2) & 0x3FFFFF) | (u64)(lev7 & 0x7F) << 22 | (u64)(c.adpcmcurbyte & 0xFF) << 29;
         w[7] = ((noise ? c.noise : c.adpcmval) & 0xFFFF) | (u64)(c.adpcmindex & 0x7F) << 16 |
                (u64)(c.adpcmvalloop & 0xFFFF) << 24;
-        for (int k = 0; k < 4; k++) { cram[k * 32 + i] = (u32)w[k]; wset(run[i], k * 40, 40, w[k + 4]); }
+        for (int k = 0; k < 4; k++) cram[k * 32 + i] = (u32)w[k];
+        wset(run[i], 0, 32, w[4]); wset(run[i], 32, 40, w[5]); wset(run[i], 72, 40, w[6]); wset(run[i], 112, 24, w[7]);
+        wset(run[32 + i], 112, 16, (c.adpcmvalloop & 0xFFFF)); wset(run[32 + i], 128, 7, (c.adpcmindexloop & 0x7F));
         // FIFO words in [rp, rp + level) belong to read lap 0 (and 1 after a wrap)
         for (int k = 0; k < 8; k++) ff[i * 8 + k] = (u64)c.fifo[k] | (3ull << 32);
         if (level > 0)
@@ -260,7 +254,8 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
             fprintf(stderr, "warning: capture %d FIFO level %u does not follow its position %d\n", u, c.level, c.pos);
         u64 w[8] = {0, c.dstaddr, c.timerreload & 0xFFFF, (c.length >> 2) & 0xFFFF,
                     c.timer & 0xFFFF, (pos & 0x3FFFFFF) | (u64)((c.timer >> 16) & 1) << 38, (c.woff / 4) % len, 0};
-        for (int k = 0; k < 4; k++) { cram[k * 32 + 16 + u] = (u32)w[k]; wset(run[16 + u], k * 40, 40, w[k + 4]); }
+        for (int k = 0; k < 4; k++) cram[k * 32 + 16 + u] = (u32)w[k];
+        wset(run[16 + u], 0, 32, w[4]); wset(run[16 + u], 32, 40, w[5]); wset(run[16 + u], 72, 40, w[6]); wset(run[16 + u], 112, 24, w[7]);
         for (u32 k = 0; k < complete && k < 4; k++) cb[u * 4 + k] = c.fifo[(c.rp + k) & 3];
         if (partial) cb[u * 4 + (complete & 3)] = c.fifo[(c.wp >> 2) & 3];   // the word being built
     }
@@ -593,8 +588,8 @@ static int run_scenario(const Scenario& sc)
             for (int n = 0; n < 16; n++)
             {
                 const spu::ChanSnap& c = gs.ch[n];
-                u64 w0 = cpu0[n], w4 = wget(run[n], 0, 40), w5 = wget(run[n], 40, 40),
-                    w6 = wget(run[n], 80, 40), w7 = wget(run[n], 120, 40);
+                u64 w0 = cpu0[n], w4 = wget(run[n], 0, 32), w5 = wget(run[n], 32, 40),
+                    w6 = wget(run[n], 72, 40), w7 = wget(run[n], 112, 24);
                 bool rbusy = (rtl.m->rootp->sound__DOT__busy >> n) & 1;
                 if (!(c.cnt >> 31) && !rbusy) continue;
                 s32 rpos = ((s32)(w5 << 6)) >> 6;
@@ -771,6 +766,47 @@ static int run_trace(const std::string& path, u32 maxsteps)
     return ok ? 0 : 1;
 }
 
+// A channel stopped by hand and started again during a step, after its own entry: that step puts out nothing of it,
+// also where SOUNDCNT takes the output from the channel itself (the second pass), and the new sound plays after it
+static int run_restart()
+{
+    int bad = 0, n_at = 0;
+    for (int ch : {1, 3})
+        for (int at = ch + 1; at < 16; at++)
+        {
+            Mem mem; for (u32 i = 0; i < 0x400; i += 4) mem.wr(0x02000000 + i, 0x40004000);
+            Rtl rtl; rtl.fetch = [&](u32 a) { return mem.rd(a); }; rtl.capw = [](u32, u32) {};
+            s16 out[2]; u64 t0;
+            u32 cnt = cntv(0x7F, 0, 64, 0, 1, 1, true);
+            rtl.reg(true, 32, SND + 0x104, 0x200);
+            rtl.reg(true, 32, SND + 0x100, 0x8000 | (ch == 1 ? 0x500 : 0xA00) | 0x7F);
+            rtl.reg(true, 32, CH(ch, 4), 0x02000000); rtl.reg(true, 32, CH(ch, 8), 0xFE00); rtl.reg(true, 32, CH(ch, 12), 0x40);
+            rtl.reg(true, 32, CH(ch, 0), cnt);
+            for (int i = 0; i < 40; i++) { rtl.step(out, t0); rtl.pad(t0); }
+            bool on = out[0] != 0 && out[1] != 0;
+            rtl.reg(true, 32, CH(ch, 0), cnt & 0x7FFFFFFF);
+            for (int i = 0; i < 5; i++) { rtl.step(out, t0); rtl.pad(t0); }
+            bool off = out[0] == 0 && out[1] == 0;
+            // the step with the start in it, at entry at's boundary
+            rtl.m->tick = 1; rtl.clock(); rtl.m->tick = 0;
+            int g = 0;
+            while (!(rtl.m->rootp->sound__DOT__st == 2 && rtl.m->rootp->sound__DOT__ent == at) && g++ < 5000) rtl.clock();
+            bool there = g < 5000;
+            rtl.reg(true, 32, CH(ch, 0), cnt);
+            for (g = 0; !rtl.m->out_valid && g < 20000; g++) rtl.clock();
+            s16 l = (s16)rtl.m->out_l, r = (s16)rtl.m->out_r;
+            for (int i = 0; i < 40; i++) { t0 = rtl.cyc; rtl.pad(t0); rtl.step(out, t0); }
+            bool again = out[0] != 0 && out[1] != 0;
+            n_at++;
+            if (!on || !off || !there || !again || l || r)
+            {
+                if (bad++ < 4) printf("  channel %d started at entry %d: %d %d put out (on %d, off %d, there %d, again %d)\n", ch, at, l, r, on, off, there, again);
+            }
+        }
+    printf("%s restart: %d of %d starts during a step put the old sample out or do not play\n", bad ? "FAIL" : "PASS", bad, n_at);
+    return bad != 0;
+}
+
 int main(int argc, char** argv)
 {
     Verilated::commandArgs(argc, argv);
@@ -806,6 +842,7 @@ int main(int argc, char** argv)
         Scenario sc = fuzz(seed + k, steps == ~0u ? 6000 : steps);
         if (only.empty() || sc.name.find(only) != std::string::npos) { runs++; fails += run_scenario(sc); }
     }
+    if (syn && (only.empty() || only == "restart")) { runs++; fails += run_restart(); }
     if (lag) for (auto& sc : caplag()) { runs++; fails += run_scenario(sc); }
     for (auto& t : traces) { runs++; fails += run_trace(t, steps); }
     if (g_cecheck) printf("ce check: %llu ce-low edges, %llu changed state\n", g_ce_edges, g_ce_bad);

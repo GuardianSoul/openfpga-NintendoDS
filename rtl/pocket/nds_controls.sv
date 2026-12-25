@@ -10,25 +10,30 @@
 // through. The DS has its own L, R and SELECT, which reach the game outside
 // combos.
 // Core Settings (tools/ds/settings.py) choose:
-//   Screen Toggle     (toggle; combo_sel[0] = toggle != 0) 0: SELECT+L previous layout, SELECT+R next
-//                     layout; 1: Off; 2: L3 (2026-11-27): a docked controller's left stick button, next
-//                     layout (R3 stays the pen)
+//   Screen Toggle     (combo_sel[0] = its value != 0) 0: SELECT+L previous layout, SELECT+R next layout; 1: Off.
+//                     (Its L3 option, a docked controller's left stick button, left the menu on 2026-12-01 and the
+//                     logic on 2026-12-19: a saved 2 now acts as Off)
 //   SELECT + A/B/X/Y  On: SELECT + A/B/X/Y touch mode (2026-10-28: two
 //                     switches since #746; Off, those buttons reach the game
 //                     with SELECT)
 //   Touch: Mark Points  a check. The firmware (sw/scpu/cache.c) owns it: turned on it asks for each button in turn
 //                     (turned off it forgets the points), records the points and keeps them on the SD card. Hardware only holds
 //                     "setup runs" (setup): touch mode, the bottom screen alone, and the face buttons, the D-pad and
-//                     START (no point for this button) kept from the game. A SELECT combo or L3 cancels it and does
+//                     START (no point for this button) kept from the game. A SELECT combo cancels it and does
 //                     its normal thing
 //   Touch: D-Pad Cursor  None (the D-pad reaches the game), Slow 1, Normal 3, Fast 6 px a frame
 //   A/B/X/Y in Touch Mode  what each face button does in touch mode (gest)
 // layout_set (a layout chosen from the menu, applied at once) has no menu
 // entry since #217: core_top_ds ties it to none.
 // Layouts: stacked -> top only -> bottom only -> stacked (SELECT+R; SELECT+L
-// the other way round). SELECT + L + R resets to stacked. With a PiP Screen Mode
-// SELECT+R / SELECT+L step the small screen's corner clockwise / back (top left,
-// top right, bottom right, bottom left) and SELECT + L + R hides or shows it.
+// the other way round). SELECT + L + R resets to stacked. With Screen Mode Picture
+// in Picture (the maintainer 2026-12-21) SELECT+L and SELECT+R each swap the screens,
+// SELECT + L + R hides or shows the small one and, while it shows, SELECT + the
+// D-pad moves it that way and SELECT + START makes it a step more transparent, round again after 100%
+// (0, 25, 50, 75, 100%). Screen Toggle Off turns these off too.
+// With Screen Mode Focused Screen (one screen large, the other at its own size; the maintainer 2026-12-18, issue 20) SELECT+L and
+// SELECT+R each swap the large screen (the maintainer 2026-12-19: presses alternate top, bottom, top), SELECT + L + R hides or shows
+// the other one (the maintainer 2026-12-24; the large one is then alone, as Picture in Picture with its small screen hidden).
 // All three act when the shoulders come up, so L then R is the pair, never a step.
 // Touch mode (SELECT + A/B/X/Y): the D-pad moves a
 // cursor over the bottom screen (clamped to 256 x 192); each face button is,
@@ -84,7 +89,6 @@ module nds_controls #(
     input wire [31:0] apf_joy,              // cont1_joy {RY, RX, LY, LX}, any clock
     input wire frame,                       // one pulse per DS frame
     input wire [1:0] combo_sel,             // off: [0] SELECT + L/R, [1] SELECT + A/B/X/Y
-    input wire [1:0] toggle,                // Screen Toggle: 0 SELECT + L/R, 1 Off, 2 L3
     input wire [15:0] gest,                 // {Y, X, B, A} in touch mode, 4 bits each: 0 Button, 1 Touch, 2 Circle,
                                             // 3 Big Circle, 4-7 Swipe Up, Left, Down, Right, 8 Rub (the maintainer
                                             // 2026-12-15: a small back-and-forth wiggle that repeats while held).
@@ -99,10 +103,13 @@ module nds_controls #(
     input wire [1:0] rotation,              // Screen Mode Rotate CW/CCW: 0 off, 1 left (CCW), 2 right (CW)
     input wire [1:0] layout_set,            // Screen Layout
     input wire set_new,                     // pulse: the settings above changed
-    input wire pip_on,                      // Screen Mode is a PiP option: the Screen Toggle combo moves the corner instead of the layout
-    input wire pip_main,                    // the full-size screen: 0 top, 1 bottom ("PiP: Top Screen" = the top one small)
-    output wire [2:0] pip_pos,              // the small screen: [2] shown, [1:0] its corner, clockwise: 0 top left, 1 top
-                                            // right, 2 bottom right, 3 bottom left
+    input wire pip_on,                      // Screen Mode Picture in Picture
+    input wire focus_on,                    // Screen Mode Focused Screen: the Screen Toggle combo swaps the large screen instead of the layout
+    output reg focus_bot = 0,               // ... or Picture in Picture: the bottom screen large
+    output wire pip_show,                   // the small screen shows
+    output reg [2:0] pip_pos = 1,           // its place, clockwise: 0 bottom right, 1 bottom (the start), 2 bottom left, 3 left, 4 top
+                                            // left, 5 top, 6 top right, 7 right
+    output reg [2:0] pip_alpha = 0,         // its transparency, in quarters (4, 100%: not drawn, its place kept)
     output reg [1:0] layout = 0,            // 0 stacked, 1 top only, 2 bottom only
     output wire touch,                      // touch mode, in effect (not in top only)
     output wire cursor,                     // draw the cursor
@@ -120,31 +127,47 @@ module nds_controls #(
     output wire [31:0] io_r0,               // reads 4 and 5
     output wire io_pen                      // read 0's bit 20
 );
+    // Picture in Picture: SELECT + the D-pad moves the small screen that way over the eight places round the large one, across its middle too,
+    // and not past the edge (2026-12-24). Top left 4, top 5, top right 6, left 3, right 7, bottom left 2, bottom 1, bottom right 0
+    function automatic [2:0] pip_move(input [2:0] p, input [3:0] d);        // d: right, left, down, up
+        casez ({d, p})
+            7'b???1_010: pip_move = 3'd3; 7'b???1_011: pip_move = 3'd4; 7'b???1_001: pip_move = 3'd5; 7'b???1_000: pip_move = 3'd7; 7'b???1_111: pip_move = 3'd6;
+            7'b??10_100: pip_move = 3'd3; 7'b??10_011: pip_move = 3'd2; 7'b??10_101: pip_move = 3'd1; 7'b??10_110: pip_move = 3'd7; 7'b??10_111: pip_move = 3'd0;
+            7'b?100_110: pip_move = 3'd5; 7'b?100_101: pip_move = 3'd4; 7'b?100_111: pip_move = 3'd3; 7'b?100_000: pip_move = 3'd1; 7'b?100_001: pip_move = 3'd2;
+            7'b1000_100: pip_move = 3'd5; 7'b1000_101: pip_move = 3'd6; 7'b1000_011: pip_move = 3'd7; 7'b1000_010: pip_move = 3'd1; 7'b1000_001: pip_move = 3'd0;
+            default: pip_move = p;
+        endcase
+    endfunction
     localparam UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3, R3 = 13, START = 15;
-    reg pip_hid = 0;                        // the small screen is hidden (its corner stays)
-    reg [1:0] corner = 0;
-    assign pip_pos = {!pip_hid, corner};
-    // no touch while the bottom screen isn't shown: top only, or PiP with the top screen main and the small one hidden
-    wire top_only = !setup && (pip_on ? !pip_main && pip_hid : layout == 2'd1);      // (with PiP the bottom screen shows: touch stays)
+    reg pip_hid = 0;                        // the small screen is hidden (its place stays); Picture in Picture and Focused Screen
+    wire two_on = pip_on || focus_on;
+    assign pip_show = !pip_hid;
+    // no touch while the bottom screen isn't shown: top only, or PiP or Focused with the top screen main and the small one hidden
+    wire top_only = !setup && (two_on ? !focus_bot && pip_hid : layout == 2'd1);
     wire [15:0] buttons;
     wire [5:0] combos;
-    wire [3:0] docked;
+    wire [3:0] docked, dpc;                 // dpc: SELECT + the D-pad (Picture in Picture)
+    wire stc;                               // SELECT + START, there too
     psx_pocket_pad pad (.clk1x(clk), .reset_n(!reset), .apf_keys(apf_keys), .tick(frame),
-        .combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}}),
-        .dpad_combo_enable(1'b0), .buttons(buttons), .combos(combos), .dpad_combos(), .docked(docked));
+        .combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}}),
+        .dpad_combo_enable(pip_on && !pip_hid && !combo_sel[0]), .dpad_pass(!touch || dpad == 2'd0), .buttons(buttons), .combos(combos), .dpad_combos(dpc), .start_combo(stc), .docked(docked));
+    reg dpc_q = 0;                          // one step a press
+    wire dp_go = |dpc && !dpc_q;
+    // SELECT + START acts when START comes up (a soft reset's START reaches the game instead: buttons[START])
+    reg stc_q = 0;
+    wire st_go = stc_q && !stc && !buttons[START];
     // combos: [0] SELECT + L, [1] SELECT + R, [2] Y, [3] A, [4] X, [5] B
     wire c_touch = |combos[5:2];
-    // Screen Toggle L3: its rising edge (docked[2]: the pad's synchronised L3, nothing held back)
-    reg l3_d = 0;
-    wire l3_up = toggle == 2'd2 && docked[2] && !l3_d;
-    always @(posedge clk) l3_d <= docked[2];
-    // the shoulders with SELECT: sh collects which were down; what they mean is known when both are up
+    // the shoulders with SELECT: sh collects which were down; what they mean is known when both are up. START with
+    // SELECT ends the combos (the pad passes everything to the game: L + R + START + SELECT is the games' soft reset), so
+    // what was collected is dropped without acting
     wire sh_held = combos[0] | combos[1];
+    wire sh_go = !sh_held && !buttons[START];
     reg [1:0] sh = 0;                       // {R, L}
     always @(posedge clk) sh <= reset || !sh_held ? 2'd0 : sh | combos[1:0];
-    wire act_p = !sh_held && sh == 2'b01;
-    wire act_n = !sh_held && sh == 2'b10 || l3_up;
-    wire act_r = !sh_held && sh == 2'b11;   // SELECT + L + R
+    wire act_p = sh_go && sh == 2'b01;
+    wire act_n = sh_go && sh == 2'b10;
+    wire act_r = sh_go && sh == 2'b11;      // SELECT + L + R
     // the analog controller: its type, and the sticks sampled once a DS frame (they move at most once a millisecond,
     // so a sample caught mid-update is one frame's cursor step at worst; the D-pad's stick up to a frame later).
     // Only each axis's top five bits ({RY, RX, LY, LX}[7:3]) are kept, and for the left stick whether its low three
@@ -164,6 +187,9 @@ module nds_controls #(
                               rotate_right ? {~rx_in, ry_in} : {ry_in, rx_in};
     wire pen_ana = ana && !top_only && !setup && buttons[R3];
     reg touch_on = 0;                       // touch mode as toggled (kept through top only)
+    // The Touch Toggle while the bottom screen isn't shown brings it up (the stacked screens, or PiP's small screen) with
+    // touch mode on; turning touch mode off puts the view back, unless it was changed meanwhile (2026-12-17)
+    reg back_top = 0, back_hid = 0;         // ... back to top only, to the small screen hidden
     assign touch = touch_on && !top_only;
     reg c_touch_q = 0;
     wire touch_tgl = c_touch && !c_touch_q;
@@ -171,21 +197,35 @@ module nds_controls #(
     wire set_start = io_we1 && io_wd[14];   // the firmware starts setup
     wire touch_up = (touch_tgl || set_start) && !touch_on;   // touch mode switched on (FW = 0: the cursor's idle count resets)
     always @(posedge clk) begin
-        c_touch_q <= c_touch;
+        c_touch_q <= c_touch; dpc_q <= |dpc; stc_q <= stc;
         if (reset) begin
-            layout <= 0; layout_q <= 0; touch_on <= 0; setup <= 0; pip_hid <= 0; corner <= 0;
+            layout <= 0; layout_q <= 0; touch_on <= 0; setup <= 0; pip_hid <= 0; pip_pos <= 3'd1; pip_alpha <= 0; back_top <= 0; back_hid <= 0;
+            focus_bot <= 0;
         end else begin
             if (set_new) layout_q <= layout_set;
             if (set_new && layout_set != layout_q) layout <= layout_set == 2'd3 ? 2'd0 : layout_set;
-            else if (pip_on) begin
+            else if (two_on) begin              // (dp_go, st_go: Picture in Picture only, dpad_combo_enable)
                 if (act_r) pip_hid <= !pip_hid;
-                else if (act_n || act_p) begin pip_hid <= 0; corner <= act_n ? corner + 2'd1 : corner - 2'd1; end
+                else if (act_n || act_p) focus_bot <= !focus_bot;
+                if (dp_go) pip_pos <= pip_move(pip_pos, dpc);
+                if (st_go) pip_alpha <= pip_alpha[2] ? 3'd0 : pip_alpha + 1'b1;
             end
             else if (act_r) layout <= 2'd0;
             else if (act_n) layout <= layout == 2'd2 ? 2'd0 : layout + 1'b1;
             else if (act_p) layout <= layout == 2'd0 ? 2'd2 : layout - 1'b1;
+            if (act_n || act_p || act_r || dp_go || st_go || set_new && layout_set != layout_q) begin back_top <= 0; back_hid <= 0; end
             if (set_start) begin setup <= 1; touch_on <= 1; end
-            else if (touch_tgl) begin touch_on <= !touch_on; setup <= 0; end
+            else if (touch_tgl) begin
+                touch_on <= !touch_on || top_only; setup <= 0;
+                if (top_only) begin
+                    if (two_on) pip_hid <= 0; else layout <= 2'd0;
+                    back_hid <= two_on; back_top <= !two_on;
+                end else if (touch_on) begin
+                    if (back_top) layout <= 2'd1;
+                    if (back_hid) pip_hid <= 1;
+                    back_top <= 0; back_hid <= 0;
+                end
+            end
             else if (io_we1 && io_wd[15] || act_n || act_p || act_r) setup <= 0;   // (touch mode stays on)
         end
     end

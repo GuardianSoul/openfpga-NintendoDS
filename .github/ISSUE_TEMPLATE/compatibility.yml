@@ -36,8 +36,8 @@ body:
     id: version
     attributes:
       label: Core version
-      description: Shown in the Pocket's core list, e.g. 0.5.4.
-      placeholder: 0.5.4
+      description: Shown in the Pocket's core list, e.g. 0.6.0.
+      placeholder: 0.6.0
     validations:
       required: true
   - type: dropdown
@@ -56,7 +56,7 @@ body:
     id: kinds
     attributes:
       label: What kind of problem
-      description: Tick every kind you saw. For a game that plays fine, tick the last one.
+      description: Select every kind you saw. For a game that plays fine, select the last one.
       multiple: true
       options:
         - Graphics glitches or lines
@@ -90,5 +90,5 @@ body:
     id: settings
     attributes:
       label: Core settings you changed
-      description: Optional. Screen layout, touch mode or anything else you set in Core Settings.
-      placeholder: "Screen Layout: Top Only"
+      description: Optional. Screen mode, touch mode or anything else you set in Core Settings.
+      placeholder: "Screen Mode: Focused Screen"

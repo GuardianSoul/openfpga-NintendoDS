@@ -1,0 +1,2 @@
+# as the card (scripts/build_ds.sh, seed letter a)
+set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE AREA"

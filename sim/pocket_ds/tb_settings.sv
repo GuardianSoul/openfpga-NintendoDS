@@ -35,6 +35,7 @@ module tb_settings;
                 SET_SCREEN_MODE_IDX:   set_a[SET_SCREEN_MODE_BIT +: SET_SCREEN_MODE_W] <= set_v(SET_SCREEN_MODE_W);
                 SET_ASPECT_RATIO_IDX:  set_a[SET_ASPECT_RATIO_BIT +: SET_ASPECT_RATIO_W] <= set_v(SET_ASPECT_RATIO_W);
                 SET_SETUP_POINTS_IDX:  set_a[SET_SETUP_POINTS_BIT +: SET_SETUP_POINTS_W] <= set_v(SET_SETUP_POINTS_W);
+                SET_CLOSE_LID_IDX:  set_a[SET_CLOSE_LID_BIT +: SET_CLOSE_LID_W] <= set_v(SET_CLOSE_LID_W);
                 SET_A_IN_TOUCH_MODE_IDX: set_a[SET_A_IN_TOUCH_MODE_BIT +: SET_A_IN_TOUCH_MODE_W] <= set_v(SET_A_IN_TOUCH_MODE_W);
                 SET_B_IN_TOUCH_MODE_IDX: set_a[SET_B_IN_TOUCH_MODE_BIT +: SET_B_IN_TOUCH_MODE_W] <= set_v(SET_B_IN_TOUCH_MODE_W);
                 SET_X_IN_TOUCH_MODE_IDX: set_a[SET_X_IN_TOUCH_MODE_BIT +: SET_X_IN_TOUCH_MODE_W] <= set_v(SET_X_IN_TOUCH_MODE_W);
@@ -42,14 +43,30 @@ module tb_settings;
                 default: ;
             endcase
     wire [SET_BITS-1:0] set_b;
+`ifdef TB_SET_RAW
+    // core_top_ds SET_RAW: the buttons' touch settings, the D-pad cursor's and Mark Points' without the synchronizer
+    localparam [SET_BITS-1:0] SET_NOSYNC = (SET_BITS'(15) << SET_A_IN_TOUCH_MODE_BIT) | (SET_BITS'(15) << SET_B_IN_TOUCH_MODE_BIT) |
+        (SET_BITS'(15) << SET_X_IN_TOUCH_MODE_BIT) | (SET_BITS'(15) << SET_Y_IN_TOUCH_MODE_BIT) |
+        (SET_BITS'((1 << SET_DPAD_CURSOR_W) - 1) << SET_DPAD_CURSOR_BIT) | (SET_BITS'(1) << SET_SETUP_POINTS_BIT);
+    wire [SET_BITS-1:0] set_s;
+    nds_sync #(.W(SET_BITS)) set_sync (.clk, .d(set_a), .q(set_s));
+`ifdef SET_RAW_MUT
+    assign set_b = (set_s & ~SET_NOSYNC) | (~set_a & SET_NOSYNC);
+`else
+    assign set_b = (set_s & ~SET_NOSYNC) | (set_a & SET_NOSYNC);
+`endif
+`else
     nds_sync #(.W(SET_BITS)) set_sync (.clk, .d(set_a), .q(set_b));
+`endif
     // Screen Mode's derived settings, as core_top_ds.sv decodes them
     wire [2:0] screen_mode = set_b[SET_SCREEN_MODE_BIT +: SET_SCREEN_MODE_W];
     wire [1:0] screen_rotation = screen_mode == 3'd4 ? 2'd2 : screen_mode == 3'd5 ? 2'd1 : 2'd0;
     wire pip_on = screen_mode == 3'd2 || screen_mode == 3'd3;   // Screen Mode beats Fill (the maintainer 2026-12-15)
     wire video_fill = set_b[SET_ASPECT_RATIO_BIT] && !pip_on;    // ... and nds_video's fill is then ignored
-    wire pip_main = screen_mode == 3'd3;
+    wire focus_on = screen_mode == 3'd6;
+    wire pip_show, focus_bot;
     wire [2:0] pip_pos;
+    wire [2:0] pip_alpha;
 
     wire [1:0] layout;
     wire touch, cursor, pen;
@@ -59,25 +76,25 @@ module tb_settings;
     reg ctl_we1 = 0;                                 // the firmware's write 1: bit 14 starts setup, 15 ends it
     reg [31:0] ctl_wd = 0;
     nds_controls dut (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .toggle(set_b[SET_SELECT_LR_BIT +: 2]), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 4], set_b[SET_X_IN_TOUCH_MODE_BIT +: 4],
+        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 4], set_b[SET_X_IN_TOUCH_MODE_BIT +: 4],
                set_b[SET_B_IN_TOUCH_MODE_BIT +: 4], set_b[SET_A_IN_TOUCH_MODE_BIT +: 4]}),
         .dpad(set_b[SET_DPAD_CURSOR_BIT +: 2]), .rotation(screen_rotation),
         .layout_set(2'd0), .set_new(1'b0),
         .layout, .touch, .cursor, .pen, .cur_x(cx), .cur_y(cy), .pen_x(px), .pen_y(py), .ds_keys,
         .setup_t(set_b[SET_SETUP_POINTS_BIT]), .setup(tp_setup),
         .io_we1(ctl_we1), .io_wd(ctl_wd),
-        .pip_on(pip_on), .pip_main(pip_main), .pip_pos(pip_pos));
+        .pip_on(pip_on), .focus_on(focus_on), .focus_bot(focus_bot), .pip_show(pip_show), .pip_pos(pip_pos), .pip_alpha(pip_alpha));
     // the same settings into FW = 1 (the shipped core): its settings word (read 5) and its setup
     wire [31:0] fw_set;
     wire [15:0] fw_keys;
     nds_controls #(.FW(1)) dut_fw (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .toggle(set_b[SET_SELECT_LR_BIT +: 2]), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 4], set_b[SET_X_IN_TOUCH_MODE_BIT +: 4],
+        .combo_sel({set_b[SET_SELECT_ABXY_BIT], set_b[SET_SELECT_LR_BIT +: 2] != 2'd0}), .gest({set_b[SET_Y_IN_TOUCH_MODE_BIT +: 4], set_b[SET_X_IN_TOUCH_MODE_BIT +: 4],
                set_b[SET_B_IN_TOUCH_MODE_BIT +: 4], set_b[SET_A_IN_TOUCH_MODE_BIT +: 4]}),
         .dpad(set_b[SET_DPAD_CURSOR_BIT +: 2]), .rotation(screen_rotation),
         .layout_set(2'd0), .set_new(1'b0),
         .layout(), .touch(), .cursor(), .pen(), .cur_x(), .cur_y(), .pen_x(), .pen_y(), .ds_keys(fw_keys),
         .setup_t(set_b[SET_SETUP_POINTS_BIT]),
-        .pip_on(pip_on), .pip_main(pip_main), .pip_pos(),
+        .pip_on(pip_on), .focus_on(focus_on), .focus_bot(), .pip_show(), .pip_pos(), .pip_alpha(),
         .pen_take(1'b0), .io_we1(ctl_we1), .io_take(1'b0), .io_sel(1'b1), .io_wd(ctl_wd), .io_pend(), .io_r0(fw_set), .io_pen());
     // the firmware's write 1 into another FW = 1 instance: the pen's point and contact (walk_test.py runs the firmware)
     reg [31:0] pt_wd = 0;
@@ -85,11 +102,11 @@ module tb_settings;
     wire [7:0] fpx, fpy;
     wire fpen;
     nds_controls #(.FW(1)) dut_pt (.clk, .reset, .apf_keys(keys), .apf_type(ctype), .apf_joy(joy), .frame,
-        .combo_sel(2'b00), .toggle(2'b00), .gest(16'd0), .dpad(2'd2), .rotation(2'd0),
+        .combo_sel(2'b00), .gest(16'd0), .dpad(2'd2), .rotation(2'd0),
         .layout_set(2'd0), .set_new(1'b0),
         .layout(), .touch(fpt), .cursor(), .pen(fpen), .cur_x(fcx), .cur_y(fcy), .pen_x(fpx), .pen_y(fpy), .ds_keys(),
         .setup_t(1'b0),
-        .pip_on(1'b0), .pip_main(1'b0), .pip_pos(),
+        .pip_on(1'b0), .focus_on(1'b0), .focus_bot(), .pip_show(), .pip_pos(), .pip_alpha(),
         .pen_take(pt_take), .io_we1(pt_we1), .io_take(1'b0), .io_sel(1'b0), .io_wd(pt_wd), .io_pend(), .io_r0(), .io_pen());
     wire fpt;
     wire [7:0] fcx, fcy;
@@ -170,12 +187,18 @@ module tb_settings;
         release_(K_A);
         press(K_RIGHT);                check("top only: the D-pad reaches the game", ds_keys[K_RIGHT], 1);
         release_(K_RIGHT);
-        press(K_SEL); press(K_X);      check("top only: SELECT+X reaches the game", ds_keys[K_X], 1);
-        release_(K_X); release_(K_SEL); wait_clk(8);
-        check("top only: SELECT+X no toggle", touch, 0);
         combo(K_R);                    check("bottom only", layout, 2);
         check("bottom only: touch mode back", touch, 1);
-        combo(K_A);                    check("touch off", touch, 0);
+        combo(K_A);                    check("bottom only: touch off", touch, 0); check("bottom only: touch off, the layout stays", layout, 2);
+        combo(K_A);                    check("bottom only: touch on", touch, 1); check("bottom only: touch on, the layout stays", layout, 2);
+        // the Touch Toggle in top only shows the stacked screens, and top only again when touch mode is turned off (the maintainer,
+        // 2026-12-17); a layout chosen meanwhile stays
+        combo(K_L);                    check("top only, touch mode kept", {layout, touch}, {2'd1, 1'b0});
+        combo(K_X);                    check("the toggle in top only: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
+        combo(K_X);                    check("touch off: top only again", {layout, touch}, {2'd1, 1'b0});
+        combo(K_X);                    check("and again: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
+        combo(K_L);                    check("bottom only chosen, touch stays on", {layout, touch}, {2'd2, 1'b1});
+        combo(K_X);                    check("touch off: the chosen layout stays", {layout, touch}, {2'd2, 1'b0});
         // the cursor hides 180 DS frames (3 s) after its last use
         combo(K_B);                    check("touch on again", touch, 1);
         frames(179); wait_clk(2);      check("cursor still shown at 179 frames", cursor, 1);
@@ -475,23 +498,17 @@ module tb_settings;
             setting(SET_A_IN_TOUCH_MODE_IDX, 0);
             check("rotation off again: A Button", fw_set[2:0], 0);
         end
-        // Screen Toggle 2, L3 (2026-11-27): a docked controller's left stick button cycles the layouts
-        // forward; R3 stays the pen. (Cursor Toggle off from here: SELECT and A/B/X/Y plain buttons)
+        // Screen Toggle 2, the old L3 option (left the menu 2026-12-01): a saved 2 acts as Off. (Cursor Toggle off from
+        // here: SELECT and A/B/X/Y plain buttons)
+        for (int i = 0; i < 3 && layout != 0; i++) combo(K_R);
         setting(SET_SELECT_ABXY_IDX, 1);
         setting(SET_SELECT_LR_IDX, 2);
-        check("Screen Toggle L3: 2 bits", set_b[SET_SELECT_LR_BIT +: 2], 2);
-        for (int i = 0; i < 3 && layout != 0; i++) begin press(12); release_(12); end
-        check("L3: stacked", layout, 0);
-        press(12);                     check("L3 next layout", layout, 1);
-        frames(2); wait_clk(8);        check("L3 held: one step", layout, 1);
-        release_(12);
-        press(12); release_(12);       check("L3 next layout again", layout, 2);
-        press(12); release_(12);       check("L3 wraps to stacked", layout, 0);
-        press(13); release_(13);       check("L3: R3 no layout change", layout, 0);
-        press(K_SEL); press(K_R);      check("L3: SELECT+R reaches the game", ds_keys[K_R], 1);
-        release_(K_R); release_(K_SEL); check("L3: SELECT+R no layout change", layout, 0);
+        check("saved L3: 2 bits", set_b[SET_SELECT_LR_BIT +: 2], 2);
+        press(12); release_(12);       check("saved L3: no layout change", layout, 0);
+        press(K_SEL); press(K_R);      check("saved L3: SELECT+R reaches the game", ds_keys[K_R], 1);
+        release_(K_R); release_(K_SEL); check("saved L3: SELECT+R no layout change", layout, 0);
         ctype = 4'h3; frames(1); wait_clk(8);
-        press(13);                     check("L3: R3 is still the pen", pen, 1);
+        press(13);                     check("saved L3: R3 is still the pen", pen, 1);
         release_(13);
         ctype = 4'h1; frames(1); wait_clk(8);
         setting(SET_SELECT_LR_IDX, 0);
@@ -519,8 +536,13 @@ module tb_settings;
         // and a shoulder alone still acts, on its release
         combo(K_L);                    check("SELECT + L alone acts on the release", layout, 2);
         combo3();                      check("reset again", layout, 0);
-        // ---- Screen Mode: all six options write and read back
-        for (int m = 0; m < 6; m++) begin
+        // ---- Close Lid (2026-12-17): open at the start, its own bit, and back
+        check("Close Lid: open at the start", set_b[SET_CLOSE_LID_BIT], 0);
+        setting(SET_CLOSE_LID_IDX, 1);   check("Close Lid: closed", set_b[SET_CLOSE_LID_BIT], 1);
+        check("Close Lid: Mark Points untouched", set_b[SET_SETUP_POINTS_BIT], 0);
+        setting(SET_CLOSE_LID_IDX, 0);   check("Close Lid: open again", set_b[SET_CLOSE_LID_BIT], 0);
+        // ---- Screen Mode: all seven options write and read back
+        for (int m = 0; m < 7; m++) begin
             setting(SET_SCREEN_MODE_IDX, m);
             check($sformatf("Screen Mode %0d crosses", m), set_b[SET_SCREEN_MODE_BIT +: 3], m);
         end
@@ -532,36 +554,36 @@ module tb_settings;
         check("Rotate CCW is the old Left", screen_rotation, 1); check("Rotate CCW: no PiP", pip_on, 0);
         setting(SET_SCREEN_MODE_IDX, 1);
         check("Show Screen Gap: no PiP", pip_on, 0); check("Show Screen Gap: no rotation", screen_rotation, 0);
-        // ---- the PiP ring: hidden, top left, top right, bottom right, bottom left
-        setting(SET_SCREEN_MODE_IDX, 2);   // PiP: Bottom Screen: the bottom one is the small one
-        check("PiP: Bottom Screen is on", pip_on, 1); check("PiP: the top screen is full size", pip_main, 0);
-        check("PiP starts at top left", pip_pos, 4);
-        combo(K_R);                    check("ring forward: top right", pip_pos, 5);
-        combo(K_R);                    check("ring forward: bottom right", pip_pos, 6);
-        combo(K_R);                    check("ring forward: bottom left", pip_pos, 7);
-        combo(K_R);                    check("ring forward: top left, never hidden", pip_pos, 4);
-        combo(K_L);                    check("ring back: bottom left", pip_pos, 7);
-        combo(K_L);                    check("ring back: bottom right", pip_pos, 6);
-        // ---- SELECT + L + R in PiP: hide, and back to the corner it had. A step out of hidden takes the
-        // remembered corner's neighbour, so the ring and the hide toggle do not fight (on NDSPlay058sm5)
-        // (the ring left it at bottom right, so hidden remembers bottom right; a step out of hidden takes that
-        // corner's neighbour and leaves the remembered one alone, so the next SEL+L+R shows it again)
-        // (the ring left it at bottom right, so hidden remembers bottom right: SEL+L+R hides, a step takes that
-        // corner's neighbour WITHOUT moving the target, and SEL+L+R shows the target again — the maintainer's complaint)
-        combo3();                      check("reset in PiP: hidden", pip_pos[2], 0);
-        combo3();                      check("reset returns to the remembered corner", pip_pos, 6);
-        combo3();                      check("reset in PiP: hidden", pip_pos[2], 0);
-        combo(K_R);                    check("step from hidden: the neighbour, shown", pip_pos, 7);
-        combo3();                      check("reset in PiP: hidden from where it is", pip_pos[2], 0);
-        combo3();                      check("reset returns to that corner", pip_pos, 7);
-        combo3();                      check("reset in PiP: hidden", pip_pos[2], 0);
-        combo(K_L);                    check("step from hidden backwards: shown", pip_pos, 6);
-        combo3();                      check("reset in PiP: hidden from there", pip_pos[2], 0);
-        combo3();                      check("reset returns to that corner", pip_pos, 6);
-        // PiP: Top Screen makes the top one small, so the bottom one stays full size and touch stays
-        setting(SET_SCREEN_MODE_IDX, 3);
-        check("PiP: Top Screen is on", pip_on, 1); check("PiP: the top screen is the small one", pip_main, 1);
-        combo3();                      check("reset in PiP: Top Screen hidden", pip_pos[2], 0);
+        // ---- Picture in Picture (one option, the maintainer 2026-12-21; the buttons in full: pip_ctl_test.py)
+        setting(SET_SCREEN_MODE_IDX, 2);
+        check("PiP is on", pip_on, 1);  check("PiP starts bottom center, opaque, shown, top large", {pip_pos, pip_alpha, pip_show, focus_bot}, 8'b001_000_1_0);
+        combo(K_R);                    check("PiP: SELECT+R swaps", {focus_bot, pip_pos, layout}, {1'b1, 3'd1, 2'd0});
+        combo(K_L);                    check("PiP: SELECT+L swaps", focus_bot, 0);
+        combo(K_RIGHT);                check("PiP: SELECT+Right, bottom right", pip_pos, 0);
+        combo(K_LEFT_); combo(K_LEFT_); check("PiP: SELECT+Left, bottom left", pip_pos, 2);
+        combo(K_RIGHT);                check("PiP: SELECT+Right, bottom center", pip_pos, 1);
+        combo(K_RIGHT);                check("PiP: back to bottom right", pip_pos, 0);
+        combo(K_START);                check("PiP: SELECT+START, 25%", pip_alpha, 1);
+        repeat (4) combo(K_START);     check("PiP: SELECT+START, round to none", pip_alpha, 0);
+        combo3();                      check("PiP: SELECT+L+R hides, no swap", {pip_show, focus_bot, pip_pos}, {1'b0, 1'b0, 3'd0});
+        combo(K_LEFT_);                check("PiP hidden: no step", pip_pos, 0);
+        combo3();                      check("PiP: shown at its place", {pip_show, pip_pos}, {1'b1, 3'd0});
+        setting(SET_SELECT_ABXY_IDX, 0);
+        // the Touch Toggle with the small bottom screen hidden shows it, and hides it when touch mode is turned off
+        if (touch) combo(K_A);
+        combo3();                      check("PiP: hidden, touch off", {pip_show, touch}, 2'b00);
+        combo(K_A);                    check("PiP: the toggle shows the small screen", {pip_show, pip_pos, touch}, {1'b1, 3'd0, 1'b1});
+        combo(K_A);                    check("PiP: touch off hides it", {pip_show, touch}, 2'b00);
+        combo(K_A); combo(K_UP);       check("PiP: moved meanwhile", {pip_pos, touch}, {3'd7, 1'b1});
+        combo(K_A);                    check("PiP: touch off, it stays", {pip_show, pip_pos, touch}, {1'b1, 3'd7, 1'b0});
+        setting(SET_SCREEN_MODE_IDX, 3); check("a saved PiP: Top Screen is PiP", {pip_on, pip_show, focus_bot}, 3'b110);
+        // ---- Focused Screen: SELECT + L / R swap, L + R hides or shows the other one; the D-pad stays the game's
+        setting(SET_SCREEN_MODE_IDX, 6); check("Focused Screen: no PiP", {pip_on, focus_on}, 2'b01);
+        combo(K_R);                    check("Focused: swapped", {focus_bot, layout}, 3'b100);
+        combo(K_LEFT_);                check("Focused: no PiP step", pip_pos, 7);
+        combo3();                      check("Focused: SELECT+L+R hides the other one, no swap", {pip_show, focus_bot}, 2'b01);
+        combo(K_R);                    check("Focused: one screen, swapped", {pip_show, focus_bot, layout}, {2'b00, 2'd0});
+        combo3();                      check("Focused: both again", {pip_show, focus_bot}, 2'b10);
         setting(SET_SCREEN_MODE_IDX, 0);
         check("Default again: PiP off", pip_on, 0);
         // Screen Mode outranks Fill Single Screen (the maintainer 2026-12-15): a PiP option is PiP with Fill on, and Fill
@@ -569,14 +591,14 @@ module tb_settings;
         setting(SET_ASPECT_RATIO_IDX, 1);
         setting(SET_SCREEN_MODE_IDX, 2);   check("Fill on: PiP still on", pip_on, 1);
         check("Fill on with PiP: the video's fill is ignored", video_fill, 0);
-        setting(SET_SCREEN_MODE_IDX, 3);   check("PiP: Top Screen with Fill on", pip_on, 1);
+        setting(SET_SCREEN_MODE_IDX, 3);   check("saved PiP: Top Screen with Fill on", pip_on, 1);
         setting(SET_SCREEN_MODE_IDX, 0);   check("Default with Fill on: fill serves the layouts", video_fill, 1);
         setting(SET_SCREEN_MODE_IDX, 4);   check("Rotate CW with Fill on: fill serves the layouts", video_fill, 1);
         setting(SET_SCREEN_MODE_IDX, 0);
         setting(SET_ASPECT_RATIO_IDX, 0);
         check("Fill off: no fill", video_fill, 0);
             // ---- the firmware's point and contact reach the pen, only at pen_take, together
-        press(K_SEL); press(K_A); release_(K_A); release_(K_SEL);   // Touch Toggle: touch mode on
+        if (!fpt) begin press(K_SEL); press(K_A); release_(K_A); release_(K_SEL); end   // Touch Toggle: touch mode on
         check("touch mode is on for the point test", fpt, 1);
         @(posedge clk) begin pt_we1 <= 1; pt_wd <= 1 << 8 | 8'd200 << 16 | 8'd150 << 24; end
         @(posedge clk) begin pt_we1 <= 0; pt_wd <= 0; end

@@ -1,0 +1,6 @@
+# Small memories (MLAB) whose word can be read and used in the clock after its write, with little time left for that.
+# rwtimed.py has Quartus time that way for them; one part of the memory's path per line.
+#   timers: one entry is read, changed and written back in every clock, and an access can come to the entry just visited
+nds_sys:u_sys|sys_timers:u_tmr|altdpram:mem
+#   VRAM's posted words: a word that comes into the empty buffer is looked up in the next clock
+nds_vram:u_vram|altdpram:g_vrq.q_meta

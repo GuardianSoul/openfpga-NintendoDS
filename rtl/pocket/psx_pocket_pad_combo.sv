@@ -12,12 +12,18 @@
 // Evil's option screen while walking, 2026-10-17), and Select
 // held alone longer than the hold window passes through (combos then end
 // until Select is released). With every combo disabled, Select passes
-// straight through. A docked controller's own L2/R2/L3/R3 bits pass through
+// straight through. START with Select is no combo either: from the moment both are down until Select comes up,
+// Select and every key pass to the game, so the DS games' L + R + START + SELECT soft reset reaches them in any
+// order (NDS_Pocket 2026-12-18). A docked controller's own L2/R2/L3/R3 bits pass through
 // (docked[] carries them alone). Button levels are independent bits,
 // synchronized into the free-running CPU clock as in psx_pocket_pad;
 // combo_enable must already be in clk1x. dpad_combo_enable does the same for
 // the four D-pad directions together (dpad_combos: up, down, left, right;
-// prepare --stick-settings), tie it low otherwise.
+// prepare --stick-settings), tie it low otherwise. (NDS_Pocket 2026-12-24: with it START is a combo too, start_combo, kept from the
+// game until START comes up; the soft reset's four keys together still end the combos and pass.)
+// dpad_pass (NDS_Pocket 2026-12-24): the D-pad is no combo now and reaches the game, so a direction pressed under SELECT (or in the
+// same frame) lets SELECT through at once, not after the hold window: games and cheats with SELECT + the D-pad. A direction held from
+// before SELECT (walking) does not, nor one after a combo: SELECT + L and the others stay combos.
 module psx_pocket_pad #(
     // (NDS_Pocket: in DS frames, not openfpga-PlayStation's 2^25, 2^22, 2^20 clocks: at clk_bus's 33.5 MHz the same times within a frame)
     parameter HOLD_BITS=6,  // 2^6 frames: 1.07 s, time to reach L/R/Y/A
@@ -28,30 +34,40 @@ module psx_pocket_pad #(
     input wire tick,                 // one pulse per DS frame: the timer's step
     input wire [5:0] combo_enable,   // L, R, Y, A, X, B
     input wire dpad_combo_enable,
+    input wire dpad_pass,
     output wire [15:0] buttons,
     output wire [5:0] combos,
     output wire [3:0] dpad_combos,   // up, down, left, right
+    output wire start_combo,
     output wire [3:0] docked         // L2, R2, L3, R3 of a docked controller
 );
     localparam A=4,B=5,X=6,Y=7,L1=8,R1=9,L2=10,R2=11,L3=12,R3=13,SELECT=14;
     (* async_reg="true" *) reg [15:0] keys_meta=0,keys_cpu=0;
-    reg held=0,combo=0,passed=0,tap=0;
+    reg [3:0] dpad_d=0;
+    reg held=0,combo=0,passed=0,tap=0,start_kept=0;
     reg [HOLD_BITS-1:0] timer=0;
     wire select=keys_cpu[SELECT];
+    wire start=keys_cpu[15];
     wire brush=timer<(64'd1<<BRUSH_BITS); // Select held shorter than the brush window
     wire enabled=|combo_enable|dpad_combo_enable;
     wire modifier=select&!passed&enabled;
     wire [5:0] keys={keys_cpu[B],keys_cpu[X],keys_cpu[A],keys_cpu[Y],keys_cpu[R1],keys_cpu[L1]};
-    wire combo_key=|(keys&combo_enable)|(|keys_cpu[3:0]&dpad_combo_enable);
+    wire combo_key=|(keys&combo_enable)|((|keys_cpu[3:0]|start)&dpad_combo_enable);
+    wire start_pass=start&(!dpad_combo_enable|keys_cpu[L1]&keys_cpu[R1]);  // the combos end
+    wire dpad_go=dpad_pass&|(keys_cpu[3:0]&~dpad_d)&!combo_key;            // a direction just pressed
+    wire dpad_held=dpad_combo_enable&modifier;
     wire [5:0] held_back=combo_enable&{6{modifier}};
     always @(posedge clk1x or negedge reset_n) begin
         if(!reset_n) begin
-            keys_meta<=0;keys_cpu<=0;held<=0;combo<=0;passed<=0;tap<=0;timer<=0;
+            keys_meta<=0;keys_cpu<=0;held<=0;combo<=0;passed<=0;tap<=0;timer<=0;start_kept<=0;dpad_d<=0;
         end else begin
+            dpad_d<=keys_cpu[3:0];
+            start_kept<=start&!passed&(dpad_held|start_kept);
             keys_meta<=apf_keys;keys_cpu<=keys_meta;held<=select;
             if(select&!held) begin
-                combo<=0;passed<=0;tap<=0;timer<=0;
+                combo<=0;passed<=dpad_go;tap<=0;timer<=0;
             end else if(select) begin
+                if(start_pass|dpad_go&!combo) passed<=1;
                 if(combo_key&!passed) combo<=1;
                 if(!combo&!combo_key&!passed&tick) begin
                     timer<=timer+1'b1;
@@ -68,7 +84,6 @@ module psx_pocket_pad #(
         end
     end
     assign combos=keys&held_back;
-    wire dpad_held=dpad_combo_enable&modifier;
     assign dpad_combos=keys_cpu[3:0]&{4{dpad_held}};
     assign docked=keys_cpu[R3:L2];
     assign buttons[3:0]=keys_cpu[3:0]&{4{!dpad_held}};
@@ -82,6 +97,7 @@ module psx_pocket_pad #(
     assign buttons[R2]=keys_cpu[R2]|combos[1];
     assign buttons[L3]=keys_cpu[L3]|combos[2];
     assign buttons[R3]=keys_cpu[R3]|combos[3];
-    assign buttons[SELECT]=enabled ? select&passed|tap : select;
-    assign buttons[15]=keys_cpu[15];
+    assign buttons[SELECT]=enabled ? select&(passed|start_pass)|tap : select;
+    assign start_combo=start&!passed&(dpad_held|start_kept);
+    assign buttons[15]=start&!start_combo;
 endmodule

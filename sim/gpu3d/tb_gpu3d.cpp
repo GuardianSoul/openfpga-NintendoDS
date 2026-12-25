@@ -22,6 +22,16 @@ using Top = Vg3d_rc;
 #include "Vgpu3d_raster.h"
 using Top = Vgpu3d_raster;
 #endif
+#ifdef TCPAIR
+// TCPAIR (g3d_lba.sh TCP=1): the raster's texels come from the core's cache pair (nds_g3d_tcp, a second model), which this
+// testbench serves with blocks after random latencies. The pair lives on from scene to scene: only its flush keeps the last
+// scene's texels out. It is flushed at random clocks too, and with TCABORT set the raster gives its frame up at random
+// clocks and starts it again, as nds_gpu3d does it (rst while hold, then the frame start)
+#include "Vnds_g3d_tcp.h"
+static Vnds_g3d_tcp* tp = nullptr;
+static std::mt19937 tprng{99};
+static uint64_t tp_miss[2] = {0, 0}, tp_abort = 0, tp_flush = 0;
+#endif
 #include "verilated.h"
 #include "scene.h"
 
@@ -193,6 +203,7 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
     m->alpharef = sc.alpharef & 31;
     m->clear_attr1 = sc.clear_attr1;
     m->clear_depth = sc.clear_attr2 & 0x7FFF;
+    m->clear_off = sc.clear_attr2 >> 16;
     m->fog_color = sc.fog_color & 0x1F7FFF;
     m->fog_offset = sc.fog_offset & 0x7FFF;
     auto tbl = [&](int sel, int addr, int data) {
@@ -218,6 +229,12 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
     std::deque<std::pair<int, int64_t>> lreq;   // --lead: lines asked for, and when they may stream
     std::vector<int64_t> lastpx(192, -1);
     bool port_busy = false;
+#ifdef TCPAIR
+    if (!tp) { tp = new Vnds_g3d_tcp; tp->rst = 1; for (int i = 0; i < 4; i++) { tp->clk = i & 1; tp->eval(); } tp->rst = 0; }
+    int aborts = getenv("TCABORT") ? 1 + tprng() % 3 : 0;
+    int64_t abort_at = tprng() % 60000;
+    bool fs_wait = false;
+#endif
     // one cycle of a cache: returns true (and the data) when it answers
     auto cstep = [&](CacheModel& c, bool& out, uint16_t& od, bool may_req) {
         out = false;
@@ -274,6 +291,31 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
             m->t_rvalid = 1; m->t_rdata = w;
             if (++b.k == 4) { rb.pop_front(); port2.inflight--; }
         }
+#elif defined(TCPAIR)
+        // the pair's answers, and a restart
+        bool give_up = aborts > 0 && (int64_t)res.cycles == abort_at;
+        m->tex_valid = tp->t_valid; m->tex_data = tp->t_data; m->pal_valid = tp->p_valid; m->pal_data = tp->p_data;
+        m->rst = give_up || tp->hold; m->frame_start = fs_wait && !m->rst;
+        if (m->frame_start) fs_wait = false;
+        tp->restart = give_up; tp->flush = res.cycles < 2 || tprng() % 6000 == 0; tp_flush += tp->flush;
+        tp->t_req = m->tex_req; tp->t_addr = m->tex_addr; tp->p_req = m->pal_req; tp->p_addr = m->pal_addr;
+        tp->b_rvalid = 0; tp->b_ack = 0;
+        if (!rb.empty() && rb.front().at <= (int64_t)res.cycles) {
+            RBlk& b = rb.front();
+            uint64_t w = 0;
+            for (int i = 7; i >= 0; i--) { uint32_t a = (b.blk << 4) + 8 * b.k + i; w = w << 8 | (b.pal ? sc.pal[a & 0x1FFFF] : sc.tex[a & 0x7FFFF]); }
+            tp->b_rvalid = 1; tp->b_rdata = w;
+            if (++b.k == 2) rb.pop_front();
+        }
+        tp->clk = 0; tp->eval();
+        if (tp->b_req && (int64_t)res.cycles >= port2.next_issue) {
+            int64_t lat = g_cache_lat >= 0 ? g_cache_lat : 2 + tprng() % (4 * maxlat + 1);
+            if (tprng() % 64 == 0) lat += tprng() % 200;
+            int64_t at = std::max<int64_t>(res.cycles + lat, port2.last_ret + 2);
+            port2.last_ret = at; port2.next_issue = res.cycles + (g_c2 ? g_c2_occ : 1 + tprng() % 6);
+            rb.push_back({at, tp->b_blk, (bool)tp->b_pal, 0}); tp_miss[tp->b_pal]++;
+            tp->b_ack = 1; tp->eval();
+        }
 #else
         m->tex_valid = 0; m->pal_valid = 0;
         if (g_c2) {
@@ -324,6 +366,9 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
         res.spans += m->dbg_span;
         res.span_px += m->dbg_pixel;
         m->clk = 1; m->eval();
+#ifdef TCPAIR
+        tp->clk = 1; tp->eval();
+#endif
         res.cycles++;
         if (accept) { q.pop_front(); sp_gap = -1; }
         else if (!q.empty() && sp_gap > 0) sp_gap--;
@@ -351,7 +396,7 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
             }
             q.push_back(Beat{3, {0, 0, 0, 0}});
         }
-#ifndef RCACHE
+#if !defined(RCACHE) && !defined(TCPAIR)
         int lat = maxlat ? std::uniform_int_distribution<int>(0, maxlat)(rng) : 0;
         if (g_c2) {
             if (m->tex_req) { uint32_t a = m->tex_addr & 0x7FFFE; c2tex.q.push_back({a, (uint16_t)(sc.tex[a] | (sc.tex[a + 1] << 8))}); tw_at.push_back(res.cycles); }
@@ -383,6 +428,14 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
             res.pixels++;
         }
         if (m->frame_done) done = true;
+#ifdef TCPAIR
+        if (give_up) {                  // the store starts over with the raster; so does everything recorded here
+            q.clear(); lreq.clear(); sp_gap = -1; fs_wait = true; done = false; aborts--; tp_abort++;
+            abort_at = res.cycles + 1 + tprng() % 60000;
+            std::fill(res.f.begin(), res.f.end(), 0xDEADBEEF); std::fill(lastpx.begin(), lastpx.end(), -1);
+        }
+        if (done && (!rb.empty() || tp->t_valid || tp->p_valid)) printf("Error: the frame ends with %zu blocks on the way\n", rb.size());
+#endif
     }
     if (g_cache_lat >= 0) printf("     cache: texture misses %llu, palette misses %llu\n", (unsigned long long)ctex.misses, (unsigned long long)cpal.misses);
 #ifdef RCACHE
@@ -421,6 +474,7 @@ int main(int argc, char** argv)
     std::vector<std::string> files;
     int maxlat = 3;
     bool all_polys = false, profile = false, line_profile = false;
+    unsigned rear = 0;
     std::string feat_off;   // --feat-off aa,toon,fog,atest,edge,shadow,lower: the raster was built with those FEAT_* = 0
     int nrandom = 0, npixrules = 0;   // --pixrules N: N rounds of the extreme-value scenes
     uint32_t seed0 = 100;
@@ -434,6 +488,7 @@ int main(int argc, char** argv)
         else if (a == "--profile") profile = true;
         else if (a == "--line-profile") line_profile = true;
         else if (a == "--feat-off" && i + 1 < argc) feat_off = argv[++i];
+        else if (a == "--rear" && i + 1 < argc) rear = strtoul(argv[++i], nullptr, 0);
         else if (a == "--cache" && i + 1 < argc) g_cache_lat = atoi(argv[++i]);
         else if (a == "--cache-lw" && i + 1 < argc) g_cache_tlw = atoi(argv[++i]);
         else if (a == "--cache-fast") g_cache_fast = 1;
@@ -478,6 +533,25 @@ int main(int argc, char** argv)
             for (auto& p : sc.polys)
                 for (auto& v : p.v)
                     for (int* c : {&v.r, &v.g, &v.b}) *c = (*c & 0x1F0) | ((*c & 1) ? 0xF : 0);
+    // --rear SEED: every scene gets a rear-plane bitmap at a random offset: noise, alpha in runs, depths near the
+    // scene's range, a fog bit in runs (its textures in slots 2 and 3 change with it)
+    if (rear)
+        for (size_t i = 0; i < scenes.size(); i++)
+        {
+            Scene& sc = scenes[i];
+            std::mt19937 r(rear + (unsigned)i);
+            sc.dispcnt |= 0x4000;
+            sc.clear_attr2 = (sc.clear_attr2 & 0x7FFF) | (r() << 16);
+            for (int k = 0; k < 65536; k++)
+            {
+                static uint32_t run;
+                if (k % 8 == 0) run = r();
+                uint32_t c = (r() & 0x7FFF) | ((run & 7) ? 0x8000 : 0);
+                uint32_t z = ((run & 0x30) ? 0x7FFF : r() & 0x7FFF) | ((run & 0x40) ? 0x8000 : 0);
+                sc.tex[0x40000 + 2*k] = c; sc.tex[0x40001 + 2*k] = c >> 8;
+                sc.tex[0x60000 + 2*k] = z; sc.tex[0x60001 + 2*k] = z >> 8;
+            }
+        }
     if (!dumpdir.empty())
     {
         for (auto& sc : scenes) save_scene(sc, dumpdir + "/" + sc.name + ".g3d");
@@ -534,6 +608,12 @@ int main(int argc, char** argv)
         printf("%-4s %-20s polys %4zu  cycles %9llu  %s%d px differ", bad || r.timeout ? "FAIL" : "ok",
                sc.name.c_str(), npolys, (unsigned long long)r.cycles, r.timeout ? "TIMEOUT " : "", bad);
         if (getenv("G3D_HASH")) printf("  out %016llx", (unsigned long long)r.oh);
+        // G3D_FHASH: the frame's pixels alone (no clocks: two builds whose timing differs, e.g. LB1's final pass)
+        if (getenv("G3D_FHASH")) {
+            uint64_t fh = 0xcbf29ce484222325ull;
+            for (uint32_t p : r.f) { fh = (fh ^ p) * 0x100000001B3ull; fh ^= fh >> 29; }
+            printf("  frame %016llx", (unsigned long long)fh);
+        }
         printf("\n");
         if (g_lead >= 0 || g_c2)
             printf("     late lines %d (first %d, worst by %lld clk) spilled %d\n", r.late, r.late_first, (long long)r.late_max, r.spilled);
@@ -560,6 +640,9 @@ int main(int argc, char** argv)
             write_ppm(outdir + "/" + sc.name + "_diff.ppm", d);
         }
     }
+#ifdef TCPAIR
+    printf("pair: %llu texture and %llu palette blocks, %llu flushes, %llu frames given up\n", (unsigned long long)tp_miss[0], (unsigned long long)tp_miss[1], (unsigned long long)tp_flush, (unsigned long long)tp_abort);
+#endif
     printf("%d/%d scenes pixel-exact\n", run - fails, run);
     return fails ? 1 : 0;
 }

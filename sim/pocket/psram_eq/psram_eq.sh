@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.."
 PATH=${TOOLS:-build/tools/oss-cad-suite/bin}:$PATH
 seeds=${1:-10}; reqs=${2:-3000}; extra=${3:-}
 out=build/psram_eq; mkdir -p "$out"
-verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL \
+tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL \
     --top-module tb_psram_eq --Mdir "$out/obj" rtl/mem/psx_pq_psram.sv rtl/mem/psx_psram_pair.sv rtl/pocket/nds_x2b.sv \
     sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_psram_eq.sv > "$out/build.log" 2>&1 \
     || { grep -E "%Error" "$out/build.log" | head; exit 1; }

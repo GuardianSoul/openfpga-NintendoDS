@@ -15,16 +15,16 @@ DS_B     := build/ds$(if $(filter 1,$(DS_SOUND)),-snd,)$(if $(filter 1,$(DS_3D))
 DS_RTL   := rtl/arm/arm_pkg.sv rtl/arm/arm_regfile.sv rtl/arm/arm_mul.sv rtl/arm/arm_thumb.sv \
             rtl/arm/arm_core.sv rtl/arm/arm9_core.sv rtl/arm/arm7_ds.sv rtl/arm/arm9_ram.sv rtl/arm/arm9_mem.sv rtl/arm/arm_cpu.sv \
             rtl/arm/cdc_req.sv rtl/arm/cdc_fifo.sv rtl/arm/cdc_a7.sv rtl/arm/cpu_domain.sv \
-            rtl/ds/nds_dsp_add.sv rtl/sys/sys_ram.sv rtl/sys/sys_irq.sv rtl/sys/sys_timers.sv rtl/sys/sys_ipc.sv \
+            rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv rtl/sys/sys_ram.sv rtl/sys/sys_irq.sv rtl/sys/sys_timers.sv rtl/sys/sys_ipc.sv \
             rtl/sys/sys_math.sv rtl/sys/sys_dma.sv rtl/sys/nds_sys.sv \
             rtl/gpu2d/gpu2d_pkg.sv rtl/gpu2d/gpu2d_ram.sv rtl/gpu2d/gpu2d_cache.sv rtl/gpu2d/gpu2d_bg.sv \
             rtl/gpu2d/gpu2d_obj.sv rtl/gpu2d/gpu2d.sv \
             rtl/sound/sound_ram.sv rtl/sound/sound.sv \
             rtl/ds/nds_ram.sv rtl/ds/nds_lcache.sv rtl/ds/nds_arm7_port.sv rtl/ds/nds_arm7_port_min.sv rtl/ds/nds_fabric.sv rtl/ds/nds_vram.sv \
-            rtl/ds/nds_io.sv rtl/ds/nds_disp_refs.sv rtl/ds/nds_disp.sv rtl/ds/nds_cart.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv rtl/ds/nds_rtc_fw.sv rtl/ds/nds_wifi.sv rtl/ds/nds_wifi_mc.sv \
+            rtl/ds/nds_io.sv rtl/ds/nds_disp_refs.sv rtl/ds/nds_disp.sv rtl/ds/nds_cart.sv rtl/ds/nds_gbaslot.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv rtl/ds/nds_rtc_fw.sv rtl/ds/nds_wifi.sv rtl/ds/nds_wifi_mc.sv \
             rtl/gpu3d/gpu3d_pkg.sv rtl/gpu3d/gpu3d_div4.sv rtl/gpu3d/gpu3d_ram.sv rtl/gpu3d/gpu3d_edge.sv rtl/gpu3d/gpu3d_front.sv rtl/gpu3d/gpu3d_fpass.sv rtl/gpu3d/gpu3d_raster.sv \
-            rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv rtl/ds/nds_blk_arb.sv rtl/ds/nds_g3d_plane.sv rtl/ds/nds_l3d_xscroll.sv rtl/ds/nds_fr_arb.sv rtl/ds/nds_mr_arb.sv rtl/ds/nds_g3d_store.sv rtl/ds/nds_g3d_ring.sv rtl/ds/nds_gpu3d.sv \
-            rtl/ds/nds_top.sv
+            rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mfn.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv rtl/ds/nds_blk_arb.sv rtl/ds/nds_g3d_plane.sv rtl/ds/nds_l3d_xscroll.sv rtl/ds/nds_fr_arb.sv rtl/ds/nds_mr_arb.sv rtl/ds/nds_g3d_store.sv rtl/ds/nds_g3d_ring.sv rtl/ds/nds_gpu3d.sv \
+            rtl/pocket/nds_cdc.sv rtl/pocket/nds_ss.sv rtl/ds/nds_top.sv
 DS_TB    := $(DS_B)/obj/Vnds_top
 DS_VFLAGS := --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast --threads $(DS_THREADS) --savable \
              -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-CASEINCOMPLETE \
@@ -131,10 +131,10 @@ stateload-update: $(BOOT_B)/stateload.bin
 # sw/scpu/cache.bin is the checked-in copy (scpu-check / scpu-update, as the boot ROM)
 build/scpu/cache.bin: sw/scpu/cache.c sw/scpu/rtc.h sw/scpu/start.s sw/scpu/link.ld
 	@mkdir -p build/scpu
-	$(CLANG) --target=riscv32 -march=rv32i -mabi=ilp32 -Os -ffreestanding -nostdlib -fno-builtin -Wall \
+	$(CLANG) --target=riscv32 -march=rv32i -mabi=ilp32 -O2 -ffreestanding -nostdlib -fno-builtin -Wall \
 	    -fuse-ld=lld -Wl,--relax-gp -Wl,-T,sw/scpu/link.ld sw/scpu/start.s sw/scpu/cache.c -o build/scpu/cache.elf
 	$(OBJCOPY) -O binary build/scpu/cache.elf $@
-	@test $$(stat -c %s $@) -le 8192 || { echo "SERV firmware over 8 KiB"; exit 1; }
+	@test $$(stat -c %s $@) -le 12288 || { echo "SERV firmware over 12 KiB (its 16 KiB window keeps 4 KiB for .bss and the stack)"; exit 1; }
 .PHONY: scpu-check scpu-update
 scpu-check: build/scpu/cache.bin
 	@cmp -s $< sw/scpu/cache.bin && echo "sw/scpu/cache.bin is current" || { echo "sw/scpu/cache.bin is stale: make scpu-update"; exit 1; }

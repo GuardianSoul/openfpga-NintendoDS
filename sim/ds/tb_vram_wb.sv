@@ -13,7 +13,10 @@ module tb_vram_wb;
     reg clk = 0; always #1 clk = !clk;
     reg rst = 1;
     integer seed = 1, n_units = 20000;
-    initial begin void'($value$plusargs("seed=%d", seed)); void'($value$plusargs("units=%d", n_units)); end
+    // +win=N: 2D blocks and CPU/DMA addresses in the first N 8-word lines only (0: the whole bank), so writes meet
+    // the lines of blocks in flight often (VR_PASS's bt; the posts' check below)
+    integer win = 0;
+    initial begin void'($value$plusargs("seed=%d", seed)); void'($value$plusargs("units=%d", n_units)); void'($value$plusargs("win=%d", win)); end
 `ifndef TB_WBQ
 `define TB_WBQ 0
 `endif
@@ -40,6 +43,15 @@ module tb_vram_wb;
     wire cw_ack = cw_ack_r;
     reg  [6:0] cw_fill = 0, cw_pcnt = 0;
     wire cw_drained;
+    // +define+TB_CAP: the display capture's lines into bank B (256 pixels from x 0, random waits, a line now and then cut short
+    // after an even pixel) beside the rest; every pair leaves once, in order, as one word (checked with the posts below)
+    reg         k_we = 0;
+    reg  [17:0] k_addr = 18'h1FFFF;
+    reg  [15:0] k_data = 0;
+    wire        k_ready;
+    integer     k_exp [$];
+    integer     n_cap = 0;
+    reg  [15:0] k_lo = 0;
     nds_vram #(.CAP_CHAIN(1), .VR_POST(1), .VR_RDB(1), .VR_PASS(1), .VR_WB(1), .VR_CWF(1), .VR_YIELD(1), .VR_PDRAIN(1),
                .VR_PH(1)
 `ifndef TB_OLD
@@ -51,10 +63,13 @@ module tb_vram_wb;
 `ifdef TB_PF
                , .VR_PF(1)
 `endif
+`ifdef TB_BF
+               , .VR_BF(`TB_BF)
+`endif
                ) dut (.clk, .rst, .vramcnt,
         .c_req, .c_cpu(1'b0), .c_dma, .c_we, .c_addr, .c_be, .c_wdata, .c_ack, .c_rdata,
         .g_req, .g_blk, .g_ack, .g_rvalid, .g_rdata,
-        .cap_we(1'b0), .cap_addr(18'd0), .cap_data(16'd0), .cap_ready(),
+        .cap_we(k_we), .cap_addr(k_addr), .cap_data(k_data), .cap_ready(k_ready),
         .cw_valid, .cw_addr, .cw_data, .cw_he, .cw_ack, .cw_drained, .cw_fill, .cw_pcnt,
         .sv_req(1'b0), .sv_we(1'b0), .sv_addr(19'd5), .sv_be(4'hF), .sv_wdata(32'd0), .sv_ack(), .sv_rdata(),
         .vm_req, .vm_we, .vm_blk, .vm_tex(), .vm_addr, .vm_be, .vm_wdata, .vm_ack, .vm_rvalid, .vm_rdata,
@@ -117,8 +132,8 @@ module tb_vram_wb;
     assign cw_drained = f_a.size() == 0;
     always @(posedge clk) begin
         cw_ack_r <= cw_valid && !cw_ack_r && f_a.size() < 60 && $urandom % 4 != 0;
-        if (cw_valid && cw_ack) begin
-            f_a.push_back(cw_addr[14:0]); f_d.push_back(cw_data); f_be.push_back({{2{cw_he[1]}}, {2{cw_he[0]}}});
+        if (cw_valid && cw_ack) begin                  // (a captured word takes its place; bank B's memory isn't modelled)
+            f_a.push_back(cw_addr[14:0]); f_d.push_back(cw_data); f_be.push_back(cw_addr[15] ? 0 : {{2{cw_he[1]}}, {2{cw_he[0]}}});
         end
         if (f_a.size() != 0) begin
             if (f_gap == 0) begin
@@ -154,6 +169,33 @@ module tb_vram_wb;
         end
     end
 
+    // ---- VR_PASS (bt): no posted word goes into the line of a block whose words are still due. The port's reads in
+    // flight, in order: {line, words left, block}; a word that arrives the clock of a post has been read first
+    integer fl_line [$], fl_left [$], fl_blk [$];
+    integer n_meet = 0, n_bt_check = 0;
+    always @(posedge clk) if (!rst) begin
+        if (vm_rvalid && fl_left.size() != 0) begin
+            fl_left[0] = fl_left[0] - 1;
+            if (fl_left[0] == 0) begin void'(fl_line.pop_front()); void'(fl_left.pop_front()); void'(fl_blk.pop_front()); end
+        end
+        if (vm_req && vm_ack && !vm_we) begin
+            fl_line.push_back(vm_addr[16:5]); fl_left.push_back(vm_blk ? 8 : 1); fl_blk.push_back(vm_blk);
+        end
+        if (cw_valid && cw_ack) begin
+            n_bt_check++;
+            for (int i = 0; i < fl_line.size(); i++)
+                if (fl_blk[i] != 0 && fl_line[i] == cw_addr[14:3]) begin
+                    n_meet++;
+                    if (n_meet < 10) $display("ERROR post into line %h while its block (%0d words left) is in flight", cw_addr[14:3], fl_left[i]);
+                end
+        end
+    end
+    integer fl_max = 0, fl_blk_n;
+    always @(posedge clk) begin
+        fl_blk_n = 0; for (int i = 0; i < fl_blk.size(); i++) fl_blk_n += fl_blk[i];
+        if (fl_blk_n > fl_max) fl_max = fl_blk_n;
+    end
+
     // ---- 2D: random bank A blocks in bursts (traffic only: a block may read a word still in the buffer, the
     // known difference this design keeps, so its data are not checked here)
     reg g_burst = 0;
@@ -161,7 +203,7 @@ module tb_vram_wb;
         if ($urandom % 120 == 0) g_burst <= !g_burst;
         if (g_ack) g_req <= 0;
         if ((!g_req || g_ack) && g_burst && $urandom % 3 == 0) begin
-            g_req <= 1; g_blk <= {SP_LCDC, 1'b0, 14'($urandom % 4096)};
+            g_req <= 1; g_blk <= {SP_LCDC, 1'b0, 14'($urandom % (win != 0 ? win : 4096))};
         end
     end
 
@@ -185,19 +227,19 @@ module tb_vram_wb;
         end
         if ((!c_req || c_ack) && c_done < n_units && (run_left != 0 ? $urandom % 3 == 0 : $urandom % 10 == 0)) begin
             if (run_left == 0 && $urandom % 4 == 0) begin
-                run_left = 8 + $urandom % 120; run_next = $urandom % 32768; run_sub = 0;
+                run_left = 8 + $urandom % 120; run_next = $urandom % (win != 0 ? 8 * win : 32768); run_sub = 0;
                 run_h = $urandom % 3 == 0 ? 1 + $urandom % 2 : 0;
             end
             if (run_left != 0 && run_h != 0) begin   // both halves of each word, in order (a word's halves now and then alone)
                 c_isw = 1; c_w = run_next; c_dma <= 1;
                 c_be <= (run_sub == 0) == (run_h == 1) ? 4'b0011 : 4'b1100;
-                if (run_sub == 1 || $urandom % 16 == 0) begin run_sub = 0; run_next = (run_next + 1) % 32768; run_left--; end
+                if (run_sub == 1 || $urandom % 16 == 0) begin run_sub = 0; run_next = (run_next + 1) % (win != 0 ? 8 * win : 32768); run_left--; end
                 else run_sub = 1;
             end else if (run_left != 0) begin
-                c_isw = 1; c_w = run_next; run_next = (run_next + 1) % 32768; run_left--; c_dma <= 1;
+                c_isw = 1; c_w = run_next; run_next = (run_next + 1) % (win != 0 ? 8 * win : 32768); run_left--; c_dma <= 1;
                 c_be <= $urandom % 8 == 0 ? ($urandom % 2 ? 4'b0011 : 4'b1100) : 4'hF;
             end else begin
-                c_isw = $urandom % 3 == 0; c_w = $urandom % 32768; c_dma <= 0;
+                c_isw = $urandom % 3 == 0; c_w = $urandom % (win != 0 ? 8 * win : 32768); c_dma <= 0;
                 c_be <= c_isw && $urandom % 6 == 0 ? 4'b1100 : 4'hF;
                 if (!c_isw && $urandom % 2 && e_a.size() != 0) c_w = e_a[e_a.size() - 1];   // read back a fresh write
             end
@@ -205,7 +247,27 @@ module tb_vram_wb;
         end
     end
     // posted words: in the order acked, each one's address, data and halves
-    always @(posedge clk) if (cw_valid && cw_ack) begin
+`ifdef TB_CAP
+    always @(posedge clk) if (!rst) begin
+        if (k_we && k_ready) begin
+            if (!k_addr[0]) k_lo = k_data; else begin k_exp.push_back({k_data, k_lo}); n_cap++; end
+            k_we <= 0;
+        end
+        if ((!k_we || k_ready) && c_done < n_units && $urandom % 6 == 0) begin
+            k_we <= 1; k_data <= $urandom;
+            if (k_addr[0] || $urandom % 200 != 0) k_addr <= {2'b01, 16'(k_addr[15:0] + 16'd1)};
+            else k_addr <= {2'b01, 8'(k_addr[15:8] + 8'd1), 8'd0};      // (the line cut short)
+        end
+        if (cw_valid && cw_ack && cw_addr[15]) begin
+            if (k_exp.size() == 0 || cw_data !== k_exp[0] || cw_he != 2'b11) begin
+                errors++; if (errors < 10) $display("ERROR capture word %h: %h", cw_addr, cw_data);
+            end
+            if (k_exp.size() != 0) void'(k_exp.pop_front());
+        end
+        if (vm_req && vm_ack && vm_we) begin errors++; if (errors < 10) $display("ERROR a capture write on the read port"); end
+    end
+`endif
+    always @(posedge clk) if (cw_valid && cw_ack && !cw_addr[15]) begin
         n_post++;
         if (e_a.size() == 0) begin errors++; if (errors < 10) $display("ERROR posted word %h with no write pending", cw_addr); end
         else begin
@@ -238,7 +300,11 @@ module tb_vram_wb;
 `endif
         if (e_a.size() != 0) begin errors++; $display("ERROR %0d acked writes never posted", e_a.size()); end
         $display("signature %h", sig);
+        if (k_exp.size() != 0) begin errors++; $display("ERROR %0d captured words never written", k_exp.size()); end
+        $display("captured words %0d", n_cap);
         $display("pairs merged %0d", n_pair);
+        $display("blocks in flight at most %0d; posts checked against them %0d, into an in-flight block's line %0d", fl_max, n_bt_check, n_meet);
+        errors += n_meet;
         $display("units %0d (writes %0d, %.2f clk request to ack), posts %0d, clocks %0d, errors %0d",
                  c_done, n_w, real'(w_clk) / (n_w ? n_w : 1), n_post, cyc, errors);
         if (errors == 0 && c_done >= n_units) $display("TEST PASSED"); else $display("TEST FAILED");

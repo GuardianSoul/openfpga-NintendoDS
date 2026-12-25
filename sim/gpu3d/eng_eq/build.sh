@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Build tb_geom at the card's geometry parameters (as sim/gpu3d/a123_eq/build.sh) with u_eng in lockstep against
 # ENG_BASE's gpu3d_gxeng (lock.svh here).
+# The card's own profile (CMX: the up3mc image, RF_PUMP and RF_W2) is not this script's: build it with
+# -GRF_PUMP=1 -GRF_W2=1 -CFLAGS -DGEOM_RF_PUMP and build/geom/ucode.h (docs/results/gx-room-20261219); lock.svh
+# passes RF_W2 and PU_CM to the base engine, so it runs the same image.
 #   ENG_BASE=<commit> GEOM_BUILD=build/geom-x sim/gpu3d/eng_eq/build.sh [EXTRA_VERILATOR_ARGS...]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd); cd "$root"

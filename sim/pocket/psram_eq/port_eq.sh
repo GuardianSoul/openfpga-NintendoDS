@@ -10,7 +10,7 @@ out=build/port_eq; rm -rf "$out"; mkdir -p "$out"
 git show "$ref:rtl/pocket/nds_x2b.sv" | sed -n '/^module nds_psram_port /,/^endmodule/p' \
     | sed 's/^module nds_psram_port /module nds_psram_port_ref /' > "$out/port_ref.sv"
 grep -q "module nds_psram_port_ref" "$out/port_ref.sv"
-verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
     --top-module tb_port_eq --Mdir "$out/obj" rtl/mem/psx_pq_psram.sv rtl/mem/psx_psram_pair.sv "$dut" "$out/port_ref.sv" \
     sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_port_eq.sv > "$out/build.log" 2>&1 \
     || { grep -E "%Error" "$out/build.log" | head; exit 1; }

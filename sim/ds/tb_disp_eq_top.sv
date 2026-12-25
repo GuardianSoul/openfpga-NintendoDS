@@ -57,7 +57,16 @@ module tb_disp_eq_top
     blk_t blk;
     assign vr_blk = blk;
     nds_disp #(.AR_RAM(AR_RAM), .WST_RF(WST_RF), .TEX_IDXW(TEX_IDXW), .MOSAIC(MOSAIC), .OAM_CPU(OAM_CPU),
-               .TAG_MLAB(TAG_MLAB), .HURRY_AT(HURRY_AT)) u (
+               .TAG_MLAB(TAG_MLAB), .HURRY_AT(HURRY_AT)
+`ifdef TB_FULL     // the rest of the release's parameters (core_top_ds and TSP_2D 511, 2026-12-23), in both versions
+               , .PRQ(1'b1), .OMQ(1'b1), .SZR(1'b1), .CBQ(1'b1), .PFN(1'b1), .CBD(1'b1), .CFL(1'b1), .OPFT(1'b1), .OTEX_IDXW(8), .THASH(0), .WSPLIT(3)
+`elsif TB_PRQ
+               , .PRQ(1'b1)
+`endif
+`ifdef TB_LBX
+               , .LBX(1'b1)
+`endif
+               ) u (
         .vram_wr, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata, .clk, .rst,
         .io_req, .io_cpu, .io_we, .io_be, .io_addr, .io_wdata, .io_rdata, .powcnt1, .lcdc_ab,
         .vcount, .line_start, .irq_vblank, .irq_hblank, .irq_vcount,

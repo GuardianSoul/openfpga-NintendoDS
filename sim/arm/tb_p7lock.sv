@@ -12,7 +12,7 @@
 //             through the arbiter's fabric side (inv from the arbiter; a fabric read must see the ARM7's stores)
 `timescale 1ns/1ps
 module tb_p7lock;
-  parameter int IL = 5, DL = 4, TPUMP = 0, LOCK = 1, IW = 1, XB = 0, ER = 0, SR = 0, HS = 0, ERD = 0, DW = 1, DPK = 0, ITD = 0;
+  parameter int IL = 5, DL = 4, TPUMP = 0, LOCK = 1, IW = 1, XB = 0, ER = 0, SR = 0, HS = 0, ERD = 0, DW = 1, DPK = 0, ITD = 0, PH0 = 0, TDROP = 0, LDH = 0;
   logic clk = 0; always #1 clk = !clk;
   // clk2: 2 x clk, rising with every clk edge (nds_lcache PUMP's phase 0)
   logic clk2 = 1; always #0.5 clk2 = !clk2;
@@ -69,6 +69,16 @@ module tb_p7lock;
   logic        x_done = 0, f_ack = 0, inv = 0;
   logic [17:2] inv_addr = 0;
   out_t m;                           // the outputs the environment answers (the reference's in LOCK, else the new port's)
+  localparam bit OKM = PH0 != 0;
+  int          inoise = 0;
+  function automatic out_t om(input out_t o);
+    out_t r = o;
+    if (!o.i_ok) r.i_rdata = '0;
+    if (!o.d_ok) r.d_rdata = '0;
+    if (inoise != 0 && !i_req) r.ib_addr = '0;                 // (the boot ROM's word: read in an asked fetch only)
+    if (!o.f_req) begin r.f_addr = '0; r.f_be = '0; end       // (the fabric reads them only with f_req)
+    return r;
+  endfunction
   assign m = LOCK ? a : b;
 
   generate if (LOCK) begin : g_ref
@@ -121,12 +131,21 @@ module tb_p7lock;
       if (!ub_n) chip[sram_a][15:8] = sram_dq[15:8];
     end
   end
+  // +inoise: the new port sees a random fetch address in each clock that neither asks nor answers a fetch (arm7_ds TMX holds pc_f
+  // through an interrupt's entry instead of stepping it back: nothing may depend on it there). +inoise=2: also in the answer's clock
+  longint      noised = 0;
+  logic [31:0] ia_rnd = 0;
+  initial void'($value$plusargs("inoise=%d", inoise));
+  logic        ireq_q = 0;
+  always @(posedge clk) begin ia_rnd <= {8'h03, 24'($urandom)}; ireq_q <= i_req; if (inoise != 0 && !rst && ia_new !== i_addr) noised <= noised + 1; end
+  wire  [31:0] ia_new = inoise != 0 && !i_req && (!ireq_q || inoise == 2) ? ia_rnd : i_addr;
+  final if (inoise != 0) $display("p7lock: %0d clocks with another fetch address", noised);
   wire         p_done = SR ? a_done : x_done;
   wire  [31:0] p_rdata = SR ? sr_rdata : x_rdata;
   wire         p_inv = SR ? sr_inv : inv;
   wire  [17:2] p_inv_a = SR ? sr_inv_a : inv_addr;
-  nds_arm7_port #(.IL(IL), .DL(DL), .TPUMP(TPUMP), .IW(IW), .XB(XB), .ER(ER), .XH(HS != 0), .ERD(ERD != 0), .DW(DW), .DPK(DPK != 0), .ITD(ITD != 0)) u_new (.clk, .clk2, .rst, .wramcnt,
-    .i_req, .i_addr, .i_rdata(b.i_rdata), .i_ok(b.i_ok), .d_req, .d_we, .d_be, .d_addr, .d_wdata, .d_rdata(b.d_rdata), .d_ok(b.d_ok),
+  nds_arm7_port #(.IL(IL), .DL(DL), .TPUMP(TPUMP), .IW(IW), .XB(XB), .ER(ER), .XH(HS != 0), .ERD(ERD != 0), .DW(DW), .DPK(DPK != 0), .ITD(ITD != 0), .PH0(PH0 != 0), .TDROP(TDROP != 0), .LDH(LDH != 0)) u_new (.clk, .clk2, .rst, .wramcnt,
+    .i_req, .i_addr(ia_new), .i_rdata(b.i_rdata), .i_ok(b.i_ok), .d_req, .d_we, .d_be, .d_addr, .d_wdata, .d_rdata(b.d_rdata), .d_ok(b.d_ok),
     .ib_addr(b.ib_addr), .i_boot_q, .db_addr(b.db_addr), .d_boot(b.d_boot), .d_boot_q,
     .x_req(b.x_req), .x_we(b.x_we), .x_addr(b.x_addr), .x_be(b.x_be), .x_wdata(b.x_wdata), .x_stores(b.x_stores), .x_burst(b.x_burst), .x_done(p_done), .x_rdata(p_rdata),
     .inv(p_inv), .inv_addr(p_inv_a), .f_req(b.f_req), .f_we(b.f_we), .f_addr(b.f_addr), .f_be(b.f_be), .f_wdata(b.f_wdata), .f_ack, .f_rdata,
@@ -140,6 +159,7 @@ module tb_p7lock;
     logic [15:0] off;
     k = h[31:29];
     off = {h[15:6], 6'd0} & 16'hFFFC;
+    if (k <= 3'd3 && h[28:27] == 2'd0) return {16'h0380, 2'b11, h[13:2], 2'b00};     // the band others write (without it no tag is ever cleared: found 2026-12-23)
     if (k <= 3'd3) return {16'h0380, 1'b0, h[14:13] == 2'd0 ? {2'b00, off[12:2]} : {h[14:13], h[12:2]}, 2'b00} & 32'hFFFF_FFFC;   // WRAM, mostly the low 8 KiB
     if (k == 3'd4) return {16'h0300, 1'b0, h[14:2], 2'b00};
     if (k == 3'd5) return fetch ? {18'd0, h[13:2], 2'b00} : {16'h0380, 1'b0, h[14:2], 2'b00};
@@ -149,6 +169,9 @@ module tb_p7lock;
   logic [31:0] ipc = 32'h0380_0000;
   // +smc=N: N % of data accesses are stores into the fetch line's set under another tag (bits 11:10 flipped: another
   // way of a 4-way 4 KB fetch cache), code written while that set may be filling (IW 4's set check)
+  // +nodrop: a refused load is asked again until it is answered, as arm7_ds does (else one in 1,024 is dropped), and a byte's or
+  // halfword's address has its low bits
+  bit          nodrop = 0;
   int          smc = 0;
   int          othr = 12;           // SR: others' accesses start when r(2)[7:0] < othr (+othr=N; 256: every free clock)
   logic        i_out = 0, d_out = 0;             // a request went out in the last ph 0 clock
@@ -246,7 +269,7 @@ module tb_p7lock;
         i_req <= 1'b1; i_addr <= ipc;
       end
       // data
-      if (d_out && !m.d_ok && r(11)[9:0] != 0) d_req <= 1'b1;               // replayed
+      if (d_out && !m.d_ok && (nodrop || r(11)[9:0] != 0)) d_req <= 1'b1;               // replayed
       else if (r(12)[2:0] != 0) d_req <= 1'b0;
       else begin
         logic [31:0] h, ad; bit sm; h = r(13);
@@ -260,6 +283,7 @@ module tb_p7lock;
         d_we <= (h[21:20] == 2'b11 || sm) && ad[31:24] == 8'h03 && !others_band(xa_of(ad, wramcnt)[17:2]);
         d_be <= h[23:22] == 0 ? 4'hF : h[23:22] == 1 ? (4'b0011 << {h[24], 1'b0}) : (4'b0001 << h[25:24]);
         d_wdata <= r(16);
+        if (nodrop) d_addr[1:0] <= h[23:22] == 0 ? 2'd0 : h[23:22] == 1 ? {h[24], 1'b0} : h[25:24];
       end
       // WRAMCNT changes now and then (no request in flight to the window then: none is checked across it)
       if (r(17)[15:0] == 0 && !i_req && !d_req && !i_out && !d_out) wramcnt <= r(18)[1:0];
@@ -273,7 +297,8 @@ module tb_p7lock;
   logic [1:0]  wc_q;
   always_ff @(posedge clk) begin
     i_q <= i_req && !rst; ia_q <= i_addr; d_q <= d_req && !rst; da_q <= d_addr; dw_q <= d_we; db_q <= d_be; wc_q <= wramcnt;
-    if (!rst && LOCK && a != b) begin
+    // OKM (the port's PH0): the answer words only where they answer (i_ok / d_ok); arm7_ds reads them in no other clock
+    if (!rst && LOCK && (OKM ? om(a) != om(b) : a != b)) begin
       diffs++;
       if (diffs <= 8) $display("DIFF at %0d: ref %h\n                 new %h", n, a, b);
     end
@@ -314,6 +339,7 @@ module tb_p7lock;
     void'($value$plusargs("seed=%d", seed));
     void'($value$plusargs("cycles=%d", cycles));
     void'($value$plusargs("smc=%d", smc));
+    nodrop = $test$plusargs("nodrop");
     void'($value$plusargs("othr=%d", othr));
     wait (n == cycles);
     $display("p7lock seed %0d IL %0d DL %0d TPUMP %0d LOCK %0d XB bursts %0d: %0d cycles, %0d fetches and %0d loads checked, %0d errors, %0d lockstep differences",

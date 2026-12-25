@@ -47,7 +47,8 @@ def read_table():
             rows.append(dict(name=p[0], rom=p[1], state=p[2], frames=int(p[3]),
                              top=None if p[4] == '-' else int(p[4]), bottom=None if p[5] == '-' else int(p[5]),
                              known=len(p) > 6 and p[6] == 'known',
-                             hold=next((x[5:] for x in p[6:] if x.startswith('hold=')), None)))
+                             hold=next((x[5:] for x in p[6:] if x.startswith('hold=')), None),
+                             allow=next((x[6:].replace('_', ' ') for x in p[6:] if x.startswith('allow=')), None)))
     return rows
 
 
@@ -213,6 +214,11 @@ def compare(s, d, shots, update, log_p):
     # the testbench's ERROR lines, and Verilator's for $error/$fatal and assertions (%Error, %Fatal: the ring's
     # "staging slot ... still holds line" check printed %Error and the scene still passed)
     errs = [l.strip() for l in text.splitlines() if 'ERROR' in l or '%Error' in l or '%Fatal' in l]
+    # scenes.txt allow=TEXT (_ for spaces): error lines holding TEXT, a known fault tracked elsewhere, are counted and
+    # reported but don't stop the screen comparison (C.O.P.: gpu2d_bg's WST_RF look-ahead assertion hid every pixel
+    # difference, so the texture cache's CWF beat order went unseen: NDSDevCOP2/2b's garbled textures)
+    allowed = [l for l in errs if s.get('allow') and any(a in l for a in s['allow'].split('|'))]
+    errs = [l for l in errs if l not in allowed]
     if errs:
         return s, False, f'{len(errs)} error lines, first: {errs[0][:160]}', None
     m = re.search(r'import: released at \d+, video frame (\d+)', text)
@@ -287,6 +293,8 @@ def compare(s, d, shots, update, log_p):
     skipped = run.count('frame start skipped')
     late = sum(int(x) for x in re.findall(r'g3d LATE: (\d+) 3D lines late in the last frame', run))
     detail = (f'released at video frame {rel}; {len(per)} frames; most differing pixels top {worst[0]}, bottom {worst[1]}; '
+              + (f'{len(allowed)} allowed error lines ({s["allow"]}); ' if allowed else '')
+              + 
               f'3D: {skipped} frame starts skipped, {late} late lines; 2D: {late2d} late lines; stale ring rows {stale}'
               + (f'; pace {pace[0]}/{pace[1]} swaps in {pace[2]} frames ({100 * pace[0] / pace[1]:.0f}% of melonDS, '
                  f'+-{100 / pace[1]:.0f}%{"" if pace[1] >= PACE_MIN else ", not resolved: --frames 64"})' if pace else pace_note))

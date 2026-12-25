@@ -55,14 +55,14 @@ try:
   try:
    for native in ([True]if mode!='caller'else[False,True]):
     label=mode+('-native-qis'if native else'-portable');defs=['+define+ALTERA_RESERVED_QIS']if native else[]
-    binary=model(label,'nds_sys',files+['old_'+f for f in files]+['nds_dsp_add.sv','wrapper.sv']+(['primitive.sv']if native else[]),defs,'tb_sys.cpp')
+    binary=model(label,'nds_sys',files+['old_'+f for f in files]+['nds_dsp_add.sv', 'nds_dsp_add2.sv','wrapper.sv']+(['primitive.sv']if native else[]),defs,'tb_sys.cpp')
     if mode!='caller':os.environ['SYS_REG_PUBLIC_ONLY']='1'
     text=run(label+'-run',[binary,'--seed','7'],mode!='caller')
     assert ('SYS_REG_PUBLIC_MISMATCH'in text if mode!='caller'else'PASS:'in text and'SYS_REG_COVERAGE'in text),text[-3500:]
     shutil.rmtree(O/'obj')
   finally:p.write_text(original)
  if mode=='extra':
-  binary=model('extra-native-qis','nds_sys',files+['old_'+f for f in files]+['nds_dsp_add.sv','wrapper.sv','primitive.sv'],['+define+ALTERA_RESERVED_QIS'],'tb_sys.cpp')
+  binary=model('extra-native-qis','nds_sys',files+['old_'+f for f in files]+['nds_dsp_add.sv', 'nds_dsp_add2.sv','wrapper.sv','primitive.sv'],['+define+ALTERA_RESERVED_QIS'],'tb_sys.cpp')
   text=run('extra-native-qis-run',[binary,'--only','extra','--seed','7']);assert 'PASS:'in text and'SYS_REG_COVERAGE'in text
   shutil.rmtree(O/'obj')
  if mode=='shape':

@@ -157,19 +157,22 @@ def sim_streams(n, rs, tr, model, ns=4):
     w = max((sum(v for f, v in byfr.items() if s <= f < s + 60) for s in byfr), default=0)
     return shift, w, max(byfr.values(), default=0), cmds
 
-POL = [('NDSPlay18 on the Pocket', 0, -1, 'none'), ('ra0+ramp', 0, -1), ('streams (4)', 'streams')]
-args = sys.argv[1:]
-for model in MODELS:
-    print(f'## link {model}: total stall s / worst 60-frame window ms / worst frame ms')
-    print('%-22s' % 'trace' + ''.join('%-24s' % p[0] for p in POL))
-    for i in range(0, len(args), 2):
-        n, ra, tr = load(args[i], args[i + 1])
-        name = args[i + 1].split('/')[-2]
-        row = '%-22s' % name
-        for pp in POL:
-            if pp[1] == 'streams': t, w, f, c = sim_streams(n, ra, tr, model)
-            elif pp[3:] == ('none',):           # no read-ahead table: the core never loaded the .ndt (until 08369e51)
-                t, w, f, c = sim(n, ([0] * n, [False] * n), tr, pp[1], pp[2], model)
-            else: t, w, f, c = sim(n, ra, tr, pp[1], pp[2], model)
-            row += '%-24s' % f'{t:.2f} / {w*1e3:.0f} / {f*1e3:.0f}'
-        print(row)
+def main():
+    POL = [('NDSPlay18 on the Pocket', 0, -1, 'none'), ('ra0+ramp', 0, -1), ('streams (4)', 'streams')]
+    args = sys.argv[1:]
+    for model in MODELS:
+        print(f'## link {model}: total stall s / worst 60-frame window ms / worst frame ms')
+        print('%-22s' % 'trace' + ''.join('%-24s' % p[0] for p in POL))
+        for i in range(0, len(args), 2):
+            n, ra, tr = load(args[i], args[i + 1])
+            name = args[i + 1].split('/')[-2]
+            row = '%-22s' % name
+            for pp in POL:
+                if pp[1] == 'streams': t, w, f, c = sim_streams(n, ra, tr, model)
+                elif pp[3:] == ('none',):           # no read-ahead table: the core never loaded the .ndt (until 08369e51)
+                    t, w, f, c = sim(n, ([0] * n, [False] * n), tr, pp[1], pp[2], model)
+                else: t, w, f, c = sim(n, ra, tr, pp[1], pp[2], model)
+                row += '%-24s' % f'{t:.2f} / {w*1e3:.0f} / {f*1e3:.0f}'
+            print(row)
+
+if __name__ == '__main__': main()

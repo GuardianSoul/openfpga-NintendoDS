@@ -101,7 +101,8 @@ endmodule
 // LEN) of every entry e (channels 0-15, captures 16-17). Written only by
 // ARM7 register writes, through byte lanes (Quartus's unrolled template).
 module sound_cpu_ram #(
-    parameter int AW = 5
+    parameter int AW = 5,
+    parameter int LW = 8                // a byte lane's bits: 9 adds one, used in lane 3 (sound.sv BUSY_RAM)
 ) (
     input  logic          clk,
     input  logic          ce,
@@ -110,56 +111,41 @@ module sound_cpu_ram #(
     input  logic [AW-1:0] wa,
     input  logic [31:0]   wd,
     input  logic [AW-1:0] ra,
-    output logic [31:0]   q
+    output logic [31:0]   q,
+    input  logic          wx,           // LW 9: lane 3's ninth bit
+    output logic          qx
 );
-    logic [3:0][7:0] mem [0:(1<<AW)-1] /*verilator public_flat_rw*/;
+    logic [3:0][LW-1:0] mem [0:(1<<AW)-1] /*verilator public_flat_rw*/;
+    logic [3:0][LW-1:0] mq;
+    assign q = {mq[3][7:0], mq[2][7:0], mq[1][7:0], mq[0][7:0]};
+    assign qx = LW > 8 && mq[3][LW-1];
     always_ff @(posedge clk) if (ce) begin
         if (we) begin
-            if (be[0]) mem[wa][0] <= wd[7:0];
-            if (be[1]) mem[wa][1] <= wd[15:8];
-            if (be[2]) mem[wa][2] <= wd[23:16];
-            if (be[3]) mem[wa][3] <= wd[31:24];
+            if (be[0]) mem[wa][0] <= LW'(wd[7:0]);
+            if (be[1]) mem[wa][1] <= LW'(wd[15:8]);
+            if (be[2]) mem[wa][2] <= LW'(wd[23:16]);
+            if (be[3]) mem[wa][3] <= LW'({wx, wd[31:24]});
         end
-        q <= mem[ra];
+        mq <= mem[ra];
     end
 endmodule
 
-// Run-time words w4-w7 of entry e in one row, through byte lanes: the
-// store writes the working set, the ADPCM loop state has lanes of its own.
-module sound_run_ram (
-    input  logic         clk,
-    input  logic         ce,
-    input  logic         we,
-    input  logic [19:0]  be,
-    input  logic [4:0]   wa,
-    input  logic [159:0] wd,
-    input  logic [4:0]   ra,
-    output logic [159:0] q
+// Run-time rows (sound.sv u_run): row {0, e} holds entry e's run-time words, row {1, e} its ADPCM loop state
+// in w7's bit positions. Whole rows are written (the loop row's other bits are never read), so no byte lanes.
+module sound_run_ram #(
+    parameter int DW = 136
+) (
+    input  logic          clk,
+    input  logic          ce,
+    input  logic          we,
+    input  logic [5:0]    wa,
+    input  logic [DW-1:0] wd,
+    input  logic [5:0]    ra,
+    output logic [DW-1:0] q
 );
-    logic [19:0][7:0] mem [0:31] /*verilator public_flat_rw*/;
+    (* ramstyle = "M10K" *) logic [DW-1:0] mem [0:63] /*verilator public_flat_rw*/;
     always_ff @(posedge clk) if (ce) begin
-        if (we) begin
-            if (be[0]) mem[wa][0] <= wd[7:0];
-            if (be[1]) mem[wa][1] <= wd[15:8];
-            if (be[2]) mem[wa][2] <= wd[23:16];
-            if (be[3]) mem[wa][3] <= wd[31:24];
-            if (be[4]) mem[wa][4] <= wd[39:32];
-            if (be[5]) mem[wa][5] <= wd[47:40];
-            if (be[6]) mem[wa][6] <= wd[55:48];
-            if (be[7]) mem[wa][7] <= wd[63:56];
-            if (be[8]) mem[wa][8] <= wd[71:64];
-            if (be[9]) mem[wa][9] <= wd[79:72];
-            if (be[10]) mem[wa][10] <= wd[87:80];
-            if (be[11]) mem[wa][11] <= wd[95:88];
-            if (be[12]) mem[wa][12] <= wd[103:96];
-            if (be[13]) mem[wa][13] <= wd[111:104];
-            if (be[14]) mem[wa][14] <= wd[119:112];
-            if (be[15]) mem[wa][15] <= wd[127:120];
-            if (be[16]) mem[wa][16] <= wd[135:128];
-            if (be[17]) mem[wa][17] <= wd[143:136];
-            if (be[18]) mem[wa][18] <= wd[151:144];
-            if (be[19]) mem[wa][19] <= wd[159:152];
-        end
+        if (we) mem[wa] <= wd;
         q <= mem[ra];
     end
 endmodule
@@ -167,22 +153,22 @@ endmodule
 // Capture buffers: 4 words per unit, written a sample at a time through
 // byte lanes. Stays in M10K: as MLAB Quartus builds it from flops (nds-fit
 // #319: 96 ALMs, 288 registers for one M10K).
-module sound_capbuf (
+module sound_capbuf #(parameter int AW = 3) (
     input  logic        clk,
     input  logic        ce,
     input  logic        we,
     input  logic [3:0]  be,
-    input  logic [2:0]  wa,
+    input  logic [AW-1:0] wa,
     input  logic [31:0] wd,
-    input  logic [2:0]  ra,
+    input  logic [AW-1:0] ra,
     output logic [31:0] q
 );
 `ifdef ALTERA_RESERVED_QIS
     // Keep a native OLD_DATA read on byte writes. The inferred
     // form's collision logic can spill into fabric when it maps.
     altsyncram #(
-        .operation_mode("DUAL_PORT"), .width_a(32), .widthad_a(3), .numwords_a(8),
-        .width_b(32), .widthad_b(3), .numwords_b(8), .width_byteena_a(4), .byte_size(8),
+        .operation_mode("DUAL_PORT"), .width_a(32), .widthad_a(AW), .numwords_a(1 << AW),
+        .width_b(32), .widthad_b(AW), .numwords_b(1 << AW), .width_byteena_a(4), .byte_size(8),
         .address_reg_b("CLOCK0"), .rdcontrol_reg_b("CLOCK0"), .outdata_reg_b("UNREGISTERED"),
         .clock_enable_input_a("NORMAL"), .clock_enable_input_b("NORMAL"),
         .clock_enable_output_b("BYPASS"), .read_during_write_mode_mixed_ports("OLD_DATA"),
@@ -193,7 +179,7 @@ module sound_capbuf (
         .wren_a(we), .address_b(ra), .q_b(q)
     );
 `else
-    logic [3:0][7:0] mem [0:7] /*verilator public_flat_rw*/;
+    logic [3:0][7:0] mem [0:(1 << AW) - 1] /*verilator public_flat_rw*/;
     always_ff @(posedge clk) if (ce) begin
         if (we) begin
             if (be[0]) mem[wa][0] <= wd[7:0];

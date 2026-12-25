@@ -36,6 +36,39 @@ arm9_boot:
         @ ---- CP15 as melonDS's direct boot leaves it
         ldr     r0, =0x00052078
         mcr     p15, 0, r0, c1, c0, 0
+        mov     r10, #0x04000000        @ I/O
+        add     r9, r10, #0xF00         @ core registers
+        bl      regclr                  @ (boot7.s; r0 = 0)
+        @ both caches empty: after the DS switched itself off (core_top_ds
+        @ PWR_RESTART) their tags are the last run's (power-up: all invalid)
+        mcr     p15, 0, r0, c7, c5, 0
+        mcr     p15, 0, r0, c7, c6, 0
+        @ the copies of the registers that can't be read back (nds_fabric ss_keep: SRAM bytes 0x20000-0x23FFF, both CPUs')
+        @ are 0 as the registers are: a save state writes a copy into its register, also one this run never wrote (the last
+        @ run's value after a switch-off, chance after power-up). Save mode shows the ARM9 the SRAM at 0x03800000
+        mov     r1, #8                  @ (nds_ss: save mode on)
+        strb    r1, [r9, #0x1C]
+        ldr     r1, =0x03820000
+        add     r2, r1, #0x4000
+        bl      regclr1                 @ (r0 = 0)
+        strb    r0, [r9, #0x1C]
+        @ the 2D engines' registers kept in a RAM (nds_disp AR_RAM: DISPCNT, BGnCNT, WININ/OUT, BLDCNT to BLDY,
+        @ MASTER_BRIGHT): the last run's picture mode came back with POWCNT1 below. An engine takes them only while it is powered
+        @ (POWCNT1 bits 1 and 9; the LCDs stay off)
+        ldr     r1, =0x0202
+        str     r1, [r10, #0x304]
+        mov     r1, r10
+        add     r2, r1, #0x58
+        bl      regclr1
+        str     r0, [r1, #0x14]         @ 0x6C
+        add     r1, r10, #0x1000
+        add     r2, r1, #0x58
+        bl      regclr1
+        str     r0, [r1, #0x14]         @ 0x106C
+        str     r0, [r10, #0x304]
+        ldr     r1, =0x7FFF             @ DISP_1DOT_DEPTH's is 0x7FFF after a reset
+        add     r2, r10, #0x600
+        strh    r1, [r2, #0x10]
         mov     r0, #0x42
         mcr     p15, 0, r0, c2, c0, 0
         mcr     p15, 0, r0, c2, c0, 1
@@ -66,9 +99,6 @@ arm9_boot:
         mov     r0, #0x20
         mcr     p15, 0, r0, c9, c1, 1
 
-        mov     r10, #0x04000000        @ I/O
-        add     r9, r10, #0xF00         @ core registers
-
         @ ---- main RAM and VRAM cleared, as melonDS's reset leaves them (the
         @ Pocket's PSRAM and SDRAM power up with random contents; games read
         @ memory they never wrote). The ARM7 waits for the go below. Core
@@ -91,16 +121,11 @@ arm9_boot:
         cmp     r0, r11
         blo     1b
         add     r11, r10, #0x240        @ VRAMCNT A-I: all banks to the LCDC view
-        mov     r12, #0x80
-        strb    r12, [r11, #0]
-        strb    r12, [r11, #1]
-        strb    r12, [r11, #2]
-        strb    r12, [r11, #3]
-        strb    r12, [r11, #4]
-        strb    r12, [r11, #5]
+        ldr     r12, =0x80808080
+        str     r12, [r11, #0]
+        strh    r12, [r11, #4]
         strb    r12, [r11, #6]
-        strb    r12, [r11, #8]
-        strb    r12, [r11, #9]
+        strh    r12, [r11, #8]
         mov     r0, #0x06800000
         add     r12, r0, #0x000A4000    @ 656 KiB
 2:      stmia   r0!, {r1-r8}
@@ -150,7 +175,7 @@ arm9_boot:
         ldr     r11, savelist_off       @ PC-relative: the boot ROM runs at 0xFFFF8000, linked at 0
 savelist_pc:
         add     r11, pc, r11
-        @ the exceptions: whole gamecodes, the type in bit 7 of bytes 1-3 (2: not listed)
+        @ the exceptions: whole gamecodes, the type in bit 7 of bytes 1-3
         ldr     r5, [r11]
         add     r1, r11, #32
         ldr     r8, =0x80808080
@@ -168,8 +193,6 @@ savelist_pc:
         mov     r6, r0, lsr #29
         and     r6, r6, #4
         orr     r2, r2, r6
-        cmp     r2, #2
-        beq     8f
         b       6f
         @ the three-letter prefixes: r1 the bitmap, bit (L * 36 + c1) * 36 + c2
 12:     ldr     r5, [r11, #4]           @ the letters
@@ -229,7 +252,7 @@ savelist_pc:
 18:     add     r8, r8, #1
         b       16b
 17:     tst     r0, #1
-        beq     19f
+        beq     20f
         ldrb    r0, [r6, r5, lsr #3]
         and     r2, r5, #7
         mov     r0, r0, lsr r2
@@ -245,11 +268,20 @@ savelist_pc:
 10:     add     r0, r0, r11
         ldrb    r2, [r0, #8]
         b       6f
+20:     mov     r2, #2                  @ a letter of the list but no type: EEPROM 8 KiB, whatever the .sav's size (flash
+        and     r0, r4, #0x0F           @ carts pad it to 512 KiB, which read as a FLASH chip before); 64 KiB, the same
+        cmp     r0, #0x0B               @ commands, stays
+        moveq   r2, #3
+        b       6f
 19:     mov     r2, #2                  @ not listed
 8:      tst     r4, #0x08
         andne   r2, r4, #7
 6:      orr     r3, r3, r2, lsl #4
-7:      str     r3, [r9]
+7:      bl      _start - 0xE00          @ 0xFFFF7200: sw/cheats/hook9.s, in the save states' window (r0-r2, r4)
+        ldr     r0, [r9, #0x18]         @ 0xF18 bit 1: the firmware start-up, Core Setting "Skip Firmware" Off
+        tst     r0, #2
+        bne     fwboot9
+        str     r3, [r9]
 
         @ ---- chip ID
         mov     r0, #0xB8
@@ -337,21 +369,57 @@ savelist_pc:
         mov     lr, #0
         msr     cpsr_c, #0xD3           @ SVC mode
         ldr     sp, =0x03002F7C
-        mov     lr, r12
+        b       startprog               @ (boot7.s)
+        .ltorg
+
+@ ---- The firmware start-up (docs/results/fw-boot-20261219): main RAM and VRAM cleared and the save type in BOOTCTL as
+@ above, then the DS's own start: both CPUs at their BIOS reset vectors in the state reset leaves (POSTFLG 0, so
+@ the BIOS loads the firmware, which shows Health and Safety and the menu; the menu starts the card). BOOTCTL
+@ bit 8: the card's commands before KEY1's data mode are SERV's to answer (nds_cart KEY1, sw/scpu/cache.c card());
+@ raw reads off. The ARM7 gets go | 0x200 and only sets the clock (boot7.s)
+fwboot9:
+        mov     r11, r3
+        mov     r0, #0x80
+        strb    r0, [r10, #0x242]       @ VRAMCNT_C: the LCDC view
+        ldr     r0, [r12, #0x20]        @ the secure area as the ROM has it, to bank C + 0x2000 (boot7.s fwboot7)
+        ldr     r1, =0x06842000
+        mov     r2, #0x800
+        bl      cardread
+        bic     r3, r11, #1
+        orr     r3, r3, #0x100
+        str     r3, [r9]
+        mov     r0, #0xF0               @ SERV: the ARM7 BIOS's KEY1 table into bank C (cache.c card(); the ARM7 cannot
+        str     r0, [r10, #0x1A8]       @ read its BIOS from outside it, nds_arm7_port), a command without data
+        mov     r0, #0xA0000000
+        str     r0, [r10, #0x1A4]
+2:      ldr     r0, [r10, #0x1A4]
+        tst     r0, #0x80000000
+        bne     2b
+        mov     r0, #0x82
+        strb    r0, [r10, #0x242]       @ VRAMCNT_C: the ARM7's 0x06000000, for its KEY1 keys (key1.s key1_fw)
         mov     r0, #0
-        mov     r1, #0
-        mov     r2, #0
-        mov     r3, #0
-        mov     r4, #0
-        mov     r5, #0
-        mov     r6, #0
-        mov     r7, #0
-        mov     r8, #0
-        mov     r9, #0
-        mov     r10, #0
-        mov     r11, #0
-        msr     cpsr_f, #0              @ flags clear, as after reset
-        bx      r12
+        strb    r0, [r10, #0x247]       @ WRAMCNT 0, as after reset
+        ldr     r0, =0x201              @ ARM7: go, to its BIOS
+        str     r0, [r9, #4]
+1:      ldr     r0, [r9, #4]
+        cmp     r0, #2
+        bne     1b
+        mov     r0, #0
+        strb    r0, [r10, #0x242]       @ VRAMCNT_C 0, as after reset
+        mov     r0, #3
+        str     r0, [r9, #4]
+        ldr     r0, =0x2078             @ CP15 as after reset (melonDS CP15Reset): MPU, caches, TCMs off, vectors high
+        mcr     p15, 0, r0, c1, c0, 0
+        mov     r0, #0
+        mcr     p15, 0, r0, c9, c1, 0
+        mcr     p15, 0, r0, c9, c1, 1
+        mcr     p15, 0, r0, c2, c0, 0
+        mcr     p15, 0, r0, c2, c0, 1
+        mcr     p15, 0, r0, c3, c0, 0
+        msr     cpsr_c, #0xD3           @ SVC mode, IRQs and FIQs off
+        msr     cpsr_f, #0
+        ldr     r0, =0xFFFF0000         @ the ARM9 BIOS's reset vector
+        bx      r0
         .ltorg
 
 savelist_off:

@@ -39,7 +39,16 @@ module nds_sdram_mc #(
     // checked that the video port isn't waiting), a write chain goes before the waiting port and a hurried port no
     // longer ends it: the chain FIFO holds the bottom screen's lines, which the 2-line stage in nds_video loses if
     // they don't leave in time (Chrono Trigger's menus). 0: bw_hot unused, the controller as before
-    parameter integer HOT = 0
+    parameter integer HOT = 0,
+    // BMAP: consecutive 1 KiB rows in the four banks in turn: {bank, row} = word address {[9:8], [22:21], [20:10]} instead
+    // of {[22:21], [20:8]}, which keeps all of VRAM, the 3D ring and the GX spill in bank 0. c_rb arrives so permuted
+    // (nds_sdram_bus BMAP). One-to-one, the same for every client: only the chip's cells move
+    parameter integer BMAP = 0,
+    // AHEAD (with OPEN): while a read's READs go out (every second clock), the next request's PRECHARGE and ACTIVE go to
+    // its own bank in the clocks between, so its READs follow this one's without a gap
+    parameter integer AHEAD = 0,
+    // RT_LFSR: the refresh period counted by a 10-bit shift register, no adder: the same clocks
+    parameter integer RT_LFSR = 0
 ) (
     input  wire         clk,                    // clk_mem
     input  wire         init,                   // hold in power-up/initialisation
@@ -119,8 +128,8 @@ module nds_sdram_mc #(
 
     // address fields of a word address
     function automatic [9:0] col_of(input [23:0] w); col_of = {w[23], w[7:0], 1'b0}; endfunction  // {A9, A8..A0}
-    function automatic [12:0] row_of(input [23:0] w); row_of = w[20:8]; endfunction
-    function automatic [1:0] bank_of(input [23:0] w); bank_of = w[22:21]; endfunction
+    function automatic [12:0] row_of(input [23:0] w); row_of = BMAP != 0 ? {w[22:21], w[20:10]} : w[20:8]; endfunction
+    function automatic [1:0] bank_of(input [23:0] w); bank_of = BMAP != 0 ? w[9:8] : w[22:21]; endfunction
     function automatic [12:0] col_a(input [9:0] c, input ap);   // column address with A10 = auto-precharge
         col_a = {2'b00, ap, c[9], c[8:0]};
     endfunction
@@ -146,6 +155,22 @@ module nds_sdram_mc #(
     localparam integer RTW = $clog2(REFRESH_CYCLES + 1);
     reg [RTW-1:0] rt = 0;
     wire [10:0] ref_timer = 11'(rt);
+    // RT_LFSR (a 10-bit period): x^10 + x^7 + 1 with the feedback inverted runs through all 1023 states but 3FFh. The count
+    // ends at 0 as before; it starts at the state REFRESH_CYCLES steps before 0, that is 1023 - REFRESH_CYCLES after it
+    localparam bit RTL = RT_LFSR != 0 && RTW == 10;
+    function automatic [9:0] rl_step(input [9:0] x); rl_step = {x[8:0], ~(x[9] ^ x[6])}; endfunction
+    function automatic [9:0] rl_at(input integer n);
+        rl_at = 10'd0;
+        for (int j = 0; j < n; j++) rl_at = rl_step(rl_at);
+    endfunction
+`ifdef SDMC_RTL_MUT
+    localparam [RTW-1:0] RT0 = RTL ? RTW'(rl_at(1022 - REFRESH_CYCLES)) : REFRESH_CYCLES[RTW-1:0];     // (mutant: a clock more)
+`else
+    localparam [RTW-1:0] RT0 = RTL ? RTW'(rl_at(1023 - REFRESH_CYCLES)) : REFRESH_CYCLES[RTW-1:0];
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    integer    c_rt = 0;
+`endif
     reg [1:0]  ref_owed = 0;
     assign ref_late = ref_owed > 2'd1;
     reg [23:0] q_addr = 0;                  // the access's next word
@@ -197,6 +222,7 @@ module nds_sdram_mc #(
     wire       d_hit  = dv_q && hit_q;
     wire       d_conf = dv_q && conf_q;
     wire [1:0] wb = bank_of(bw_addr);
+    reg  [1:0] rb = 0;                      // AHEAD: the bank of the READs going out (ba may hold the next request's)
     // HOT: a hot chain takes the IDLE decision before a waiting request (cgo masks the request's branches)
 `ifdef SDMC_HOT_MUT
     wire       hot = bw_hot && bw_valid;                                   // (mutant: HOT 0 doesn't turn it off)
@@ -223,9 +249,16 @@ module nds_sdram_mc #(
 `ifdef SDMC_RT_MUT
         if (ref_timer != 0) rt <= rt - 2'd2;                       // deliberate bug: the period counts by twos
 `else
-        if (ref_timer != 0) rt <= rt - 1'b1;
+        if (ref_timer != 0) rt <= RTL ? RTW'(rl_step(10'(rt))) : rt - 1'b1;
 `endif
-        else if (ready || !power_done) begin rt <= REFRESH_CYCLES[RTW-1:0]; if (ready && ref_owed != 2'd3) ref_owed <= ref_owed + 1'b1; end
+        else if (ready || !power_done) begin rt <= RT0; if (ready && ref_owed != 2'd3) ref_owed <= ref_owed + 1'b1; end
+`ifndef ALTERA_RESERVED_QIS
+        // simulation: the period as the binary count makes it (RT_LFSR on or off)
+        if (c_rt != 0) c_rt <= c_rt - 1'b1;
+        else if (ready || !power_done) c_rt <= REFRESH_CYCLES;
+        if (!init && st == S_INIT && power_done && init_step == 27) c_rt <= REFRESH_CYCLES;
+        if ((c_rt == 0) !== (rt == 0)) $error("nds_sdram_mc: refresh count %h, the binary one %0d", rt, c_rt);
+`endif
         if (gap != 0) gap <= gap - 1'b1;
         if (rd_age != 0) rd_age <= rd_age - 1'b1;
         hit_q <= c_hit; conf_q <= c_conf; dv_q <= c_valid;
@@ -248,7 +281,7 @@ module nds_sdram_mc #(
                     3:  cmd <= C_REF;
                     13: cmd <= C_REF;
                     23: begin cmd <= C_MRS; a <= 13'h0231; ba <= 2'b00; end      // BL2, CL3, single writes
-                    27: begin ready <= 1'b1; st <= S_IDLE; rt <= REFRESH_CYCLES[RTW-1:0]; ref_owed <= 0; end
+                    27: begin ready <= 1'b1; st <= S_IDLE; rt <= RT0; ref_owed <= 0; end
                     default: ;
                 endcase
             end
@@ -267,7 +300,7 @@ module nds_sdram_mc #(
                     if (pre_ok) begin cmd <= C_PRE; ba <= cb; a <= 13'h0000; ob_v[cb] <= 1'b0; gap <= 4'd2; dv_q <= 1'b0; end
                 end else if (OPEN != 0 && cgo && d_hit) begin
                     // OPEN: the row is open: the READs start next clock, gapless after the last request's
-                    ba <= cb;
+                    ba <= cb; rb <= cb;
                     // The normal commands need only the column. The chain's
                     // same-row test owns q_addr[22:8] and loads it on entry.
                     {q_addr[23], q_addr[7:0]} <= {c_addr[23], c_addr[7:0]};
@@ -286,7 +319,7 @@ module nds_sdram_mc #(
                 end else if (cgo) begin
                     // bank and row from the bus's copy taken at the grant
                     // (c_addr is a port mux on g: #845 g -> a[9] -0.985 ns)
-                    cmd <= C_ACT; ba <= c_rb[14:13]; a <= c_rb[12:0];
+                    cmd <= C_ACT; ba <= c_rb[14:13]; a <= c_rb[12:0]; rb <= c_rb[14:13];
                     if (OPEN != 0 && !c_we) begin ob_v[cb] <= 1'b1; if (OB_M10K != 0) ob_rowk[cb] <= c_rb[12:0]; else ob_rowm[cb] <= c_rb[12:0]; end
                     dv_q <= 1'b0;
                     {q_addr[23], q_addr[7:0]} <= {c_addr[23], c_addr[7:0]};
@@ -300,12 +333,22 @@ module nds_sdram_mc #(
                 step <= step + 1'b1; st1 <= step == 3'd0; st2 <= step == 3'd1; stn <= step != 3'd7;
                 if (step[0]) begin
                     cmd <= C_READ; a <= col_a(col_of(q_addr), OPEN == 0 && q_left == 4'd1);
+                    if (AHEAD != 0) ba <= rb;
                     rd_tag[0] <= 1'b1; rd_end[0] <= q_left == 4'd1;
                     if (q_wrap) q_addr[2:0] <= q_addr[2:0] + 1'b1; else q_addr[7:0] <= q_addr[7:0] + 1'b1;   // (column bits: a read stays in its row)
                     q_left <= q_left - 1'b1;
                     if (OPEN != 0) rd_age <= 3'd5;
                     // (OPEN: the row stays open, so the next READ may come a clock after IDLE: gapless)
-                    if (q_left == 4'd1) begin st <= S_IDLE; gap <= OPEN != 0 ? 4'd0 : 4'd5; end    // burst end + tRP
+                    if (q_left == 4'd1) begin st <= S_IDLE; if (AHEAD == 0 || OPEN == 0) gap <= OPEN != 0 ? 4'd0 : 4'd5; end    // burst end + tRP
+                end else if (AHEAD != 0 && OPEN != 0 && c_valid && dv_q && cb != rb && gap == 0 && ref_owed == 0) begin
+                    // AHEAD: gap counts this PRECHARGE's tRP on into IDLE; a hit there comes two clocks after the ACTIVE at
+                    // the least (the registered decision), so its READ keeps tRCD. A write's ACTIVE stays in IDLE
+                    if (conf_q) begin
+                        if (act_age >= 3'd5) begin cmd <= C_PRE; ba <= cb; a <= 13'h0000; ob_v[cb] <= 1'b0; gap <= 4'd2; dv_q <= 1'b0; end
+                    end else if (!hit_q && !c_we && act_age >= 3'd2) begin
+                        cmd <= C_ACT; ba <= cb; a <= c_rb[12:0]; ob_v[cb] <= 1'b1; dv_q <= 1'b0;
+                        if (OB_M10K != 0) ob_rowk[cb] <= c_rb[12:0]; else ob_rowm[cb] <= c_rb[12:0];
+                    end
                 end
             end
             S_WR: begin

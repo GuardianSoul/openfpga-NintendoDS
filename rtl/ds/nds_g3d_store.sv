@@ -80,13 +80,33 @@ module nds_g3d_store #(
     // each bit in the resident pool and leave the PSRAM record format alone.
     parameter bit VTX_RGB_PACK = 1'b0,
     parameter bit VTX_LANE_PACK = 1'b1, // align the packed 1024-entry pool to 10-bit M10K slices
+    // VTX_FIN: a vertex record's words as gpu3d_gxfin makes them (gpu3d_gxeng LFU), the same fields elsewhere:
+    //  0 {fB, B5, z[8:0], -, F16}   1 {z[23:10], y8, z[9], x9}   3 {fG, G5, -, T16}   2 {fR, R5, -, S16}
+    // (f: a color is not 0, its low nibble's copies). Read back as the same 116 bits. Needs the packed lanes
+    parameter bit VTX_FIN = 1'b0,
     parameter bit BUCKET_PREPEND = 1'b1, // build backward so playback needs only the bucket head
     // WBLK: the writer's records as block writes (p_n8, p_w4, p_wnext; nds_mr_arb B_BLK, nds_psram BW): a record
     // as 4 words, a polygon's vertex records 2k and 2k+1 as one 8-word block. Needs WORDS, WQ_M10K and WQ_PACK
     // (the queue read at the word sent next), else off. 0: four word writes a record, each acked and re-arbitrated
     parameter bit WBLK = 1'b0,
     // LBLK: the loader reads a polygon's vertex records 2k and 2k+1 with one 8-word read (p_n8; nds_psram B8)
-    parameter bit LBLK = 1'b0
+    parameter bit LBLK = 1'b0,
+    // HL1: the header's lanes 0-2 in one RAM (SL 9: 512 x 80 live bits, 4 M10K where three RAMs of 16, 30 and 34 took
+    // 5), written once, at lane 2's beat (the header's last: words 0, 1, 3, 2), with lanes 0 and 1 held in flops from
+    // their beats. The slot is the free list's next (fs_q, which holds until L_ROOM pops it) and is read only once
+    // L_SLOT has published it, after every lane; 0: one RAM a lane, each written at its beat
+    parameter bit HL1 = 1'b1,
+    // FLINK: the free slots and chunks as two chains in the link RAMs (u_cn, u_sh3's first-chunk field), no free-list
+    // RAMs (-2 M10K). A free chunk's link names the next free one, so the loader, which takes chunks from the head, finds
+    // a polygon's chunks linked already; a polygon that ends goes behind the tail whole, by one write. The last entry of
+    // a chain can't be taken (it has no link yet): 2^SL - 1 slots and 2^CL - 1 chunks. 0: two FIFOs (nds_g3d_fl)
+    parameter bit FLINK = 1'b0,
+    // ORDX: the order table's bit 10 in the links' free width: 2,048 x 11 and 2,048 x 12 take three M10K each, 2,048 x 10 and 2,048 x 13
+    // two and three (-1 M10K). Both are read by position, at the same clock. The sort writes the bit through the links' port A: it reads the
+    // position's link in its write's clock and writes it back with the bit in the next one (a 2,048 x 5 block has no byte enables, and a
+    // frame that is still drawn when the next one is sorted, an abandoned one, ends its line on the old links). Only then does the loader
+    // still run beside the sort, and it waits for those two clocks; every other frame has the same clocks. Needs BUCKET_PREPEND
+    parameter bit ORDX = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -137,6 +157,8 @@ module nds_g3d_store #(
     // ================================================================ write side
     logic        wb;                     // bank geom writes
     logic [13:0] vptr;                   // vertex records written this bank: at most NV + 2 NP = 10,240 (header above)
+                                         // (counted from 0x800, the records' place above the headers: the address and
+                                         // the header's record number take it as it is; aa-grind 2026-12-19)
     logic        building;
     logic [146:0] wh;                    // the queue's oldest entry {byte address [22:4], record}
     localparam int QA = WORDS && WQ_M10K && WQ_PACK ? WQ_AW : 2;
@@ -158,7 +180,7 @@ module nds_g3d_store #(
     assign p_urg    = URG && wq_n >= QN'(3 << (QA - 2));
     wire         po_go = po_valid && po_ready;
     wire [22:4]  h_a = {2'b10, wb, 5'd0, po_index};                        // 0x400000 + wb*0x100000 + idx*16
-    wire [22:4]  v_a = {2'b10, wb, 16'd0} + {3'd0, 16'h0800 + {2'd0, vptr}};      // + 0x8000 + v*16
+    wire [22:4]  v_a = {2'b10, wb, 2'b00, vptr};                               // + 0x8000 + v*16 (vptr has the 0x800)
     // the writer's word goes: at its ack (a word write), or (WB) as the block write takes it (p_wnext); the ack then
     // ends the access
     wire         w_step = p_busy && !p_own_l && (WB ? p_wnext : p_ack);
@@ -171,7 +193,7 @@ module nds_g3d_store #(
     logic [31:0] wq_d;                   // ... and word wk of its record, as the writer sends it
     always_ff @(posedge clk) begin
         if (rst) begin
-            wb <= 1'b0; vptr <= 14'd0; wq_rp <= '0; wq_wp <= '0; wq_n <= '0;
+            wb <= 1'b0; vptr <= 14'h0800; wq_rp <= '0; wq_wp <= '0; wq_n <= '0;
         end else begin
             if (po_go) begin
                 wq_wp <= WORDS ? wq_wp + QA'(1) : QA'(!wq_wp[0]);
@@ -185,7 +207,11 @@ module nds_g3d_store #(
             if (WORDS) wq_rp <= wrp_n;
 `endif
             else if (w_done) wq_rp <= QA'(!wq_rp[0]);
-            if (so_done) begin wb <= !wb; vptr <= 14'd0; end
+`ifdef STORE_VB_MUT
+            if (so_done) begin wb <= !wb; vptr <= 14'h0801; end                 // (mutant: the bias one off)
+`else
+            if (so_done) begin wb <= !wb; vptr <= 14'h0800; end
+`endif
         end
     end
 
@@ -304,7 +330,19 @@ module nds_g3d_store #(
     wire  [107:89] yh = WORDS ? {yw3, yw2} : po_data[107:89];
     gpu3d_ram #(.W(17), .AW(11)) u_ytab (.clk, .we(po_go && !po_type), .waddr(po_index),
         .wdata({yh[107], yh[96:89], yh[104:97]}), .raddr(yt_ra), .rdata(yt_q));
-    gpu3d_ram #(.W(11), .AW(11)) u_ord (.clk, .we(so_we), .waddr(so_pos), .wdata(so_idx), .raddr(or_ra), .rdata(or_q));
+    localparam bit OX  = ORDX && BUCKET_PREPEND;
+    localparam int ORW = OX ? 10 : 11;
+    logic [ORW-1:0] or_d;
+    logic        or_x;                   // ORDX: bit 10, read with the link at the same position
+    logic        so_we_q;                // ORDX: the clock after a sort write (so_pos and so_idx still hold: the sort places a polygon in several clocks)
+    always_ff @(posedge clk) so_we_q <= OX && so_we && !rst;
+`ifdef STORE_OX_WAIT_MUT
+    wire         ox_l = 1'b0;                                        // (mutant: the loader does not wait)
+`else
+    wire         ox_l = OX && (so_we || so_we_q);                    // ORDX: the links' port A is the sort's: the loader waits
+`endif
+    assign or_q = OX ? {or_x, or_d[9:0]} : 11'(or_d);
+    gpu3d_ram #(.W(ORW), .AW(11)) u_ord (.clk, .we(so_we), .waddr(so_pos), .wdata(so_idx[ORW-1:0]), .raddr(or_ra), .rdata(or_d));
 
     // ================================================================ arrival lists
     // bucket per line {tag, head, tail}; link per position: the next one.
@@ -329,8 +367,28 @@ module nds_g3d_store #(
     end endgenerate
     // the links in one true dual-port RAM: port A the build's writes and the loader's reads (the loader
     // waits for ready, so it never reads while the build writes; checked below), port B the fetcher
-    gpu3d_tdp #(.W(LINK_W), .AW(11)) u_lk (.clk, .a_addr(lk_we ? lk_wa : lk_ra), .a_we(lk_we), .a_d(lk_wd), .a_q(lk_q),
-                                          .b_addr(lkf_ra), .b_q(lkf_q));
+    // (ORDX: or_ra is the build's position while it writes links, else the loader's: lk_wa and lk_ra)
+    localparam int LKW = OX ? 10 : LINK_W;
+    wire  [10:0] lk_aa = OX ? (so_we || so_we_q ? so_pos : or_ra) : lk_we ? lk_wa : lk_ra;
+    gpu3d_tdp #(.W(LKW), .AW(11)) u_lk (.clk, .a_addr(lk_aa), .a_we(lk_we), .a_d(lk_wd[LKW-1:0]), .a_q(lk_q[LKW-1:0]),
+                                          .b_addr(lkf_ra), .b_q(lkf_q[LKW-1:0]));
+    generate if (OX) begin : g_ordx
+        // {the order's bit 10, the link's bits 11:10}: the sort's write puts the link's back, the build's the order's
+        logic [2:0] x_q, xf_q;
+`ifdef STORE_OX_LINK_MUT
+        wire  [2:0] x_d = so_we_q ? {so_idx[10], 2'b00} : {x_q[2], lk_wd[11:10]};        // (mutant: the old link's top bits lost)
+`elsif STORE_OX_ORD_MUT
+        wire  [2:0] x_d = so_we_q ? {so_idx[10], x_q[1:0]} : {1'b0, lk_wd[11:10]};       // (mutant: the build loses the order's bit)
+`else
+        wire  [2:0] x_d = so_we_q ? {so_idx[10], x_q[1:0]} : {x_q[2], lk_wd[11:10]};
+`endif
+        gpu3d_tdp #(.W(3), .AW(11)) u_lkx (.clk, .a_addr(lk_aa), .a_we(lk_we || so_we_q), .a_d(x_d), .a_q(x_q), .b_addr(lkf_ra), .b_q(xf_q));
+        assign or_x = x_q[2];
+        assign lk_q[11:10] = x_q[1:0];
+        assign lkf_q[11:10] = xf_q[1:0];
+    end else begin : g_nordx
+        assign or_x = 1'b0;
+    end endgenerate
     // position -> slot (the loader writes it, the fetcher reads it)
     logic        sp_we;
     logic [10:0] sp_ra;
@@ -342,10 +400,10 @@ module nds_g3d_store #(
     assign lists_bld = building;
     typedef enum logic [2:0] { B_IDLE, B_CLR, B_DRAIN, B_ORD, B_YT, B_BK, B_LINK } bst_t;
     bst_t        bst;
-    logic [11:0] bpos;
+    logic [10:0] bpos;   // (191..0, then rcount - 1..0: at most 2,047, as so_count <= 2,048; aa-grind: 11 bits)
     // BUCKET_PREPEND: one decrement for the walk's step and B_DRAIN's start rcount - 1 (its operand selected in B_DRAIN)
-    wire  [11:0] bpos_dec = (bst == B_DRAIN ? rcount : bpos) - 12'd1;
-    wire  [11:0] bpos_nx  = BUCKET_PREPEND ? bpos_dec : bpos + 12'd1;
+    wire  [10:0] bpos_dec = (bst == B_DRAIN ? rcount[10:0] : bpos) - 11'd1;
+    wire  [10:0] bpos_nx  = BUCKET_PREPEND ? bpos_dec : bpos + 11'd1;
     wire  [7:0]  b_ytop = yt_q[15:8];
     wire         b_take = bst == B_LINK && !yt_q[16] && b_ytop < 8'd192;
     always_ff @(posedge clk) begin
@@ -354,20 +412,20 @@ module nds_g3d_store #(
         end else case (bst)
             B_IDLE: if (so_done) begin
                 building <= 1'b1; ready <= 1'b0; rb <= wb; rcount <= so_count; tag <= !tag;
-                bpos <= BUCKET_PREPEND ? 12'd191 : 12'd0;
+                bpos <= BUCKET_PREPEND ? 11'd191 : 11'd0;
                 bst <= B_CLR;
             end
             // every bucket starts empty: a bucket this frame doesn't write
             // would otherwise keep a tag that matches every second frame
             B_CLR: begin
                 bpos <= bpos_nx;
-                if (bpos == (BUCKET_PREPEND ? 12'd0 : 12'd191)) begin bpos <= 12'd0; bst <= B_DRAIN; end
+                if (bpos == (BUCKET_PREPEND ? 11'd0 : 11'd191)) begin bpos <= 11'd0; bst <= B_DRAIN; end
             end
             B_DRAIN: if (wq_n == '0 && !(p_busy && !p_own_l) && p_wdrained) begin
                 if (rcount == 12'd0) begin building <= 1'b0; ready <= 1'b1; bst <= B_IDLE; end
                 else begin
 `ifdef STORE_BPOS_MUT
-                    if (BUCKET_PREPEND) bpos <= rcount;                          // (mutant: the walk starts one past the end)
+                    if (BUCKET_PREPEND) bpos <= rcount[10:0];                    // (mutant: the walk starts one past the end)
 `else
                     if (BUCKET_PREPEND) bpos <= bpos_dec;
 `endif
@@ -379,7 +437,7 @@ module nds_g3d_store #(
             B_BK:  bst <= B_LINK;                        // bucket[ytop]
             default: begin                               // B_LINK: bpos joins its line
                 bpos <= bpos_nx;
-                if (BUCKET_PREPEND ? bpos == 12'd0 : bpos_nx == rcount) begin
+                if (BUCKET_PREPEND ? bpos == 11'd0 : {1'b0, bpos_nx} == rcount) begin
                     building <= 1'b0; ready <= 1'b1; bst <= B_IDLE;
                 end
                 else bst <= B_ORD;
@@ -426,10 +484,33 @@ module nds_g3d_store #(
     logic [3:0]    hl_we, vl_we;         // header, vertex lane written by this beat
     logic [1:0]    sh_hi;                // header bits 106:105 (lane 2's RAM)
     logic [33:0]   hl_wd;                // a header lane's word (lane 2: with header bits 106:105)
+    // (VTX_FIN's words fit the packed lanes alone: a wrong combination stops the build)
+    localparam bit VFIN_BAD = VTX_FIN && !(WORDS && VTX_LANE_PACK && VTX_RGB_PACK && CL == 10);
+`ifdef ALTERA_RESERVED_QIS
+    generate if (VFIN_BAD) begin : g_vfin_bad nds_g3d_store_VTX_FIN_needs_WORDS_VTX_LANE_PACK_VTX_RGB_PACK_CL_10 u_stop (); end endgenerate
+`else
+    initial if (VFIN_BAD) $fatal(1, "nds_g3d_store VTX_FIN: needs WORDS, VTX_LANE_PACK, VTX_RGB_PACK and CL 10");
+`endif
     // (generate blocks with their own genvars: Quartus Standard rejects
     // bare module-level for loops)
     genvar hk, vk;
     generate
+        if (HL1) begin : g_hl1
+            logic [31:0] hl0, hl1;
+            always_ff @(posedge clk) begin
+`ifdef STORE_HL1_MUT
+                if (hl_we[1]) hl0 <= hl_wd[31:0];        // (mutant: lane 0 takes word 1)
+`else
+                if (hl_we[0]) hl0 <= hl_wd[31:0];
+`endif
+                if (hl_we[1]) hl1 <= hl_wd[31:0];
+            end
+            logic [97:0] q;
+            gpu3d_ram #(.W(98), .AW(SL)) u_sh (.clk, .we(hl_we[2]), .waddr(fs_q), .wdata({hl_wd, hl1, hl0}), .raddr(sh_ra),
+                .rdata(q));
+            assign sh_q[95:0] = q[95:0];
+            assign sh_hi = q[97:96];
+        end else begin : g_hl3
         for (hk = 0; hk < 3; hk = hk + 1) begin : g_hl
             // lane 2 also keeps header bits 106:105 (word 3 arrives first: the record's words 2 and 3 are
             // swapped in PSRAM), in its M10K pair's spare width, so lane 3 fits one M10K
@@ -442,7 +523,38 @@ module nds_g3d_store #(
                 assign sh_hi = q[33:32];
             end
         end
-        if (VTX_LANE_PACK && VTX_RGB_PACK && CL == 10) begin : g_vpack
+        end
+        if (VTX_FIN && VTX_LANE_PACK && VTX_RGB_PACK && CL == 10) begin : g_vfin
+            // 31 + 32 + 22 + 22 bits in the same four lanes: what a lane does not hold goes into the next beat's (1, 3, then 5 bits)
+            wire  [30:0] w0  = {p_rdata[31:17], p_rdata[15:0]};
+            wire  [21:0] w23 = {p_rdata[31:26], p_rdata[15:0]};
+            logic [4:0]  spill;
+            always_ff @(posedge clk) begin
+`ifdef STORE_VFIN_MUT
+                if (vl_we[0]) spill[0] <= w0[30];                            // (mutant: word 1's fragment taken from word 0's beat)
+                if (vl_we[0]) spill[2:1] <= p_rdata[31:30];
+                if (vl_we[3]) spill <= w23[21:17];
+`else
+                if (vl_we[0]) spill[0] <= w0[30];
+                else if (vl_we[1]) spill[2:0] <= p_rdata[31:29];
+                else if (vl_we[3]) spill <= w23[21:17];
+`endif
+            end
+            logic [29:0] q0, q1;
+            logic [19:0] q3;
+            logic [26:0] q2;
+            gpu3d_ram_re #(.W(30), .AW(CL)) u_word0 (.clk, .we(vl_we[0]), .waddr(vl_wa), .wdata(w0[29:0]),
+                .re(ch_re), .raddr(ch_ra), .rdata(q0));
+            gpu3d_ram_re #(.W(30), .AW(CL)) u_word1 (.clk, .we(vl_we[1]), .waddr(vl_wa), .wdata({p_rdata[28:0], spill[0]}),
+                .re(ch_re), .raddr(ch_ra), .rdata(q1));
+            gpu3d_ram_re #(.W(20), .AW(CL)) u_word3 (.clk, .we(vl_we[3]), .waddr(vl_wa), .wdata({w23[16:0], spill[2:0]}),
+                .re(ch_re), .raddr(ch_ra), .rdata(q3));
+            gpu3d_ram_re #(.W(27), .AW(CL)) u_word2 (.clk, .we(vl_we[2]), .waddr(vl_wa), .wdata({w23, spill}),
+                .re(ch_re), .raddr(ch_ra), .rdata(q2));
+            // {T, S, B9, G9, R9, F16, z24, y8, x9}
+            assign ch_q = {q3[18:3], q2[20:5], q0[29:25], {4{q1[0]}}, q2[3:0], q3[19], {4{q2[4]}}, q2[25:21], {4{q2[26]}},
+                           q0[15:0], q3[2:0], q1[29:19], q1[10], q0[24:16], q1[18:11], q1[9:1]};
+        end else if (VTX_LANE_PACK && VTX_RGB_PACK && CL == 10) begin : g_vpack
             wire [28:0] red = {p_rdata[31:29], p_rdata[25:0]};
             wire [25:0] green_blue = {p_rdata[31:15], p_rdata[11:6], p_rdata[2:0]};
             logic [1:0] spill;
@@ -491,12 +603,14 @@ module nds_g3d_store #(
         end
     endgenerate
 `ifndef SYNTHESIS
-    always_ff @(posedge clk) if (!rst && VTX_RGB_PACK) begin
+    always_ff @(posedge clk) if (!rst && VTX_RGB_PACK && !VTX_FIN) begin
         if (vl_we[1] && p_rdata[28:25] != {4{p_rdata[25]}})
             $error("nds_g3d_store: red vertex fill nibble differs");
         if (vl_we[2] && (p_rdata[5:2] != {4{p_rdata[2]}} || p_rdata[14:11] != {4{p_rdata[11]}}))
             $error("nds_g3d_store: green or blue vertex fill nibble differs");
     end
+    always_ff @(posedge clk) if (!rst && VTX_FIN && (vl_we[0] || vl_we[2] || vl_we[3]) && p_rdata[31] != |p_rdata[30:26])
+        $error("nds_g3d_store: a vertex color's fill bit differs");
 `endif
     logic [CL+8:0] sh3_q;
     assign sh_q[127:96] = {sh3_q[CL+8:9], {(21-CL){1'b0}}, sh_hi, sh3_q[8:0]};
@@ -504,8 +618,19 @@ module nds_g3d_store #(
     logic          l_drop;            // DROP: the loader drops the arrival it can't place (the fetcher waits for it)
     logic          f_drop;            // DROP: the fetcher's position is a dropped one
     assign drawing = f_live;
+    generate if (!FLINK) begin : g_fifo
     nds_g3d_fl #(.W(SL)) u_fs (.clk, .rst, .clr(f_clr_go), .pop(fs_pop), .push(fs_push), .pd(fs_pd), .q(fs_q), .ok(fs_ok), .n(fs_n), .busy(fs_busy));
     nds_g3d_fl #(.W(CL)) u_fc (.clk, .rst, .clr(f_clr_go), .pop(fc_pop), .push(fc_push), .pd(fc_pd), .q(fc_q), .ok(fc_ok), .n(fc_n), .busy(fc_busy));
+    end endgenerate
+    // FLINK: the chains' heads and tails, the free chunks' count (the tail's too), and the refill after a reset or clear,
+    // which counts the tails up from 0 as it links each entry to the next and leaves them at the last one
+    logic [CL-1:0] c_head, c_tail;
+    logic [SL-1:0] s_head, s_tail;
+    logic [CL:0]   c_n;
+    logic          fl_init;
+    logic [SL-1:0] fl_slot;              // the polygon's slot (f_slot, declared with the fetcher)
+    logic          fl_adv;               // the fetcher is in F_ADV: port A of both link RAMs is the tail's
+    logic          fl_free;              // ... and gives the polygon's slot and chunks back
 
     // ================================================================ loader
     typedef enum logic [3:0] { L_IDLE, L_LINE, L_LINE2, L_POS, L_POS2, L_HREQ, L_HDAT, L_ROOM,
@@ -544,7 +669,13 @@ module nds_g3d_store #(
 `ifdef STORE_ROOM_MUT
     wire           fc_room = (fc_n >> 4) != '0 || 4'(fc_n) > lnv;    // (mutant: one chunk short)
 `else
-    wire           fc_room = (fc_n >> 4) != '0 || 4'(fc_n) >= lnv;
+`ifdef STORE_FLROOM_MUT
+    wire           fc_room = FLINK ? ((c_n >> 4) != '0 || 4'(c_n) >= lnv) && !fl_free : (fc_n >> 4) != '0 || 4'(fc_n) >= lnv;   // (mutant: the tail taken too)
+`elsif STORE_FLBOTH_MUT
+    wire           fc_room = FLINK ? (c_n >> 4) != '0 || 4'(c_n) > lnv : (fc_n >> 4) != '0 || 4'(fc_n) >= lnv;   // (mutant: room taken in a clock that returns some)
+`else
+    wire           fc_room = FLINK ? ((c_n >> 4) != '0 || 4'(c_n) > lnv) && !fl_free : (fc_n >> 4) != '0 || 4'(fc_n) >= lnv;
+`endif
 `endif
     logic [13:0]   lv;
     logic [1:0]    lw;
@@ -554,17 +685,39 @@ module nds_g3d_store #(
     logic [CL-1:0] lc_first, lc_prev;
     // The enables are set as the loader enters L_LINK. The position, slot
     // and header hold until the enabled edge, when L_LINK can advance.
-    assign sp_wd = DROP && !sh_we ? (SL + DROP)'(1) << SL : (SL + DROP)'(lslot);
+    assign sp_wd = DROP && !sh_we ? (SL + DROP)'(1) << SL : (SL + DROP)'(FLINK ? s_head : lslot);
     gpu3d_ram #(.W(SL + DROP), .AW(11)) u_sp (.clk, .we(sp_we), .waddr(lpos), .wdata(sp_wd), .raddr(sp_ra), .rdata(sp_q));
     // The remaining header bits ride in lane 2.
-    gpu3d_ram #(.W(CL + 9), .AW(SL)) u_sh3 (.clk, .we(sh_we), .waddr(lslot), .wdata({lc_first, lh3[8:0]}), .raddr(sh_ra), .rdata(sh3_q));
+    logic [CL+8:0] s_link;               // FLINK: the head slot's word (its link in the first-chunk field)
+    logic [CL-1:0] c_link;               // FLINK: the head chunk's link
+    wire  [CL-1:0] c_tnx = c_tail + 1'b1;
+    generate if (FLINK) begin : g_sh3l
+        // port A: the fetcher's header read, or the tail's link; port B: the head's link, or the loaded header
+        gpu3d_tdpw #(.W(CL + 9), .AW(SL)) u_sh3 (.clk, .a_addr(fl_init || fl_adv ? s_tail : sh_ra), .a_we(fl_init || fl_free),
+            .a_d({fl_init ? c_tnx : CL'(fl_slot), 9'd0}), .a_q(sh3_q), .b_addr(s_head), .b_we(sh_we), .b_d({lc_first, lh3[8:0]}), .b_q(s_link));
+    end else begin : g_sh3
+        gpu3d_ram #(.W(CL + 9), .AW(SL)) u_sh3 (.clk, .we(sh_we), .waddr(lslot), .wdata({lc_first, lh3[8:0]}), .raddr(sh_ra), .rdata(sh3_q));
+        assign s_link = '0;
+    end endgenerate
     // the chunk links: cn_we writes the previous chunk's entry (cn_wa) the clock after the beat that took the new
     // chunk, which lc_prev holds by then (taken at the same edge as cn_wa), so the data needs no copy register
+`ifdef STORE_FLREF_MUT
+    wire           fl_cwe = fl_init && c_tail != CL'((1 << CL) - 2) || fl_free;    // (mutant: the refill one link short)
+`else
+    wire           fl_cwe = fl_init || fl_free;
+`endif
+    generate if (FLINK) begin : g_cnl
+        // port A: the fetcher's walk, or the tail's link to a returned polygon's first chunk; port B: the head's link
+        gpu3d_tdp #(.W(CL), .AW(CL)) u_cn (.clk, .a_addr(fl_init || fl_adv ? c_tail : cn_ra), .a_we(fl_cwe),
+            .a_d(fl_init ? c_tnx : sh_q[127:128-CL]), .a_q(cn_q), .b_addr(c_head), .b_q(c_link));
+    end else begin : g_cn
 `ifdef STORE_CNWD_MUT
     gpu3d_ram #(.W(CL),  .AW(CL)) u_cn (.clk, .we(cn_we), .waddr(cn_wa), .wdata(lc_prev ^ CL'(1)), .raddr(cn_ra), .rdata(cn_q));   // (mutant: the neighbouring chunk linked)
 `else
     gpu3d_ram #(.W(CL),  .AW(CL)) u_cn (.clk, .we(cn_we), .waddr(cn_wa), .wdata(lc_prev), .raddr(cn_ra), .rdata(cn_q));
 `endif
+        assign c_link = '0;
+    end endgenerate
     logic          l_req;
     logic [22:2]   l_addr;
     // LBLK: the read is two vertex records (l_n8), the second is next (l_sec); the chunk this record's words go to
@@ -572,7 +725,7 @@ module nds_g3d_store #(
     // shows its next one only two clocks after a pop and an 8-word read's words come a clock apart)
     logic          l_n8, l_sec;
     logic [CL-1:0] l_cur;
-    wire  [CL-1:0] vl_wa = LBLK ? l_cur : fc_q;
+    wire  [CL-1:0] vl_wa = FLINK ? c_head : LBLK ? l_cur : fc_q;
     wire           l_ack = p_busy && p_own_l && p_ack;
     wire           l_beat = p_rvalid;    // the loader is the only reader
     assign hl_wd = {lh3[10:9], p_rdata};
@@ -594,7 +747,7 @@ module nds_g3d_store #(
             L_LINE: lst <= L_LINE2;                                  // bucket[ly]
             L_LINE2: if (bk_q[22] == tag) begin lpos <= bk_q[21:11]; ltail <= bk_q[10:0]; lst <= L_POS; end
                      else lst <= L_DONE;
-            L_POS:  lst <= L_POS2;                                   // order[lpos]
+            L_POS:  if (!ox_l) lst <= L_POS2;                        // order[lpos]
             L_POS2: begin lidx <= or_q; lst <= L_HREQ; end
             // the header's words go to the next free slot, so one must be there
             L_HREQ: if (fs_ok) begin l_req <= 1'b1; l_addr <= {2'b10, rb, 5'd0, lidx, 2'b00}; lw <= 2'd0; l_n8 <= 1'b0; lst <= L_HDAT; end
@@ -613,7 +766,7 @@ module nds_g3d_store #(
                 else if (l_drop) begin sp_we <= 1'b1; lst <= L_LINK; end
             end
             L_VREQ: if (fc_ok) begin
-                l_req <= 1'b1; l_addr <= {2'b10, rb, 18'd0} + {3'd0, 16'h0800 + {2'd0, lv}, 2'b00}; lw <= 2'd0;
+                l_req <= 1'b1; l_addr <= {2'b10, rb, 2'b00, lv, 2'b00}; lw <= 2'd0;   // (lv: the header's biased number)
                 // LBLK: records lv (even) and lv + 1, both this polygon's, as one 8-word read
 `ifdef STORE_LPAIR_MUT
                 l_n8 <= LBLK && !lv[0] && lk < lnv;                  // (mutant: the polygon's last record pairs too)
@@ -639,7 +792,7 @@ module nds_g3d_store #(
                     end
                 end
             end
-            L_SLOT: begin
+            L_SLOT: if (!ox_l) begin
                 sh_we <= 1'b1;
                 sp_we <= 1'b1;
                 lst <= L_LINK;                                       // link[lpos]
@@ -724,9 +877,9 @@ module nds_g3d_store #(
     // (the edge where sp[lpos] and the slot's lane 3 are written), -1 when the fetcher takes one of line
     // ly; 0 from L_DONE (ly moves on) and L_IDLE. The line's next arrival is in the pool when the loader
     // has passed the line or l_av is not 0.
-    logic [11:0]   l_av;
+    logic [SL:0]   l_av;   // (at most 2^SL + 1 = 513: untaken arrivals hold pool slots, and a drop needs l_av 0)
     wire           f_lyeq = ly == {1'b0, fy};
-    wire           f_got = l_through || (lgo && (ly > {1'b0, fy} || (f_lyeq && l_av != 12'd0)));
+    wire           f_got = l_through || (lgo && (ly > {1'b0, fy} || (f_lyeq && l_av != '0)));
     logic          rq_v;                 // a line asked for, not yet started
     logic [7:0]    rq_y;
     wire           out_free = !ps_valid || ps_ready;
@@ -765,7 +918,7 @@ module nds_g3d_store #(
     // waits for room for that arrival (L_HREQ, L_ROOM below): nothing can move until the next swap
     // (a free list still refilling after a clear, f_clr_go, is not a full pool: the loader waits for it. Without this,
     // after a raster restart the next frame's first arrivals were dropped while the lists refilled, 2^SL / 2^CL clocks)
-    assign l_drop = DROP && fst == F_PICK && hr_v && !(ha_v && ha_p < hr_p) && !f_got && f_lyeq && lgo && !fs_busy && !fc_busy;
+    assign l_drop = DROP && fst == F_PICK && hr_v && !(ha_v && ha_p < hr_p) && !f_got && f_lyeq && lgo && !fs_busy && !fc_busy && !ox_l;
 `ifndef ALTERA_RESERVED_QIS
     int dr_n = 0;            // DROP: polygons dropped (the first ones are logged)
     always_ff @(posedge clk)
@@ -775,11 +928,15 @@ module nds_g3d_store #(
         end
 `endif
     always_ff @(posedge clk)
-        if (rst || so_done || lst == L_IDLE || lst == L_DONE || !STREAM) l_av <= 12'd0;
+        if (rst || so_done || lst == L_IDLE || lst == L_DONE || !STREAM) l_av <= '0;
 `ifdef STORE_CNT_MUT
-        else l_av <= l_av + {{11{f_take && f_lyeq}}, (f_take && f_lyeq) ^ (lst == L_LINK)};   // (mutant: both count -2)
+        else l_av <= l_av + {{SL{f_take && f_lyeq}}, (f_take && f_lyeq) ^ (lst == L_LINK)};   // (mutant: both count -2)
 `else
-        else l_av <= l_av + {{11{f_take && f_lyeq && lst != L_LINK}}, (f_take && f_lyeq) ^ (lst == L_LINK)};
+        else l_av <= l_av + {{SL{f_take && f_lyeq && lst != L_LINK}}, (f_take && f_lyeq) ^ (lst == L_LINK)};
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    always_ff @(posedge clk) if (!rst && STREAM && 32'(l_av) > (1 << SL) + 1) $error("nds_g3d_store: l_av %0d past 2^SL + 1", l_av);
+    always_ff @(posedge clk) if (!rst && so_done && so_count > 12'd2048) $error("nds_g3d_store: %0d polygons (bpos is 11 bits)", so_count);
 `endif
     always_comb begin
         // read addresses
@@ -799,6 +956,73 @@ module nds_g3d_store #(
         al_ra  = {fa, fa_i[SL-1:0]};
     end
     assign fs_push = fst == F_ADV && !f_keep && !(DROP && f_drop);
+    // FLINK: in F_ADV f_c is still the polygon's last chunk (F_VOUT holds it), and sh_q its header (the vertex count, the
+    // first chunk): the tails' links name its slot and first chunk, and the tails move to its slot and last chunk
+    assign fl_adv  = fst == F_ADV;
+    assign fl_slot = f_slot;
+    assign fl_free = FLINK && fs_push;
+    generate if (FLINK) begin : g_chain
+        assign fs_q = s_head;  assign fs_ok = !fl_init && s_head != s_tail;  assign fs_busy = fl_init;
+        assign fc_q = c_head;  assign fc_ok = 1'b1;                          assign fc_busy = fl_init;
+        assign fc_n = c_n;
+        always_ff @(posedge clk) begin
+            if (rst || f_clr_go) begin
+                fl_init <= 1'b1; c_head <= '0; c_tail <= '0; s_head <= '0; s_tail <= '0; c_n <= '0;
+            end else if (fl_init) begin
+                if (&c_tail) begin fl_init <= 1'b0; c_n <= {1'b1, {CL{1'b0}}}; end
+                else begin c_tail <= c_tnx; s_tail <= c_tnx[SL-1:0]; end
+            end else begin
+                // a chunk is full: the next one is the head's link, read since the head moved four or more clocks ago
+                if (lst == L_VDAT && l_beat && lw == 2'd3) c_head <= c_link;
+                if (sh_we) s_head <= s_link[9 +: SL];
+                if (fl_free) begin
+                    s_tail <= f_slot;
+`ifdef STORE_FLTAIL_MUT
+                    c_tail <= sh_q[127:128-CL];                               // (mutant: the tail at the first chunk)
+`else
+                    c_tail <= f_c;
+`endif
+                end
+                // (the loader takes no room in a clock that returns some: fc_room)
+`ifdef STORE_FLCNT_MUT
+                if (fl_free || fs_pop) c_n <= fl_free ? c_n + (CL + 1)'(sh_q[79:77]) : c_n - (CL + 1)'(lnv);   // (mutant: the count's top bit lost)
+`else
+                if (fl_free || fs_pop) c_n <= fl_free ? c_n + (CL + 1)'(sh_q[80:77]) : c_n - (CL + 1)'(lnv);
+`endif
+            end
+        end
+`ifndef ALTERA_RESERVED_QIS
+        // every slot and chunk is free or a polygon's, never both: taken as it is filled, returned along its links
+        logic [(1<<SL)-1:0] ck_s; logic [(1<<CL)-1:0] ck_c;
+        assign fs_n = (SL + 1)'((1 << SL) - $countones(ck_s));
+        always_ff @(posedge clk) begin
+            if (rst || fl_init) begin ck_s <= '0; ck_c <= '0; end
+            else begin
+                if (sh_we) begin if (ck_s[s_head]) $error("nds_g3d_store FLINK: slot %0d taken twice", s_head); ck_s[s_head] <= 1'b1; end
+                if (lst == L_VDAT && l_beat && lw == 2'd3) begin
+                    if (ck_c[c_head]) $error("nds_g3d_store FLINK: chunk %0d taken twice", c_head);
+                    ck_c[c_head] <= 1'b1;
+                end
+                if (fl_free) begin
+                    logic [CL-1:0] c; c = sh_q[127:128-CL];
+                    if (!ck_s[f_slot]) $error("nds_g3d_store FLINK: slot %0d returned twice", f_slot);
+                    ck_s[f_slot] <= 1'b0;
+                    for (int k = 0; k < int'(sh_q[80:77]); k++) begin
+                        if (!ck_c[c]) $error("nds_g3d_store FLINK: chunk %0d returned twice", c);
+                        ck_c[c] <= 1'b0;
+                        if (k == int'(sh_q[80:77]) - 1 && c != f_c) $error("nds_g3d_store FLINK: last chunk %0d, the walk's %0d", c, f_c);
+                        c = g_cnl.u_cn.mem[c];
+                    end
+                end
+            end
+            if (!rst && !fl_init && !f_clr && lst == L_IDLE && int'(c_n) != (1 << CL) - $countones(ck_c))
+                $error("nds_g3d_store FLINK: %0d chunks counted free, %0d are", c_n, (1 << CL) - $countones(ck_c));
+            if (!rst && fl_init && fl_adv) $error("nds_g3d_store FLINK: a polygon ends during the refill");
+        end
+`else
+        assign fs_n = '0;
+`endif
+    end endgenerate
     assign fs_pd   = f_slot;
     assign fc_push = fst == F_VOUT && (out_free || fquiet) && !f_keep;
     assign ch_re   = PSREG || !(ps_valid && !ps_ready && ps_type == 2'd1);
@@ -871,7 +1095,8 @@ module nds_g3d_store #(
             F_VRD: fst <= F_VOUT;                                    // chunk and its link
             F_VOUT: if (out_free || fquiet) begin
                 if (!fquiet) begin ps_valid <= 1'b1; ps_type <= 2'd1; if (PSREG) ps_data_r <= {12'd0, ch_q}; end
-                f_c <= cn_q; f_k <= f_k - 4'd1;
+                if (!FLINK || f_k != 4'd1) f_c <= cn_q;             // (FLINK: the last chunk is the tail to be)
+                f_k <= f_k - 4'd1;
                 fst <= f_k == 4'd1 ? F_ADV : F_VRD;
             end
             F_ADV: begin
@@ -898,14 +1123,32 @@ module nds_g3d_store #(
     // vertex records: at most NV + 2 NP = 10,240 a bank (the DS's 6,144 / 2,048 limits), each inside the bank's
     // 12,288 records (above the 2,048 headers): a frame past it would overwrite headers or the next region
     always_ff @(posedge clk)
-        if (!rst && po_go && po_type && (vptr >= 14'd10240 || 32'(v_a - {2'b10, wb, 16'd0}) >= 12288))
+        if (!rst && po_go && po_type && (vptr < 14'h0800 || vptr - 14'h0800 >= 14'd10240 || 32'(v_a - {2'b10, wb, 16'd0}) >= 12288))
             $error("nds_g3d_store: vertex record %0d of this bank (bound 10,240) at record %0d (capacity 12,288)",
-                   vptr, v_a - {2'b10, wb, 16'd0});
+                   vptr - 14'h0800, v_a - {2'b10, wb, 16'd0});
     // the build files each position under its own polygon's ytop
     always_ff @(posedge clk)
-        if (!rst && bst == B_LINK && yt_q != u_ytab.mem[u_ord.mem[bpos[10:0]]])
+        if (!rst && bst == B_LINK && yt_q != u_ytab.mem[OX ? s_ord.mem[bpos[10:0]] : 11'(u_ord.mem[bpos[10:0]])])
             $error("nds_g3d_store: building position %0d with the Y range %h of another polygon (its own: %h)",
-                   bpos, yt_q, u_ytab.mem[u_ord.mem[bpos[10:0]]]);
+                   bpos, yt_q, u_ytab.mem[OX ? s_ord.mem[bpos[10:0]] : 11'(u_ord.mem[bpos[10:0]])]);
+    // ORDX: the two tables as they were, written beside it: every order entry and link that is used must be theirs
+    logic [10:0]       s_or_q;
+    logic [LINK_W-1:0] s_lk_q, s_lkf_q;
+    int                ox_n = 0, ox_w = 0;
+    gpu3d_ram #(.W(11), .AW(11)) s_ord (.clk, .we(so_we), .waddr(so_pos), .wdata(so_idx), .raddr(or_ra), .rdata(s_or_q));
+    gpu3d_tdp #(.W(LINK_W), .AW(11)) s_lk (.clk, .a_addr(lk_we ? lk_wa : lk_ra), .a_we(lk_we), .a_d(lk_wd), .a_q(s_lk_q), .b_addr(lkf_ra), .b_q(s_lkf_q));
+    always_ff @(posedge clk) if (OX && !rst) begin
+        if (lst == L_POS2 || bst == B_YT || bst == B_BK) begin
+            ox_n <= ox_n + 1;
+            if (or_q !== s_or_q) $error("nds_g3d_store ORDX: order entry %0d, the 11-bit table's %0d (loader state %0d, build state %0d)", or_q, s_or_q, lst, bst);
+        end
+        if (lst == L_LINK && lk_q !== s_lk_q) $error("nds_g3d_store ORDX: the loader's link %h at %0d, the 12-bit table's %h", lk_q, lpos, s_lk_q);
+        if (f_arr && (fst == F_ADV || fst == F_ADV2) && lkf_q !== s_lkf_q) $error("nds_g3d_store ORDX: the fetcher's link %h at %0d, the 12-bit table's %h", lkf_q, hr_p, s_lkf_q);
+        if (ox_l && (lst == L_POS || lst == L_SLOT)) ox_w <= ox_w + 1;
+        if (so_we && so_we_q) $error("nds_g3d_store ORDX: sort writes on two clocks running (position %0d)", so_pos);
+        if ((so_we || so_we_q) && (bst == B_ORD || bst == B_YT || bst == B_BK || bst == B_LINK)) $error("nds_g3d_store ORDX: a sort write while the lists build");
+    end
+    final if (OX && $test$plusargs("ordxmon")) $display("nds_g3d_store ORDX: %0d order entries compared, the loader waited %0d clocks", ox_n, ox_w);
     // the loader does not run while the lists build (they share the order RAM's port)
     always_ff @(posedge clk)
         if (!rst && building && bst != B_IDLE && bst != B_CLR && bst != B_DRAIN && lst != L_IDLE)
@@ -914,10 +1157,11 @@ module nds_g3d_store #(
     always_ff @(posedge clk)
         if (!rst && lk_we && lst != L_IDLE)
             $error("nds_g3d_store: link write at %0d while the loader reads (state %0d)", lk_wa, lst);
-    // a polygon goes out only for a line in [ytop, ybot], with 3..10 vertices
+    // a polygon goes out only for a line in [ytop, ybot], with 3..10 vertices (2: a strip polygon beyond the far plane,
+    // which the DS rejects and DS_FARREJ 0 keeps as melonDS does: R214; acww-title)
     always_ff @(posedge clk)
-        if (!rst && fst == F_HDR && out_free && !fquiet &&
-            (fy < sh_q[96:89] || fy > sh_q[104:97] || sh_q[80:77] < 4'd3 || sh_q[80:77] > 4'd10))
+        if (!rst && fst == F_HDR && out_free && !fquiet && !f_dead &&          // (an abandoned frame's order is being replaced under its loader)
+            (fy < sh_q[96:89] || fy > sh_q[104:97] || sh_q[80:77] < 4'd2 || sh_q[80:77] > 4'd10))
             $error("nds_g3d_store: polygon at slot %0d pos %0d for line %0d: ytop %0d ybot %0d nv %0d",
                    f_slot, f_pos, fy, sh_q[96:89], sh_q[104:97], sh_q[80:77]);
     // +g3dtrace: records in, beats out, PSRAM accesses
@@ -931,7 +1175,7 @@ module nds_g3d_store #(
     end
     always_ff @(posedge clk) begin tr_cyc <= tr_cyc + 1; tr_on <= tr_en && tr_cyc >= tr_from; end
     always_ff @(posedge clk) if (tr_on) begin
-        if (po_go) $display("G3T in  %s idx %0d vptr %0d wb %0d data %h", po_type ? "V" : "H", po_index, vptr, wb, po_data);
+        if (po_go) $display("G3T in  %s idx %0d vptr %0d wb %0d data %h", po_type ? "V" : "H", po_index, vptr - 14'h0800, wb, po_data);
         if (so_done) $display("G3T swap count %0d", so_count);
         if (p_req && p_ack) $display("G3T psram %s %06x %08x", p_we ? "W" : "R", {p_addr, 2'b00}, p_wdata);
         if (ps_valid && ps_ready) $display("G3T out t%0d line %0d %h", ps_type, fy, ps_type == 2'd1 ? ps_vdata : ps_data);

@@ -3,7 +3,7 @@
 # version at REF, cycle by cycle (sim/ds/tb_disp_eq.cpp): the release's
 # parameters (no mosaic, ext-palette tags in the data words, CPU OAM reads
 # through the 2D engine, HURRY_AT), the defaults, and AR_RAM = 0, two
-# seeds each.
+# seeds each. EQ_CFGS=full: every parameter as on the card (2026-12-23), for a REF that has them.
 #   disp_eq.sh VERILATOR BUILD_DIR [REF] [RTL_ROOT]
 # EQ_CYCLES (default 3,000,000: about three frames), EQ_CFGS (which configs),
 # EQ_SEEDS (default "1 2"), NEWREF (a commit to test in place of the tree),
@@ -32,6 +32,7 @@ for cfg in ${EQ_CFGS:-rel def noar}; do
     rel)  G="-GMOSAIC=0 -GTAG_MLAB=1 -GOAM_CPU=1 -GTEX_IDXW=6 -GHURRY_AT=2800" ;;
     def)  G="-GMOSAIC=1 -GTAG_MLAB=0 -GOAM_CPU=0 -GTEX_IDXW=7" ;;
     noar) G="-GAR_RAM=0 -GWST_RF=0 -GMOSAIC=1 -GTEX_IDXW=6" ;;
+    full) G="-GMOSAIC=1 -GTAG_MLAB=1 -GOAM_CPU=1 -GTEX_IDXW=7 -GHURRY_AT=1 +define+TB_FULL" ;;   # every parameter as on the card
   esac
   d=$B/$cfg
   mkdir -p $d

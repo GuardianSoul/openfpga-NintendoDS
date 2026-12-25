@@ -107,4 +107,28 @@ burnout-menu   burnout.nds  ../burnout/mainmenu.mln 16  -  -  known
 # the maintainer 2026-11-14 (RC12): the new-game intro background flickers on the Pocket (castle cutscene, in-engine; census nsmb.txt frames 900 / 1240)
 nsmb-newgame  nsmb.nds       nsmb-newgame-900.mln  30   189    0
 nsmb-newgame2 nsmb.nds       nsmb-newgame-1240.mln 30   -      -
-cop-title      cop.nds        cop-title.mln    12  -  -  known
+# C.O.P. title pan (2026-12-03): gpu2d_bg's WST_RF look-ahead assertion (an open 2D item) is allowed, so the screens are
+# compared; baselines from the CWF fix (3332e9fc9) at NDSDevCOP2b's settings. Before allow= every C.O.P. run stopped at the
+# assertion and its pixels were never compared: the CWF beat-order fault (garbled textures) reached the Pocket.
+cop-title      cop.nds        cop-title.mln      12  2196  0  allow=look-ahead_not_ready
+cop-heavy      cop.nds        cop-title2165.mln  12  1360  0  allow=look-ahead_not_ready
+cop-mid2       cop.nds        cop-title2080.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v1880      cop.nds        cop-title1880.mln  12  2368  0  allow=look-ahead_not_ready
+cop-v1980      cop.nds        cop-title1980.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v2030      cop.nds        cop-title2030.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v3040      cop.nds        cop-title3040.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v3077      cop.nds        cop-title3077.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v1350      cop.nds        cop-title1350.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v1590      cop.nds        cop-title1590.mln  12  -  -  known  allow=look-ahead_not_ready
+cop-v1945      cop.nds        cop-title1945.mln  12  -  -  known  allow=look-ahead_not_ready
+# post-0.6.0 raster-texture: late 3D line reproducers (docs/game-faults.md)
+mkds-yf-tester1  mkds.nds      mkds-yf-tester1.mln  16  -  -  known  hold=A
+mkds-sr-corner mkds.nds      mkds-sr-corner.mln 16  -  -  known  hold=A
+mkds-sr-drift  mkds.nds      mkds-sr-drift.mln  16  -  -  known  hold=A
+# burnout-wt6pN (2026-12-22): burnout-wt6.mln with A held N frames on (Interstate, 127-132 mph: the stretch of the Pocket video with the late band)
+burnout-wt6p60   burnout.nds  burnout-wt6p60.mln   16  -  -  known  hold=A
+burnout-wt6p120   burnout.nds  burnout-wt6p120.mln   16  -  -  known  hold=A
+burnout-wt6p170   burnout.nds  burnout-wt6p170.mln   16  -  -  known  hold=A
+burnout-wt6p228   burnout.nds  burnout-wt6p228.mln   16  -  -  known  hold=A
+burnout-wt6p252   burnout.nds  burnout-wt6p252.mln   16  -  -  known  hold=A
+burnout-wt6p890   burnout.nds  burnout-wt6p890.mln   16  -  -  known  hold=A

@@ -16,6 +16,13 @@ with the game's 16 bytes at 0x100:
   - a 64 KiB file: the boot program takes EEPROM 64 KiB from the file size
     (0xF1C), so 0x2100 no longer wraps and SVWRDI reads the file's bytes.
   - a 6000-byte file (no size type): EEPROM 8 KiB, the file then 0xFF.
+Then .sav sizes that lie (flash carts pad every .sav to 512 KiB), under a
+gamecode (PAD_CASES): a listed EEPROM 8 KiB game keeps its chip with a file of
+8 KiB, 512 KiB and none, the first 8 KiB being the game's data; its bytes past
+8 KiB must stay as they were in the save memory. A 64 KiB file still gives
+EEPROM 64 KiB. A gamecode whose letter the list lacks follows the file's size,
+as before (FLASH 512 KiB). The blanking count cannot show this fault: it is 0
+for a padded file under either chip.
 Then the boot program's game list (savelist, melonDS's), with no .sav: KH
 358/2 (YKG, EEPROM 64 KiB, a bitmap prefix), HeartGold (IPK, FLASH 512 KiB, an
 exception), Burnout Legends (ABO, EEPROM 512 B, issue 1 of the public repo),
@@ -64,6 +71,19 @@ CASES = [
     ('6000-byte file', sav(6000), 8192, set()),
 ]
 
+# (gamecode, name, .sav contents or None, chip bytes, checks expected to fail)
+PAD_CASES = [
+    ('A2DE', 'listed EEPROM 8 KiB, its 8 KiB file', sav(8192), 8192, set()),
+    ('A2DE', 'listed EEPROM 8 KiB, padded to 512 KiB', sav(524288), 8192, set()),
+    ('A2DE', 'listed EEPROM 8 KiB, no file', None, 8192, set()),
+    ('A2DE', 'listed EEPROM 8 KiB, a 64 KiB file', sav(65536), 65536, {13}),
+    ('XXXX', 'unlisted, no file', None, 8192, set()),
+]
+# a game that gets a FLASH chip: cart.nds speaks EEPROM, so its save checks must not pass, and an 8 KiB chip's
+# result (its 16 bytes at 0x100, 0x2100 wrapping there) must not appear: (gamecode, name, .sav contents or None)
+FLASH_CASES = [('XXXX', 'unlisted, a 512 KiB file', sav(524288)), ('CPUE', 'listed FLASH 512 KiB, its file', sav(524288)),
+               ('CPUE', 'listed FLASH 512 KiB, no file', None)]
+
 # (ROM in BOOT_ROMDIR, words the blank of its chip writes)
 TYPE_CASES = [('kh358.nds', 16384), ('heartgold.nds', 131072), ('burnout.nds', 128), ('twewy.nds', 16384),
               ('nsmb.nds', 2048)]
@@ -83,11 +103,29 @@ MUTANTS = [
 ]
 
 
-def run_case(tb, case, d):
+def cart(code, d):
+    r = bytearray((ROOT / 'build/ds-tests/cart.nds').read_bytes())
+    r[0x0C:0x10] = code.encode()
+    (d / f'{code}.nds').write_bytes(r)
+    return d / f'{code}.nds'
+
+
+def run_flash(tb, case, d):
+    code, _, data = case
+    p = run_case(tb, ('', data, 524288, None), d, cart(code, d))
+    got = (d / 'out.sav').read_bytes() if (d / 'out.sav').exists() else b''
+    if p is not None or len(got) != 524288:
+        return p or 'no export'
+    if got[0x100:0x110] == WRITTEN:
+        return 'the chip answered as an EEPROM'
+    return None
+
+
+def run_case(tb, case, d, rom=None):
     name, data, chip, bad_want = case
-    args = [str(tb), '--rom', str(ROOT / 'build/ds-tests/cart.nds'), '--bios9', str(ROMS / 'bios9.bin'),
+    args = [str(tb), '--rom', str(rom or ROOT / 'build/ds-tests/cart.nds'), '--bios9', str(ROMS / 'bios9.bin'),
             '--bios7', str(ROMS / 'bios7.bin'), '--firmware', str(ROMS / 'firmware.bin'),
-            '--frames', '100', '--result', '--quiet', '--sav-out', str(d / 'out.sav'), str(chip)]
+            '--frames', '100', '--result', '--quiet', '--sav-out', str(d / 'out.sav'), str(max(chip, len(data or b'')))]
     if data is not None:
         (d / 'in.sav').write_bytes(data)
         args += ['--sav', str(d / 'in.sav')]
@@ -95,13 +133,16 @@ def run_case(tb, case, d):
     bad = {int(l.split()[1].rstrip(':')) for l in r.stdout.splitlines() if l.strip().startswith('check') and 'BAD' in l}
     if 'result: magic 52545344' not in r.stdout:
         return f'no result:\n{r.stdout[-800:]}{r.stderr[-800:]}'
+    if bad_want is None:
+        return None if bad & {11, 13, 14} else 'the save checks passed'
     if bad != bad_want:
         return f'checks failing {sorted(bad)}, expected {sorted(bad_want)}'
     want = bytearray((data or b'') + b'\xff' * (chip - len(data or b'')))
+    size = len(want)                                 # (a padded file: the bytes past the chip must stay)
     want[0x100:0x110] = WRITTEN
     got = (d / 'out.sav').read_bytes()
     if got != bytes(want):
-        k = next(i for i in range(chip) if got[i] != want[i])
+        k = next(i for i in range(size) if got[i] != want[i])
         return f'exported save differs at 0x{k:x}: {got[k:k + 8].hex()}, expected {bytes(want[k:k + 8]).hex()}'
     return None
 
@@ -118,8 +159,8 @@ def run_type(tb, rom, words):
     return None if ok else f'{rom}: blank of {got} words, expected {words} ({line or r.stdout[-300:]})'
 
 
-def run_all(tb, quiet=False, types=True):
-    if types:
+def run_all(tb, quiet=False, types=True, pad_only=False):
+    if types and not pad_only:
         with tempfile.TemporaryDirectory() as t:
             roms = list(TYPE_CASES)
             for code, words in CODE_CASES:
@@ -134,7 +175,7 @@ def run_all(tb, quiet=False, types=True):
                 if p:
                     return p
     with tempfile.TemporaryDirectory() as t:
-        for i, case in enumerate(CASES):
+        for i, case in enumerate([] if pad_only else CASES):
             d = Path(t) / str(i)
             d.mkdir()
             p = run_case(tb, case, d)
@@ -142,6 +183,15 @@ def run_all(tb, quiet=False, types=True):
                 print(f'{case[0]}: {p or "PASS"}', flush=True)
             if p:
                 return f'{case[0]}: {p}'
+        if types:
+            for i, (code, name, *case) in enumerate(PAD_CASES + FLASH_CASES):
+                d = Path(t) / f'p{i}'
+                d.mkdir()
+                p = run_case(tb, (name, *case), d, cart(code, d)) if len(case) == 3 else run_flash(tb, (code, name, *case), d)
+                if not quiet:
+                    print(f'{code} {name}: {p or "PASS"}', flush=True)
+                if p:
+                    return f'{code} {name}: {p}'
     return None
 
 
@@ -172,8 +222,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--tb', type=Path, default=ROOT / 'build/ds/obj/Vnds_top')
     ap.add_argument('--mutate', action='store_true')
+    ap.add_argument('--pad-only', action='store_true', help='only the cases under a gamecode (PAD_CASES, FLASH_CASES)')
     a = ap.parse_args()
-    p = run_all(a.tb)
+    p = run_all(a.tb.resolve(), pad_only=a.pad_only)
     if p:
         sys.exit(f'FAIL {p}')
     print('save tests PASS')

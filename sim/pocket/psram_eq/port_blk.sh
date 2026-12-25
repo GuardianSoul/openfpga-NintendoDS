@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../../.."
 PATH=${TOOLS:-build/tools/oss-cad-suite/bin}:$PATH
 run() {   # run DIR X2B_FILE
     mkdir -p "$1"
-    verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN -Wno-CASEINCOMPLETE \
+    tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN -Wno-CASEINCOMPLETE \
         --top-module tb_port_blk --Mdir "$1/obj" rtl/mem/psx_pq_psram.sv rtl/mem/psx_psram_pair.sv "$2" \
         sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_port_blk.sv > "$1/build.log" 2>&1 \
         || { grep -E "%Error" "$1/build.log" | head; return 1; }

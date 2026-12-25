@@ -1,0 +1,56 @@
+# Apply after ds-rules-spu-capsrc.patch: SOUNDxCNT bit 15 (hold), docs/ds-rules.md R416. DS_RULE_SPU_HOLD 1: an ended
+# one-shot keeps its last sample (measured); 2: a channel stopped by hand too (an assumption, dsunits "sstop" asks the DS).
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -506,6 +506,9 @@
+         }
+         else if (repeat & 2)
+         {
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++            if (!(Cnt & (1<<15)))      // DS rule R416: hold keeps the last sample
++#endif
+             CurSample = 0;
+             Cnt &= ~(1<<31);
+             return;
+@@ -529,6 +532,9 @@
+         }
+         else if (repeat & 2)
+         {
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++            if (!(Cnt & (1<<15)))      // DS rule R416: hold keeps the last sample
++#endif
+             CurSample = 0;
+             Cnt &= ~(1<<31);
+             return;
+@@ -571,6 +577,9 @@
+         }
+         else if (repeat & 2)
+         {
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++            if (!(Cnt & (1<<15)))      // DS rule R416: hold keeps the last sample
++#endif
+             CurSample = 0;
+             Cnt &= ~(1<<31);
+             return;
+@@ -634,10 +643,21 @@
+     }
+ }
+ 
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++static u32 HoldUnit[16];       // nibbles a sample of the format each channel last ran in (what Pos counts)
++#endif
+ template<u32 type>
+ s32 SPUChannel::Run(u32 cycles)
+ {
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++    if ((Cnt & (1<<15)) && (!(Cnt & (1<<31)) || ((type < 3) && ((Length+LoopPos) < 16)))
++        && (DS_RULE_SPU_HOLD == 2 || (type < 3 && (Cnt >> 27 & 3) == 2 && Pos >= 0 && (u64)Pos * HoldUnit[Num] >= 2 * (LoopPos + Length))))
++        return ((s32)CurSample << VolumeShift) * (s32)Volume;
++#endif
+     if (!(Cnt & (1<<31))) return 0;
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++    HoldUnit[Num] = type == 0 ? 2 : type == 1 ? 4 : 1;
++#endif
+ 
+     if ((type < 3) && ((Length+LoopPos) < 16)) return 0;
+ 

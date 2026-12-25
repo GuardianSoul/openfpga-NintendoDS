@@ -81,7 +81,7 @@ def tree(name, old, srcs):
 def fw_build(d):
     """d's firmware image as hex words (as sim/ds/ds.mk builds sw/scpu/cache.bin), or an error"""
     elf, b = d / 'cache.elf', d / 'cache.bin'
-    r = subprocess.run(['clang', '--target=riscv32', '-march=rv32i', '-mabi=ilp32', '-Os', '-ffreestanding', '-nostdlib',
+    r = subprocess.run(['clang', '--target=riscv32', '-march=rv32i', '-mabi=ilp32', '-O2', '-ffreestanding', '-nostdlib',
                         '-fno-builtin', '-fuse-ld=lld', '-Wl,--relax-gp', f'-Wl,-T,{d}/sw/scpu/link.ld',
                         str(d / 'sw/scpu/start.s'), str(d / 'sw/scpu/cache.c'), '-o', str(elf)], capture_output=True, text=True)
     if r.returncode:

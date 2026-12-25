@@ -14,7 +14,7 @@ v=${VERILATOR:-build/tools/oss-cad-suite/bin/verilator}
 "$v" --binary --timing --assert --threads 1 -j 1 -O2 -Wno-fatal -Wno-PINMISSING -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
     -I"$out" -I"$out/old" -I"$out/frozen/rtl/sound" -I"$out/frozen/sim/pocket_ds" -I"$out/frozen/sim/sound" \
     --top-module tb_pipe_restore --Mdir "$out/obj" \
-    "$root/rtl/ds/nds_dsp_add.sv" "${old_pipe[@]}" \
+    "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/ds/nds_dsp_add2.sv" "${old_pipe[@]}" \
     "$out/old/old_sound_ram.sv" "$out/old/old_sound_event_timers.sv" "$out/old/old_sound.sv" \
     "$out/frozen/rtl/sound/sound_ram.sv" "$out/frozen/rtl/sound/sound_event_timers.sv" "$out/frozen/rtl/sound/sound.sv" \
     "$out/frozen/rtl/sound/sound_job_pipe.sv" "$out/frozen/rtl/sound/sound_pipe_group.sv" \

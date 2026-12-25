@@ -133,7 +133,14 @@ module arm_thumb (
         end else if (hw[11:8] == 4'b1110 && v5) begin // BKPT
           arm = {4'hE, 8'h12, 12'h000, 4'h7, 4'h0} | {20'h0, hw[7:4], 4'h0, hw[3:0]};
         end else begin
+          // undefined (0xB1-B3xx, 0xB6-BBxx, 0xBFxx, and 0xBExx without v5): no condition field, so always (an
+          // ARM7TDMI traps whatever the flags; arm7_ds takes the condition from arm[31:28])
+`ifdef THUMB_UND_MUT
+          kind = TK_UND;                   // (mutant: this site's condition left 0, EQ)
+`else
+          arm = {4'hE, 28'h0};
           kind = TK_UND;
+`endif
         end
       end
       3'b110: begin
@@ -141,7 +148,8 @@ module arm_thumb (
           arm = {4'hE, 3'b100, 1'b0, 1'b1, 1'b0, 1'b1, hw[11], {1'b0, hw[10:8]}, 8'h00, hw[7:0]};
         end else if (hw[11:8] == 4'hF) begin   // SWI
           arm = {4'hE, 4'hF, 16'h0, hw[7:0]};
-        end else if (hw[11:8] == 4'hE) begin
+        end else if (hw[11:8] == 4'hE) begin   // 0xDExx: undefined, always (as above)
+          arm = {4'hE, 28'h0};
           kind = TK_UND;
         end else begin                     // B<cond>
           arm = {hw[11:8], 28'h0};

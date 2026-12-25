@@ -29,6 +29,7 @@
 #include "verilated.h"
 #include "verilated_save.h"
 #include "wifi_model.h"
+#include "key1_model.h"
 #ifdef DS_FST
 #include "verilated_fst_c.h"
 #endif
@@ -69,6 +70,7 @@ int main(int argc, char** argv)
 {
     std::string rom, bios9 = "roms/bios9.bin", bios7 = "roms/bios7.bin", fw = "roms/firmware.bin", bootrom = "sw/boot/bootrom.bin";
     std::string shots, tracedir, keyscript;
+    int lid_close = -1, lid_open = 1 << 30;
     int frames = 10, shot_every = 1;
     u64 trace_insns = 20000000, max_cycles = 0;
     int mlat = 20, vlat = 20, clat = 30, slat = 30, flat = 5;   // flat: SRAM word read (nds_sram)
@@ -108,6 +110,14 @@ int main(int argc, char** argv)
     std::string sav_in, sav_out;
     bool wifi_on = false, wifi_log = false;   // --wifi: model the WiFi block (needs a WIFI=2 build)
     bool wifi_dirty = false;
+    // --fw-boot: the firmware start-up, Core Setting "Skip Firmware" Off (a KEY1=1 build: DS_G=-GKEY1=1): the boot program starts the BIOS;
+    // the card's commands before its data mode get SERV's answers (key1_model.h Key1Card, as sw/scpu/cache.c card()),
+    // --k1-lat clocks after k1_q (--k1-setup more after 3C, SERV's key setup), on the firmware port's write
+    bool fw_boot = false;
+    int k1_lat = 2000, k1_setup = 0;
+    // --restart (a PWR=1 build): when the DS switches itself off it is reset and starts again, in core_top_ds PWR_RESTART's
+    // steps: reset from the next line 0 until 1,024 clocks have passed and no card read is open; the clock's time is not set again
+    bool restart = false; int rs = 0; u32 rs_n = 0, rs_vc = 0;
     bool wifi_check = false;                  // --wifi-check: nds_wifi (WIFI=1) against the C++ model, read by read
     u32 sav_bytes = 0;
     unsigned long long sav_rd = 0, sav_wr = 0;      // save-port accesses (the cart's chip and its blank)
@@ -166,6 +176,7 @@ int main(int argc, char** argv)
         else if (a == "--flat") flat = atoi(nx().c_str());
         else if (a == "--max-cycles") max_cycles = strtoull(nx().c_str(), 0, 0);
         else if (a == "--keys") keyscript = nx();
+        else if (a == "--lid") { lid_close = atoi(nx().c_str()); lid_open = atoi(nx().c_str()); }   // closed from frame A, opened at B
         else if (a == "--result") result = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--fst") fstname = nx();
@@ -189,6 +200,10 @@ int main(int argc, char** argv)
         else if (a == "--wifi-log") { wifi_on = true; wifi_log = true; }
         else if (a == "--wifi-check") wifi_check = true;
         else if (a == "--wifi-dirty") wifi_dirty = true;   // WIFI=3: the SDRAM behind unwritten WiFi registers not 0, as on the Pocket
+        else if (a == "--fw-boot") fw_boot = true;
+        else if (a == "--restart") restart = true;
+        else if (a == "--k1-lat") k1_lat = atoi(nx().c_str());
+        else if (a == "--k1-setup") k1_setup = atoi(nx().c_str());
         else if (a == "--sav-out") { sav_out = nx(); sav_bytes = strtoul(nx().c_str(), 0, 0); }
         else if (a == "--line-stats") line_stats = atoi(nx().c_str());
         else if (a == "--diag") diag = true;
@@ -207,8 +222,20 @@ int main(int argc, char** argv)
     romd.resize((romsize + 15) & ~15u, 0xFF);
     std::vector<u8> b9 = load(bios9, 4096), b7 = load(bios7, 16384), fwd = load(fw, 512 * 1024), bt = load(bootrom, 8192);
     std::vector<u8> mram(8 << 20, 0), vram(2 << 20, 0), sram(256 << 10, 0);   // main RAM + the 3D polygon store
+    { const u32 bxlr = 0xE12FFF1E; memcpy(&sram[0x27200], &bxlr, 4); }                  // boot9.s's call into the save program's window (sw/cheats/hook9.s): no cheats here
     if (wifi_dirty) for (u32 i = 0xF0000; i < 0xF4000; i++) vram[i] = (u8)(0xA5 ^ (i >> 3));
     u32 entry[2] = { rd32(romd, 0x24), rd32(romd, 0x34) };
+    Key1Card k1c;
+    struct { int st = 0; int64_t cnt = 0; u32 n = 0, ans = 0, cmds = 0; } k1m;
+    std::vector<u8> romenc;             // (--fw-boot) the card as melonDS inserts it: a decrypted dump's secure area encrypted back
+    u32 k1_sa = 0;                      // its offset (0: the dump has it encrypted)
+    if (fw_boot)
+    {
+        romenc = romd;
+        k1_sa = key1_reencrypt(romenc, b7.data());
+        k1c.bios7 = b7.data(); k1c.id = rd32(romd, 0xC);
+        fprintf(stderr, "fw-boot: secure area %s\n", k1_sa ? "decrypted in the dump: the boot program's encrypted copy from VRAM bank C at its block's command (as SERV)" : "as the dump has it");
+    }
 
     // the state import: external memories as the state has them, the restore stub
     // overlaid (its bytes kept for the release), then the stubs' ready flags and line
@@ -296,6 +323,7 @@ int main(int argc, char** argv)
     }
     t->keys = 0; t->pen = 0; t->pen_x = 0; t->pen_y = 0;
     t->rtc_valid = 1; t->rtc_date = 0x20261023; t->rtc_time = 0x00120000;
+    t->fw_boot = fw_boot;
     t->eval();
 #ifdef DS_FST
     VerilatedFstC* fst = nullptr;
@@ -498,6 +526,17 @@ int main(int argc, char** argv)
             wifi.clock(33513982.0 * 2);
         }
         if (cyc == 20) { t->rst = 0; t->rst_3d = 0; }
+        if (restart)
+        {
+            if (t->pwr_off && rs == 0) { rs = 1; fprintf(stderr, "restart: switched off in frame %d\n", frame); }
+            if (rs == 1 && t->vcount == 0 && rs_vc != 0) { rs = 2; rs_n = 0; t->rst = 1; t->rst_3d = 1; }
+            else if (rs == 2 && ++rs_n >= 1024 && pc.state == 0)
+            {
+                rs = 0; t->rst = 0; t->rst_3d = 0; t->rtc_valid = 0; t->mem_dirty = 1; k1c.mode = 0; k1m.st = 0; t->rtc_fw_we = 0;
+                fprintf(stderr, "restart: released in frame %d\n", frame);
+            }
+            rs_vc = t->vcount;
+        }
         if (cyc == 40) t->go = 1;
         u32 keys = 0;
         t->pen = 0;
@@ -508,6 +547,7 @@ int main(int argc, char** argv)
             }
         if (imp.st == 2) keys = 0x3FF;      // the import's release: KEYINPUT 0 (sw/boot/import.s)
         t->keys = keys;
+        t->lid = lid_close >= 0 && frame >= lid_close && frame < lid_open && (imp.st < 0 || imp.st == 3);
 
         // main RAM
         t->mr_ack = 0; t->mr_rvalid = 0; t->mr_wnext = 0;
@@ -667,6 +707,52 @@ int main(int argc, char** argv)
             if (++pc.k == 4) pc.state = 0;
         }
 
+        // the card's KEY1 start (--fw-boot): SERV's answer on the firmware port (two clk_sys clocks, one clk_bus)
+        if (fw_boot)
+        {
+            if (k1m.st == 0 && t->k1_q) { k1m.st = 1; k1m.cnt = k1_lat + jit(); }
+            else if (k1m.st == 1 && --k1m.cnt <= 0)
+            {
+                u8 c[8];
+                for (u32 k = 0; k < 8; k++) { t->k1_sel = k; t->eval(); c[k] = t->k1_byte; }
+                bool setup = k1c.mode == 0 && c[0] == 0x3C;
+                if (k1c.mode == 0 && c[0] == 0xF0)     // (the boot program's: the ARM7 BIOS's KEY1 table to bank C)
+                    std::copy(b7.begin() + 0x30, b7.begin() + 0x30 + 0x1048, vram.begin() + 0x40000);
+                k1m.ans = k1c.answer(c);
+                if (setup)
+                {   // what SERV reads from VRAM bank C from here on (boot7.s fwboot7, key1.s key1_fw): the level-2 keys
+                    // and the secure area as the card sends it
+                    u32 a9 = rd32(romd, 0x20), dk = 0, ds = 0;
+                    for (u32 i = 0; i < 0x412; i++) dk += rd32(vram, 0x40000 + 4 * i) != k1c.k.kb[i];
+                    for (u32 i = 0; i < 0x200; i++) ds += k1_sa && rd32(vram, 0x42000 + 4 * i) != rd32(romenc, a9 + 4 * i);
+                    fprintf(stderr, "fw-boot: VRAM bank C at the 3C: %u of 1042 key words and %u of 512 secure-area words differ%s\n",
+                            dk, ds, dk || ds ? " (K1 BANKC FAIL)" : " (K1 BANKC PASS)");
+                    if (dk)
+                    {
+                        fprintf(stderr, "  bank C words 0-3 %08X %08X %08X %08X, keys %08X %08X %08X %08X\n", rd32(vram, 0x40000),
+                                rd32(vram, 0x40004), rd32(vram, 0x40008), rd32(vram, 0x4000C), k1c.k.kb[0], k1c.k.kb[1], k1c.k.kb[2], k1c.k.kb[3]);
+                        for (u32 v = 0; v + 4 <= vram.size(); v += 4)
+                            if (rd32(vram, v) == k1c.k.kb[0x100] && rd32(vram, v + 4) == k1c.k.kb[0x101])
+                                fprintf(stderr, "  keys' word 0x100 found in vram at %06X\n", v);
+                        for (u32 v = 0; v + 4 <= mram.size(); v += 4)
+                            if (rd32(mram, v) == k1c.k.kb[0x100] && rd32(mram, v + 4) == k1c.k.kb[0x101])
+                                fprintf(stderr, "  keys' word 0x100 found in main RAM at %06X\n", v);
+                    }
+                }
+                k1m.cmds++;
+                if (!quiet)
+                    fprintf(stderr, "frame %d: card %02X%02X%02X%02X%02X%02X%02X%02X -> %08X\n", frame,
+                            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], k1m.ans);
+                u32 ka = (k1m.ans >> 16 & 0x3FFF) << 2;
+                if (k1_sa && k1m.ans >> 30 == 0 && k1c.mode == 1 && ka >> 12 == k1_sa >> 12)   // (as SERV: bank C's copy into the block)
+                    std::copy(vram.begin() + 0x42000, vram.begin() + 0x42800, romd.begin() + k1_sa);
+                t->rtc_fw_we = 1; t->rtc_fw_d = k1m.ans & 0xFFFF; t->k1_dh = k1m.ans >> 16;
+                k1m.st = 2; k1m.n = 2; k1m.cnt = setup ? k1_setup : 0;
+            }
+            else if (k1m.st == 2 && --k1m.n == 0) { t->rtc_fw_we = 0; k1m.st = 3; }
+            else if (k1m.st == 3 && --k1m.cnt <= 0) k1m.st = 0;     // (SERV's key setup: the next command waits)
+        }
+
         // ---- edge
 #if CPU_FAST
         // clk_cpu = 4/3 clk_sys: in 24 ticks per clk_sys cycle, clk_sys rises
@@ -756,6 +842,23 @@ int main(int argc, char** argv)
             if (t->stat_late) llate = true;
         }
         if (dump_at && cyc == dump_at) { FILE* f = fopen(dump_file.c_str(), "wb"); fwrite(mram.data(), 1, 4 << 20, f); fclose(f); }
+        // the ARM7's writes to the power manager (SPI device 0), a changed value of register 0 only: bit 6 switches the DS off
+        if (t->mon_we && (t->mon_addr & 0xFFFFFFFC) == 0x040001C0)
+        {
+            static u32 pm_cnt = 0; static int pm_reg = -1, pm_last = -1;
+            if (t->mon_be & 3) pm_cnt = t->mon_wdata & 0xFFFF;
+            if (t->mon_be & 4)
+            {
+                int d = (t->mon_wdata >> 16) & 0xFF;
+                if (pm_cnt & 0x0300) pm_reg = -1;
+                else if (pm_reg < 0) pm_reg = d;
+                else
+                {
+                    if (pm_reg == 0 && d != pm_last) { fprintf(stderr, "power manager: frame %d, register 0 = %02x%s\n", frame, d, (d & 0x40) ? ": SWITCHED OFF" : ""); pm_last = d; }
+                    pm_reg = -1;
+                }
+            }
+        }
         if (iomon && t->mon_we && ((t->mon_addr & 0xFFFFEF80) == 0x04000000 || (t->mon_addr & 0xFFFFFFF0) == 0x04000240 || (iomon_all && (t->mon_addr >> 24) == 4)))
             fprintf(stderr, "io f%d vc %u clk %llu: m%u c%u %08x <= %08x be %x\n", frame, (unsigned)t->vcount,
                     (unsigned long long)(cyc - line_cyc), (unsigned)t->mon_master, (unsigned)t->mon_cpu, t->mon_addr,

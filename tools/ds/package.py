@@ -71,9 +71,30 @@ DIAG_SLOT = {'name': 'Diag log', 'id': 11, 'required': False, 'parameters': '0xA
              'extensions': ['ndg'], 'size_maximum': '0x80000', 'address': '0x70000000'}
 
 
+# the cheats (sw/cheats/cheat.h): loaded at the start into free SDRAM, read once by the boot program. The second: not required,
+# bits 25:24 = 2, platform_ids' third
+CHEAT_SLOTS = [{'name': 'Cheat Program', 'id': 15, 'required': True, 'parameters': '0x0A', 'filename': 'nds_cheat.bin',
+                'size_exact': 16384, 'address': '0x60240000'},
+               {'name': 'Cheats', 'id': 16, 'required': False, 'parameters': '0x2000008', 'filename': 'nds.bin',
+                'size_maximum': '0x6000', 'address': '0x60244000'}]
+
+
 def main():
     global CORE
     diag = '--diag' in sys.argv[3:]
+    # --gba-cart: power the Pocket's cartridge slot for Core Setting "Insert Slot 2: Cartridge" (core_top_ds GBA_CART;
+    # openFPGA core.json hardware.cartridge_adapter 0: slot powered, no adapter check; -1 leaves it off). The slot's
+    # voltage follows the cartridge's shape (3.3 V for a GBA cartridge); nds_gba_cart drives nothing a cartridge may
+    # drive until it has found a GBA header (docs/results/gba-slot-20261219)
+    gba_cart = '--gba-cart' in sys.argv[3:]
+    # --gba-restart (a test package): "Load GBA ROM" with data.json parameters bits 7 and 8 (the core unloaded, the
+    # bitstream reloaded, the core started again with the new file) instead of none (the file only noted)
+    gba_restart = '--gba-restart' in sys.argv[3:]
+    # --cheats: for a core built with CHEATS = 1 (docs/results/cheats-20261222): the cheats' program, the Cheat Manager's file
+    # Assets/cheats/common/nds.bin (platform_ids' third, 'cheats') and nds.system, by which the manager knows the DS
+    # --without-cheats: a core built with CHEATS = 1 packaged without them (no program, slot 15 or 16, no 'cheats' platform): the
+    # boot program finds no cheat program in SDRAM and starts the game as with CHEATS = 0. It wins over --cheats
+    cheats = '--cheats' in sys.argv[3:] and '--without-cheats' not in sys.argv[3:]
     desc = next((a.split('=', 1)[1] for a in sys.argv[3:] if a.startswith('--desc=')),
                 'Nintendo DS (NDS_Pocket Phase 2: CPUs, system, 2D; no 3D or sound yet)')
     if diag:
@@ -97,12 +118,12 @@ def main():
         (core / name).write_text(json.dumps(value, indent=2) + '\n')
     write('core.json', {'core': {
         'magic': 'APF_VER_1',
-        'metadata': {'platform_ids': [PLATFORM], 'shortname': 'NintendoDSDiag' if diag else 'NintendoDS',
+        'metadata': {'platform_ids': [PLATFORM, 'gba'] + ['cheats'] * cheats, 'shortname': 'NintendoDSDiag' if diag else 'NintendoDS',
                      'description': desc,
                      'author': 'GuardianSoul', 'url': 'https://github.com/GuardianSoul/openfpga-NintendoDS', 'version': VERSION, 'date_release': '2026-10-23'},
         'framework': {'target_product': 'Analogue Pocket', 'version_required': '1.1',
-                      'sleep_supported': False, 'dock': {'supported': True, 'analog_output': False},
-                      'hardware': {'link_port': False, 'cartridge_adapter': -1}},
+                      'sleep_supported': True, 'dock': {'supported': True, 'analog_output': False},
+                      'hardware': {'link_port': False, 'cartridge_adapter': 0 if gba_cart else -1}},
         'cores': [{'name': 'default', 'id': 0, 'filename': 'bitstream.rbf_r'}]}})
     # Slot order matters: the core writes the log's size into data-table word
     # 9 (slot 4) and finds the others by ID.
@@ -129,20 +150,37 @@ def main():
         # last, so no data-table position above moves: the boot ROM image (core_top_ds BOOT_SRAM), shipped in
         # Assets/nds/GuardianSoul.NintendoDS/ (the core's own folder, so Assets/nds/common stays the user's; parameters bit 1 asks for that folder)
         + [{'name': 'Boot ROM', 'id': 12, 'required': True, 'parameters': '0x0A', 'filename': 'nds_boot.bin',
-            'size_exact': 16384, 'address': '0x10300000'}]}})
+            'size_exact': 49152, 'address': '0x10300000'},
+           # the DS's GBA slot (core_top_ds GBA_SLOT, docs/results/gba-slot-20261219): a .gba file, read through the ROM
+           # cache as the .nds is (deferload, target commands); chosen from the Core Settings menu (bit 0: the menu
+           # entry is this slot's name, above every interact variable), read-only (bit 3), kept for the next launch
+           # (bit 9). Not bit 7: the Pocket then restarts the core without reloading the bitstream, which this core
+           # cannot do (NDSPlay062 #4239: dark until power-off; openfpga-PlayStation's "Load disc" 0x89 froze the same way, 0x09
+           # worked). The DS looks at its GBA slot when it starts, so a .gba picked during a game is in the slot from
+           # the next launch; Core Setting "Insert Slot 2: GBA ROM File" puts it in the slot
+           # Its folder is Assets/gba/common, the GBA cores' (bits 25:24 = 1: platform_ids' second, 'gba')
+           {'name': 'GBA ROM', 'id': 13, 'required': False, 'parameters': '0x1000389' if gba_restart else '0x1000209', 'deferload': True,
+            'extensions': ['gba'], 'size_maximum': '0x2000000', 'address': '0x40000000'},
+           # its save: the firmware opens /Saves/gba/common/<the .gba's name>.sav here, the GBA cores' own file (sw/scpu/cache.c
+           # gba_save), so no file name; not nonvolatile: the core writes it back itself, and only a 128 KiB save the DS changed
+           {'name': 'GBA Save', 'id': 14, 'required': False, 'parameters': '0x1000000', 'deferload': True,
+            'extensions': ['sav'], 'address': '0x60100000'}] + CHEAT_SLOTS * cheats}})
     # slot 0: stacked (256 x 384, two 4:3 screens); slot 1: one screen
     write('video.json', {'video': {'magic': 'APF_VER_1', 'scaler_modes': [
         {'width': 256, 'height': 384, 'aspect_w': 2, 'aspect_h': 3, 'rotation': 0, 'mirror': 0},
         {'width': 256, 'height': 192, 'aspect_w': 4, 'aspect_h': 3, 'rotation': 0, 'mirror': 0},
         # rotated for book-style games (Core Setting "Rotation", docs/screen-orientation.md; the maintainer confirmed
-        # 270 = Left, anticlockwise, and 90 = Right on the Pocket): stacked 2 Left, 3 Right; one screen (top
-        # only or bottom only) 4 Left, 5 Right
+        # 270 = Left, anticlockwise, and 90 = Right on the Pocket): stacked 2 Left (Right: 2 turned over in nds_video);
+        # one screen (top only or bottom only) 4 Left (Right: 4 turned over)
         {'width': 256, 'height': 384, 'aspect_w': 2, 'aspect_h': 3, 'rotation': 270, 'mirror': 0},
-        {'width': 256, 'height': 384, 'aspect_w': 2, 'aspect_h': 3, 'rotation': 90, 'mirror': 0},
+        # (slot 3, the maintainer 2026-12-18: stacked rotated right is slot 2 turned over in nds_video, STK_FLIP) Screen Mode
+        # Focused Screen: 512 x 576, one screen pixel-doubled over or under the other at 256 x 192
+        # (nds_video S21; square pixels, 8:9, docked too)
+        {'width': 512, 'height': 576, 'aspect_w': 8, 'aspect_h': 9, 'rotation': 0, 'mirror': 0},
         {'width': 256, 'height': 192, 'aspect_w': 4, 'aspect_h': 3, 'rotation': 270, 'mirror': 0},
-        # (slot 5, the maintainer 2026-12-14: one screen rotated right is slot 4 turned over in nds_video) Picture in Picture: 512 x 384,
-        # the main screen pixel-doubled and the other at 256 x 192 in a corner (nds_video dbl)
-        {'width': 512, 'height': 384, 'aspect_w': 4, 'aspect_h': 3, 'rotation': 0, 'mirror': 0},
+        # (slot 5, the maintainer 2026-12-14: one screen rotated right is slot 4 turned over in nds_video) Picture in Picture: 512 x 460 (10:9),
+        # the large screen pixel-doubled and the other at 256 x 192 in one of eight places (nds_video cv)
+        {'width': 512, 'height': 460, 'aspect_w': 10, 'aspect_h': 9, 'rotation': 0, 'mirror': 0},
         # Core Setting "Aspect Ratio: Fill Screen" (nds_video): top only or bottom only, unrotated, at the Pocket's
         # own 10:9 and 16:9 docked, as openfpga-PlayStation's Fill modes; stacked and rotated layouts keep their shape
         # (APF takes 8 modes: 7 is free)
@@ -153,14 +191,18 @@ def main():
         # the Pocket's own display modes (main edc35b6c8; this line's base predated it, so its cards showed only CRT):
         # applied by the scaler, no FPGA logic; generic LCD modes first, Backlit colour LCD the DS's own screen type
         'display_modes': [{'id': i} for i in ('0x40', '0x30', '0x20', '0x41', '0x42', '0x10')]}})
-    # the boot ROM slot's file (ID 12, as NDS Plus does): the boot ROM in 8 KiB, then SERV's firmware in 8 KiB (16 KiB,
+    # the boot ROM slot's file (ID 12, as NDS Plus does): the boot ROM in 8 KiB, SERV's firmware in 24 KiB, the save states' program in 16 KiB (48 KiB,
     # size_exact above; sim/pocket_ds/run.py loads the same), so a card never ships a stale one
-    boot, scpu = (ROOT / 'sw/boot/bootrom.bin').read_bytes(), (ROOT / 'sw/scpu/cache.bin').read_bytes()
-    if len(boot) > 8192 or len(scpu) > 8192:
+    boot, scpu, ssp = (ROOT / 'sw/boot/bootrom.bin').read_bytes(), (ROOT / 'sw/scpu/cache.bin').read_bytes(), (ROOT / 'sw/savestate/ss.bin').read_bytes()
+    if len(boot) > 8192 or len(scpu) > 12288 or len(ssp) != 16384:   # (SERV: its 16 KiB window keeps 4 KiB for .bss and the stack)
         sys.exit('boot ROM or SERV firmware too large for nds_boot.bin')
     assets = sd / 'Assets' / PLATFORM / CORE
     assets.mkdir(parents=True, exist_ok=True)
-    (assets / 'nds_boot.bin').write_bytes(boot + bytes(8192 - len(boot)) + scpu + bytes(8192 - len(scpu)))
+    (assets / 'nds_boot.bin').write_bytes(boot.ljust(8192, b'\0') + scpu.ljust(24576, b'\0') + ssp)
+    if cheats:
+        shutil.copyfile(ROOT / 'sw/cheats/nds_cheat.bin', assets / 'nds_cheat.bin')
+        (sd / 'Assets/cheats/common/nds').mkdir(parents=True)
+        shutil.copyfile(ROOT / 'support/cheats/nds.system', sd / 'Assets/cheats/common/nds.system')
     write('input.json', {'input': {'magic': 'APF_VER_1', 'controllers': [
         {'type': 'default', 'mappings': [
             {'id': 0, 'name': 'A', 'key': 'pad_btn_a'},
@@ -197,7 +239,7 @@ def main():
     zpath = out / ('NDSDiag.zip' if diag else 'NDS.zip')
     with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
         for p in sorted(sd.rglob('*')):
-            if p.is_file():
+            if p.is_file() or not any(p.iterdir()):      # (an empty folder too: Assets/cheats/common/nds)
                 z.write(p, p.relative_to(sd))
         z.write(ROOT / 'README.md', 'README.md')
     digest = lambda b: hashlib.sha256(b).hexdigest()

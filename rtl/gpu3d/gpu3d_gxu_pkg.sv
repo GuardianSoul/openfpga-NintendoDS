@@ -25,6 +25,16 @@ package gpu3d_gxu_pkg;
     localparam int B_XSH_LO = 25, B_XSH_W = 3;
     localparam int B_OUT_LO = 28, B_OUT_W = 4;
     localparam int B_DV_LO = 32, B_DV_W = 3;
+    localparam int N_W = 38;
+    localparam int N_XL_LO = 0, N_XL_W = 2;
+    localparam int N_MD_LO = 2, N_MD_W = 2;
+    localparam int N_UH_LO = 4, N_UH_W = 2;
+    localparam int N_PS_LO = 6, N_PS_W = 4;
+    localparam int N_Y_LO = 10, N_Y_W = 17;
+    localparam int N_ACC_LO = 27, N_ACC_W = 3;
+    localparam int N_MB_LO = 30, N_MB_W = 1;
+    localparam int N_XSH_LO = 31, N_XSH_W = 3;
+    localparam int N_OUT_LO = 34, N_OUT_W = 4;
     localparam int IMX_W = 32;   // the operand a B_IMI index selects (gpu3d_gxrom* t_imm)
     localparam int NX_NEXT = 0;
     localparam int NX_JMP = 1;
@@ -60,6 +70,9 @@ package gpu3d_gxu_pkg;
     localparam int C_FRUN = 23;
     localparam int C_PFIT = 24;
     localparam int C_PTF = 25;
+    localparam int C_MFIT = 26;
+    localparam int C_DSC = 27;
+    localparam int C_CLW = 28;
     localparam int X_NOP = 0;
     localparam int X_SETX = 1;
     localparam int X_ADDX = 2;
@@ -160,6 +173,32 @@ package gpu3d_gxu_pkg;
     localparam int SM_SOW = 4;
     localparam int SM_WBL = 5;
     localparam int SM_SOD = 6;
+    localparam int NPS_ZERO = 0;
+    localparam int NPS_VW = 1;
+    localparam int NPS_LA0 = 4;
+    localparam int NPS_LA1 = 5;
+    localparam int NPS_LA2 = 6;
+    localparam int NPS_LA3 = 7;
+    localparam int NPS_LN = 8;
+    localparam int NPS_CS = 9;
+    localparam int NPS_OCM = 10;
+    localparam int NPS_SCT = 12;
+    localparam int NPS_SBL = 13;
+    localparam int NPS_SNX = 14;
+    localparam int NPS_SYB = 15;
+    localparam int NC_R0 = 0;
+    localparam int NC_R12 = 1;
+    localparam int NC_R13 = 2;
+    localparam int NC_R16 = 3;
+    localparam int NC_SEL = 4;
+    localparam int NC_MB0 = 5;
+    localparam int NC_MB1 = 6;
+    localparam int NC_SEND = 7;
+    localparam int NC_OCMZ = 8;
+    localparam int NC_ZDC = 9;
+    localparam int NC_ZDR = 12;
+    localparam int NC_PVF = 14;
+    localparam int NC_SIMP = 16;
     localparam logic [10:0] LU_A_VEC = 11'h020;
     localparam logic [10:0] LU_A_CATTR = 11'h0D3;
     localparam logic [10:0] LU_A_USETAB = 11'h0E1;
@@ -200,6 +239,7 @@ package gpu3d_gxu_pkg;
     localparam logic [10:0] PU_A_NCONS = 11'h0D9;
     localparam logic [10:0] PU_A_LSREUSE = 11'h0E4;
     localparam logic [10:0] PU_A_SLOT = 11'h16B;
+    localparam logic [10:0] CL_A_OCM = 11'h0E7;
     localparam logic [10:0] PU_A_POOL = 11'h0E9;
     localparam logic [10:0] PU_POOL0 = 11'h280;
     localparam logic [10:0] PX_A_POSTEST = 11'h278;
@@ -232,6 +272,14 @@ package gpu3d_gxu_pkg;
     localparam logic [5:0] FF_HVXZ = 6'd20;
     localparam logic [5:0] FF_HVYZ = 6'd21;
     localparam logic [5:0] FF_HVDF = 6'd22;
+    localparam logic [10:0] TV_A_RESET = 11'h130;
+    localparam logic [10:0] TV_A_DPARAM = 11'h170;
+    localparam logic [10:0] TV_A_SUBPR = 11'h171;
+    localparam logic [10:0] TV_A_SUBPC = 11'h172;
+    localparam logic [63:0] TV_HS = 64'h000000BEC2803FFE;
+    function automatic [10:0] tv_h(input [5:0] h);
+        tv_h = {1'b0, h[2], !h[1], h[0], h[5], h[3], h[4], 4'd0};
+    endfunction
     localparam logic [63:0] LU_SAFE = 64'h0000000103FF0001;
     localparam logic [5:0] LU_HNORMAL = 6'd15;
     // command -> handler entry 0..37 (entry 0: NOP and unknown commands; ucode.py HT)
@@ -257,7 +305,10 @@ package gpu3d_gxu_pkg;
             default:               gx_np = 6'd0;
         endcase
     endfunction
+    // the entry's command byte: {multi-parameter, a vertex command (VTX_16 .. VTX_DIFF, handlers 17-22), handler entry}
+    // (bit 6, the vertex kind, decoded at the entry RAM's write: gpu3d_gxeng reads it as ff_isv, off the read's paths)
+    // (from the command byte itself: 23h-28h are handlers 17-22, FF_HV16 .. FF_HVDF)
     function automatic [7:0] gx_ecode(input [7:0] c);
-        gx_ecode = {gx_np(gx_hidx(c)) != 6'd0, 1'b0, gx_hidx(c)};
+        gx_ecode = {gx_np(gx_hidx(c)) != 6'd0, c >= 8'h23 && c <= 8'h28, gx_hidx(c)};
     endfunction
 endpackage

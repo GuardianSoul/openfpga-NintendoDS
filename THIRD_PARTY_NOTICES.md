@@ -87,7 +87,7 @@ by the same author, MIT:
 ### NDS Plus
 
 - **Code:** parts of `rtl/pocket/core_top_ds.sv`, `nds_apf_host.sv` and
-  their neighbours: the screen gap (NDS Plus 57ccbb015), writing the save to
+  their neighbors: the screen gap (NDS Plus 57ccbb015), writing the save to
   the SD card during play (2f3caf89d) and the SRAM timing within the chip's
   rating (d72b2cb90), adapted to this core.
 - **Origin:** [NDS Plus](https://github.com/florianalber/nds-plus), a fork of
@@ -99,19 +99,20 @@ by the same author, MIT:
 
 Everything else in `rtl/` and `sw/` was written for this core, including the
 ARM9 and ARM7 CPUs, memory system, 2D and 3D engines, sound, DMA, timers,
-cartridge, SPI, RTC and WiFi stand-in, the boot program `sw/boot` and the
-shell firmware `sw/scpu`. These files are GPL-3.0-or-later. Files whose SPDX
+cartridge, SPI, RTC and WiFi stand-in, the boot program `sw/boot`, the shell
+firmware `sw/scpu`, the save-state program `sw/savestate` and the cheat program
+`sw/cheats`. These files are GPL-3.0-or-later. Files whose SPDX
 header says MIT (most of `rtl/pocket`, `rtl/mem` and `rtl/probe`) are MIT.
 
 `sw/boot/key1.s` was written from GBATEK's description. It reads the KEY1
 table from the user's own ARM7 BIOS at run time; no BIOS data is included.
 
-## Behaviour reference
+## Behavior reference
 
 The core was designed to behave as the DS does, and was checked against
 [melonDS](https://github.com/melonDS-emu/melonDS) (copyright the melonDS
 team, GPL-3.0-or-later). Many blocks were written to match melonDS's
-behaviour closely. No melonDS source is compiled into the bitstream, but
+behavior closely. No melonDS source is compiled into the bitstream, but
 because of that closeness the core is GPL-3.0-or-later, the same license.
 
 ## Development tools (not in the bitstream)
@@ -128,15 +129,16 @@ because of that closeness the core is GPL-3.0-or-later, the same license.
 
 Used to design and check the core. None of their code is in it.
 
-| Project | Authors | Licence | Used for |
+| Project | Authors | License | Used for |
 |---|---|---|---|
-| A real Nintendo DS and DS Lite | — | — | The ground truth: the test programs in `sw/hwref` measured timing and behaviour on real hardware, run from a SuperCard DSTWO |
+| A real Nintendo DS and DS Lite | — | — | The ground truth: the test programs in `sw/hwref` measured timing and behavior on real hardware, run from a SuperCard DSTWO |
 | [GBATEK](https://problemkaputt.de/gbatek.htm) | Martin Korth | Documentation | DS hardware reference, including KEY1 |
 | [GBA_MiSTer](https://github.com/MiSTer-devel/GBA_MiSTer) | Robert Peip (FPGAzumSpass) and contributors | GPL-2.0 | Its ARM7, 2D, DMA, timer and sound blocks were synthesized for the Pocket's chip to estimate what the DS's blocks of the same kind would cost: the first area budget |
 | [Nitro_DarkSide](https://github.com/MiSTfits-devel/Nitro_DarkSide) | MiSTfits-devel contributors | GPL-3.0 | A MiSTer DS core without 3D. Its published fits (about 41,500 ALMs) showed how much denser a Pocket DS had to be, and shaped the sound engine and memory layout. The OBJ line-buffer idea came from the MiSTer cores |
 | [NDS4MiSTer](https://github.com/SplashDev88/NDS4MiSTer) | SplashDev88 | GPL-3.0 | Nitro_DarkSide with 2D and 3D in software on the MiSTer's ARM processor, which the Pocket lacks; reference only |
-| [openFPGA-GBA](https://github.com/spiritualized1997/openFPGA-GBA) | spiritualized1997 | No licence file | README only: which Pocket features a handheld core supports |
-| [pokeplatinum](https://github.com/pret/pokeplatinum), [pokeheartgold](https://github.com/pret/pokeheartgold) | pret | No licence file | Which hardware features those games use |
+| [openFPGA-GBA](https://github.com/spiritualized1997/openFPGA-GBA) | spiritualized1997 | No license file | README only: which Pocket features a handheld core supports |
+| [gba-core](https://github.com/kewalker/gba-core) | kewalker | GPL-3.0 | The timing it uses to read real GBA cartridges on the Pocket, compared with for `nds_gba_cart.sv` |
+| [pokeplatinum](https://github.com/pret/pokeplatinum), [pokeheartgold](https://github.com/pret/pokeheartgold) | pret | No license file | Which hardware features those games use |
 
 ## Not included
 

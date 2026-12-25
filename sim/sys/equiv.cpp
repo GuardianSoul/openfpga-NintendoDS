@@ -1,6 +1,6 @@
 // Drives sys_equiv (equiv_top.sv) with random register traffic, events and
 // memory acks, and reports every cycle where the two revisions differ.
-//   [EQUIV_NO_DMA=1] Vsys_equiv [--cycles N] [--seed S]
+//   [EQUIV_NO_DMA=1] [EQUIV_DSYS=1] [EQUIV_HOLD=1] Vsys_equiv [--cycles N] [--seed S]
 #include "Vsys_equiv.h"
 #include "verilated.h"
 #include <cstdio>
@@ -19,6 +19,10 @@ int main(int argc, char** argv) {
     // EQUIV_NO_DMA=1: never enable a DMA, for changes that move DMA timing
     // but should leave everything else cycle-identical
     const bool no_dma = getenv("EQUIV_NO_DMA") != nullptr;
+    const bool dsys = getenv("EQUIV_DSYS") != nullptr;
+    // EQUIV_HOLD=1: the clock after a request has none and the same cpu, we, address, lanes and data, as nds_fabric
+    // holds them in S_WAIT (T_IO: S_GO issues io_req, nds_io acks D_SYS a clock later, S_WAIT assigns none of them)
+    const bool hold = getenv("EQUIV_HOLD") != nullptr;
     auto r = [&](unsigned n) { return (unsigned)(rng() % n); };
     // the register map, as byte offsets; 0x100000 is IPCFIFORECV
     static const unsigned regs[] = {
@@ -37,8 +41,12 @@ int main(int argc, char** argv) {
     };
     t->rst = 1; for (int i = 0; i < 4; i++) edge(i); t->rst = 0;
     for (long c = 0; c < cycles; c++) {
+        const bool hc = hold && t->io_req;
+        unsigned h_cpu = t->io_cpu, h_we = t->io_we, h_addr = t->io_addr, h_be = t->io_be, h_w = t->io_wdata;
         t->io_req = r(3) == 0; t->io_cpu = r(2); t->io_we = r(2);
         unsigned a = r(16) ? regs[r(sizeof regs / sizeof *regs)] : (r(0x400) & ~3u);
+        // EQUIV_DSYS=1: only nds_io's D_SYS words, as nds_top sends them (the ARM9's alone for 0x280-0x2BF)
+        if (dsys) do a = regs[r(sizeof regs / sizeof *regs)]; while (t->io_cpu && a >= 0x280 && a < 0x2C0);
         t->io_addr = a >> 2; t->io_be = bes[r(9)];
         unsigned w = (unsigned)rng();
         if (a >= 0xB0 && a < 0xE0 && (a - 0xB0) % 12 == 8) w = (w & 0xFFE00000u) | r(64);   // short DMAs
@@ -50,6 +58,7 @@ int main(int argc, char** argv) {
         if (a >= 0x100 && a < 0x110) t->io_be = bes[r(5)];        // timers: the 16/32-bit writes melonDS takes
         if (a >= 0x290 && a < 0x2A0 && r(3) == 0) w = r(4) ? 0 : 0xFFFFFFFF;                // edge operands
         t->io_wdata = w;
+        if (hc) { t->io_req = 0; t->io_cpu = h_cpu; t->io_we = h_we; t->io_addr = h_addr; t->io_be = h_be; t->io_wdata = h_w; a = h_addr << 2; }
         t->dma_trig9 = r(8) == 0 ? 1u << r(7) : 0; t->dma_stop9 = r(64) == 0 ? 1u << r(7) : 0;
         t->dma_trig7 = r(8) == 0 ? 1u << r(3) : 0;
         if (r(32) == 0) t->dma_gx_low = !t->dma_gx_low;

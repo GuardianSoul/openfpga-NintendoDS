@@ -25,6 +25,13 @@ CFG = {"def": [], "rel": ["-GSLOW=1", "-GA9_SOLO=1", "-GA9_OPT=67101667", "-GA7_
        # c12g: RC12c-gold's card ARM9 (c12b with the 4-way I-cache, core_top_ds A9_IWAYS 4)
        "c12g": ["-GSLOW=1", "-GA9_SOLO=1", "-GA9_OPT=1711268835", "-GA7_DS=1", "-GEVB=1", "-GEVBW=0", "-GEARLYD=1",
                 "-GA9_CORE=1", '-GA9_RF="MLAB"', "-GARM9_WAYS=2", "-GARM9_IWAYS=4", "-GA9_XD=1", "-GA9_XI=1"]}
+CFG["rdp"] = CFG["c12g"] + ["-GBURST=1", "-GRDP=3"]   # c12g with the block bus and arm9_mem RDP
+CFG["blk"] = CFG["c12g"] + ["-GBURST=1", "-GRDP=15"]  # and arm9_core BLK1
+CFG["lsq"] = CFG["c12g"] + ["-GBURST=1", "-GRDP=783"]  # and an LDM's VRAM / palette / OAM words behind each other (arm9_mem RDP bit 2)
+CFG["bb"] = CFG["c12g"] + ["-GBURST=1", "-GRDP=271"]  # and arm9_core BB (a load's base beside the load)
+# the DS pacing (arm9_mem PACE) with the DS's cache sizes
+CFG["pace"] = ["-GSLOW=1", "-GA9_SOLO=1", "-GA9_OPT=1711268835", "-GA7_DS=1", "-GEVB=1", "-GEVBW=0", "-GEARLYD=1", "-GA9_CORE=1",
+               '-GA9_RF="MLAB"', "-GARM9_WAYS=4", "-GARM9_IWAYS=4", "-GA9_XD=0", "-GA9_XI=0", "-GBURST=1", "-GRDP=255"]
 V = W + "/tools/verilator-locked"
 
 
@@ -88,7 +95,9 @@ def run(name):
         return n, ("PASS" if "TEST PASSED" in r.stdout else "FAIL"), \
             [l for l in r.stdout.splitlines() if l.startswith("cycles=")]
     with ThreadPoolExecutor(2) as ex:
-        for n, s, c in ex.map(one, run_tests.tests(B, W + "/local-assets/arm-tests")):
+        ts = run_tests.tests(B, W + "/local-assets/arm-tests")
+        if os.environ.get("ONLY"): ts = [t for t in ts if t[0] in os.environ["ONLY"].split()]     # (a test program changed)
+        for n, s, c in ex.map(one, ts):
             print(f"{s} {n:18s} {' '.join(c)}", flush=True)
 
 

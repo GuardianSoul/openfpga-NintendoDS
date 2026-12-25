@@ -15,10 +15,10 @@ frames=${1:-3}; seeds=${2:-3}
 mkdir -p $B
 SRC="rtl/gpu3d/gpu3d_ram.sv rtl/ds/nds_g3d_store.sv rtl/ds/nds_mr_arb.sv rtl/pocket/nds_psram.sv rtl/mem/psx_pq_psram.sv
      sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_h1_eq.sv sim/ds/tb_g3d_store_bw.sv"
-build() {  # build NAME WBLK LBLK BW_EARLY [DEFINE]
+build() {  # build NAME WBLK LBLK BW_EARLY [DEFINE]   (SBW=1 in the environment: block writes as synchronous bursts, the card's setting; its own OUT)
     [ -x $B/$1/Vtb_g3d_store_bw ] && [ -z "${REBUILD:-}" ] && return 0
     nice -n 10 $V --binary --timing -j 4 -O2 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
-        --top-module tb_g3d_store_bw -GWBLK=$2 -GLBLK=$3 -GBW_EARLY=$4 ${5:+-D$5} --Mdir $B/$1 $SRC > $B/$1.log 2>&1 \
+        --top-module tb_g3d_store_bw -GWBLK=$2 -GLBLK=$3 -GBW_EARLY=$4 -GSBW=$([ $2 = 1 ] && echo ${SBW:-0} || echo 0) ${5:+-D$5} --Mdir $B/$1 $SRC > $B/$1.log 2>&1 \
         || { grep %Error $B/$1.log | head; exit 1; }
 }
 run() {  # run NAME SEED LOG -> the result line

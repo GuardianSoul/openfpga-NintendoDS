@@ -39,15 +39,28 @@ module nds_sdram_bus #(parameter integer N = 6,
     // its request is seen one clk_mem later, its take at once (RC8p4 #2314:
     // m_take[6] / x_rg take_t -> g_rb -0.511 ns); -1: none
     parameter integer RV = -1,
-    // HOT (nds_sdram_mc HOT): bw_hot lets the write chain go before waiting ports, unless the video port (0) waits
-    parameter integer HOT = 0) (
+    // W0 (timing only, same clock; core_top_ds TSP_2D bit 4): port 0's waiting flag m_valid & ~m_take from a register whose
+    // next value is known a clock ahead (m_nx0: that port's next m_valid). #4403: x_vrd take_t -> wait_p -> mc a, -0.043 ns
+    parameter integer W0 = 0,
+    // WX (timing only, same clock; core_top_ds SDB_WX): the same for these ports (a bit each, neither 0 nor RV): their flags from registers whose
+    // next value m_nx tells. With the ports m_hotw can name (1 and 3), what holds a hot chain back is a register for each of them, not
+    // m_valid & ~m_take (#4429: m_take[3], bp_cache req_s -> hot_w -> mc cgo -> mc a, ba, q_*, -0.533 ns, 25 endpoints)
+    parameter integer WX = 0,
+    // HOT (nds_sdram_mc HOT): bw_hot lets the write chain go before waiting ports, unless the video port (0) or one in m_hotw waits
+    parameter integer HOT = 0,
+    // BMAP, AHEAD: nds_sdram_mc's
+    parameter integer BMAP = 0, parameter integer AHEAD = 0,
+    parameter integer RT_LFSR = 0) (          // nds_sdram_mc's
     input  wire [N-1:0]      m_hurry,       // HURRY: the port's client is near its deadline (clk_mem, synchronised)
     input  wire [N-1:0]      m_cut,         // HURRY: ... and a waiting request of it ends a write chain early
     input  wire [N-1:0]      m_first,       // HURRY: a hurried port here goes before the other hurried ports
+    input  wire [N-1:0]      m_hotw,        // HOT: a waiting request of these ports goes before the next chain although bw_hot is set (port 0 always)
     input  wire              clk,           // clk_mem
     input  wire              init,
     output wire              ready,
     input  wire [N-1:0]      m_valid,
+    input  wire              m_nx0,         // W0: port 0's m_valid on the next edge (nds_sdram_xport m_nx)
+    input  wire [N-1:0]      m_nx,          // WX: ... these ports' (nds_sdram_xport's and nds_sdram_bport's m_nx)
     input  wire [N-1:0]      m_we,
     input  wire [N*24-1:0]   m_addr,
     input  wire [N*4-1:0]    m_n,
@@ -71,18 +84,31 @@ module nds_sdram_bus #(parameter integer N = 6,
 );
     // RV: v_q(t+1) = wait(t) and not taken at t: it never runs ahead of m_valid
     // (m_valid falls only on a take, which clears it the same edge as m_take)
-    reg  v_q = 0;
+    reg  v_q = 0, w0_q = 0;
+    reg  [N-1:0] wx_q = 0;
     wire [N-1:0] wait_c = m_valid & ~m_take;
     wire [N-1:0] wait_p;
     genvar wi;
     generate for (wi = 0; wi < N; wi = wi + 1) begin : g_wp
         if (wi == RV) begin : g_r
             assign wait_p[wi] = v_q;
+        end else if (W0 != 0 && wi == 0) begin : g_0
+            assign wait_p[wi] = w0_q;
+        end else if (((WX >> wi) & 1) != 0) begin : g_x
+            assign wait_p[wi] = wx_q[wi];
         end else begin : g_c
             assign wait_p[wi] = wait_c[wi];
         end
     end endgenerate
     wire [N-1:0] hot = HURRY != 0 ? wait_p & (m_hurry | N'(1)) : {N{1'b0}};   // port 0 or a hurried port waits
+    // the ports a hot chain waits for. The card's words (port 1) and the save's reads for the Pocket (port 3) come at the Pocket's pace,
+    // which nothing holds: with only port 0 here, a chain FIFO kept full (WF_HOT, the raster ahead over empty lines) stopped them for longer
+    // than their 64 and 240 words last
+`ifdef SDBUS_HOTW_MUT
+    wire hot_w = wait_p[0];                                     // (mutant: port 0 alone, as before)
+`else
+    wire hot_w = |(wait_p & (m_hotw | N'(1)));
+`endif
     localparam integer IW = $clog2(N);
     // the grant: one port held until the controller has taken its request
     reg g_v = 0;
@@ -103,6 +129,7 @@ module nds_sdram_bus #(parameter integer N = 6,
     // m_addr[g]'s while g_v (checked below); the controller's ACTIVE takes
     // them from here instead of through the port mux
     reg [14:0] g_rb = 0;
+    function automatic [14:0] rbm(input [14:0] w); rbm = BMAP != 0 ? {w[1:0], w[14:13], w[12:2]} : w; endfunction   // {bank, row} of addr[22:8]
     // the granted port's bank/row through a one-hot AND-OR, not the encoded pick's indexed mux: the same port (the
     // lowest-numbered of the first hot tier with one: hot & m_first, then hot, then waiting), one select level less
     // (every chip fit #2393-#2402: hz2_s / hzr_s / v_q / m_take -> pick -> g_rb, -0.01..-0.18 ns at 100 MHz)
@@ -134,7 +161,7 @@ module nds_sdram_bus #(parameter integer N = 6,
         c_be = '0;
         c_data = '0;
         for (integer i = 0; i < N; i = i + 1) begin
-            g_rb_n = g_rb_n | ({15{p_k[i]}} & m_addr[i*24+8 +: 15]);
+            g_rb_n = g_rb_n | ({15{p_k[i]}} & rbm(m_addr[i*24+8 +: 15]));
             pick = pick | ({IW{p_k[i]}} & IW'(i));
             col = col | ({9{g_sel[i]}} & {m_addr[i*24+23], m_addr[i*24 +: 8]});
             c_n = c_n | ({4{g_sel[i]}} & m_n[i*4 +: 4]);
@@ -144,25 +171,31 @@ module nds_sdram_bus #(parameter integer N = 6,
     end
 `ifndef ALTERA_RESERVED_QIS
     always @(posedge clk)
-        if (!g_v && any && g_rb_n !== m_addr[pick*24+8 +: 15])
+        if (!g_v && any && g_rb_n !== rbm(m_addr[pick*24+8 +: 15]))
             $display("nds_sdram_bus: ERROR: one-hot bank/row %h is not the pick's (port %0d) %h", g_rb_n, pick, m_addr[pick*24+8 +: 15]);
 `endif
 `ifndef ALTERA_RESERVED_QIS
     always @(posedge clk)
-        if (g_v && g_rb !== m_addr[g*24+8 +: 15])
+        if (g_v && g_rb !== rbm(m_addr[g*24+8 +: 15]))
             $display("nds_sdram_bus: ERROR: the grant's bank/row copy %h is not port %0d's %h", g_rb, g, m_addr[g*24+8 +: 15]);
 `endif
     wire c_ready, r_valid, r_last;
     wire [31:0] r_data;
     // g_rb's D (the always block below), for the controller's open-row RAM read (OB_M10K)
     wire [14:0] g_rb_d = !c_ready && !g_v && any ? g_rb_n : g_rb;
-    nds_sdram_mc #(.OPEN(OPEN), .OUT_REG(OUT_REG), .OB_M10K(OB_M10K), .HOT(HOT)) mc (.clk, .init, .ready, .bw_hot(bw_hot && !wait_p[0]),
+    nds_sdram_mc #(.OPEN(OPEN), .OUT_REG(OUT_REG), .OB_M10K(OB_M10K), .HOT(HOT), .BMAP(BMAP), .AHEAD(AHEAD), .RT_LFSR(RT_LFSR)) mc (.clk, .init, .ready, .bw_hot(bw_hot && !hot_w),
         .c_valid(g_v && !c_ready), .c_hurry(wait_p[0] || (HURRY != 0 && (wait_p & m_hurry & m_cut) != 0)),
         .c_we, .c_wrap, .c_addr({col[8], g_rb, col[7:0]}), .c_rb(g_rb), .c_rb_nx(g_rb_d[14:13]), .c_n,
         .c_wdata(c_data), .c_be, .c_ready,
         .r_valid, .r_data, .r_last, .bw_valid, .bw_addr, .bw_data, .bw_he, .bw_read, .ref_late,
         .SDRAM_DQ, .SDRAM_A, .SDRAM_BA, .SDRAM_DQML, .SDRAM_DQMH, .SDRAM_nWE, .SDRAM_nRAS, .SDRAM_nCAS,
         .SDRAM_CKE, .SDRAM_CLK);
+`ifndef ALTERA_RESERVED_QIS
+    always @(posedge clk) if (W0 != 0 && w0_q !== wait_c[0]) $error("nds_sdram_bus W0: port 0's waiting flag %b, m_valid & ~m_take is %b", w0_q, wait_c[0]);
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    always @(posedge clk) if (((wx_q ^ wait_c) & N'(WX)) != 0) $error("nds_sdram_bus WX: the waiting flags %b, m_valid & ~m_take is %b", wx_q, wait_c & N'(WX));
+`endif
     // owners of the reads in flight, in order (the controller serves one
     // access at a time, so at most two are outstanding)
     reg [$clog2(N)-1:0] own [0:3];
@@ -188,6 +221,20 @@ module nds_sdram_bus #(parameter integer N = 6,
     always @(posedge clk) begin
         m_take <= 0; w_valid_q <= 0;
         if (RV >= 0) v_q <= !init && wait_c[RV >= 0 ? RV : 0] && !(c_ready && g == RV);
+`ifdef SDBUS_W0_MUT
+        w0_q <= W0 != 0 && m_nx0;                               // (mutant: still waiting in the take's clock)
+`else
+        w0_q <= W0 != 0 && m_nx0 && !(c_ready && g_sel[0]);      // (m_take[0] on the next edge)
+`endif
+`ifdef SDBUS_WXT_MUT
+        wx_q <= N'(WX) & m_nx;                                  // (mutant: still waiting in the take's clock)
+`elsif SDBUS_WXL_MUT
+        wx_q <= N'(WX) & wait_c & ~({N{c_ready}} & g_sel);       // (mutant: a new request seen a clock late)
+`elsif SDBUS_WX3_MUT
+        wx_q <= N'(WX) & m_nx & ~(N'(c_ready) << g & N'('hF7));  // (mutant: port 3 alone still waiting in the take's clock)
+`else
+        wx_q <= N'(WX) & m_nx & ~({N{c_ready}} & g_sel);
+`endif
         if (c_ready) begin
             g_v <= 1'b0; m_take <= g_sel;
             if (!c_we) begin own[own_w] <= g; own_w <= own_w + 1'b1; end
@@ -207,6 +254,7 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, par
     input  wire        clk_sys, clk_mem, reset,     // reset on clk_sys
     // clk_sys: nds_x2b's contract
     input  wire        s_req, s_we, s_quad,
+    input  wire        s_half,          // (with s_quad) half the read's words: 4 for QW 8 (nds_vram VR_HB)
     input  wire        s_hot,           // (TX_HURRY) taken with the request; m_hot is its view, held as m_addr is
     input  wire [23:0] s_addr,
     input  wire [31:0] s_wdata,
@@ -216,6 +264,7 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, par
     output wire [31:0] s_rdata,
     // clk_mem: to the arbiter
     output wire        m_valid,
+    output wire        m_nx,            // m_valid on the next edge (nds_sdram_bus W0, whose flag is then req_t's one sampler: nothing else reads m_valid)
     output wire        m_hot,
     // the request itself: views of the held b_* (see the mem side)
     output wire        m_we,
@@ -230,7 +279,7 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, par
     // sys side: one request held in b_* until the mem side has taken it
     reg req_t = 0, busy = 0, take_seen = 0;
     reg take_t = 0;
-    reg b_we = 0, b_quad = 0, b_hot = 0;
+    reg b_we = 0, b_quad = 0, b_hot = 0, b_half = 0;
     reg [23:0] b_addr = 0;
     reg [31:0] b_wdata = 0;
     reg [3:0] b_be = 0;
@@ -241,7 +290,7 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, par
             if (busy && take_t != take_seen) begin busy <= 0; take_seen <= take_t; end
             if (!busy && s_req && !s_ack) begin
                 busy <= 1; s_ack <= 1; req_t <= !req_t;
-                b_we <= s_we; b_quad <= s_quad; b_addr <= s_addr; b_wdata <= s_wdata; b_be <= s_be; b_hot <= s_hot;
+                b_we <= s_we; b_quad <= s_quad; b_addr <= s_addr; b_wdata <= s_wdata; b_be <= s_be; b_hot <= s_hot; b_half <= s_half;
             end
         end
     end
@@ -263,8 +312,9 @@ module nds_sdram_xport #(parameter integer QW = 4, parameter bit SHARED = 0, par
         if (m_take) take_t <= !take_t;
     end
     assign m_valid = req_s != take_t;
+    assign m_nx = req_t ^ take_t ^ m_take;
     assign m_hot = b_hot;
-    assign m_we = b_we; assign m_addr = b_addr; assign m_n = b_we ? 4'd1 : b_quad ? 4'(QW) : 4'd1;
+    assign m_we = b_we; assign m_addr = b_addr; assign m_n = b_we ? 4'd1 : b_quad ? (b_half ? 4'(QW / 2) : 4'(QW)) : 4'd1;
     assign m_wdata = b_wdata; assign m_be = b_be;
     // read words back to clk_sys
     wire f_valid;
@@ -306,6 +356,7 @@ module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0) 
     output reg  [31:0] r_data = 0,
     // clk_mem
     output wire        m_valid,
+    output wire        m_nx,            // m_valid on the next edge (nds_sdram_bus WX, whose flag is then req_t's one sampler: nothing else reads m_valid)
     // the request itself: views of the held b_* (see the mem side)
     output wire        m_we,
     output wire [23:0] m_addr,
@@ -368,6 +419,7 @@ module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0) 
         if (m_take) take_t <= !take_t;
     end
     assign m_valid = req_s != take_t;
+    assign m_nx = req_t ^ take_t ^ m_take;
     // the client holds c_* from the request until c_ready, after the take
     // (checked above, in simulation: hg-title, kh-plaza, mkds-race clean), so
     // the arbiter reads them directly; b_* remain only for that check

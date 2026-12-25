@@ -26,8 +26,14 @@
 // READ 03h (3 address bytes, then data), FAST READ 0Bh (3 address bytes, one
 // dummy byte, then data; GBATEK, melonDS does not implement it), RDSR 05h,
 // WREN 06h / WRDI 04h (status bit 1), RDID 9Fh (20h 40h 12h, then 0).
-// PW 0Ah answers as melonDS (0 for address bytes, then the written byte) but
-// does not change the image in this version: no command writes the flash.
+// PW 0Ah answers as melonDS (0 for address bytes, then the written byte). With FWR it writes the image, only after a
+// WREN and only in the two user settings pages (the image's last 512 bytes: 0x3FE00, or 0x1FE00 of a 128 KiB one), so
+// a stray write can't damage the firmware; the address stays in its 256-byte page. The bytes go to the image as they
+// come (the chip writes the page when it is released). The release ends the write enable, and the status register then
+// shows busy (bit 0) once: on the chip for some 11 ms, here for one status byte (a release right after the three
+// address bytes counts as a write too). Not built: PP 02h (it only clears
+// bits), the erases, and writes elsewhere (the WiFi settings); the DS's firmware uses PW (ds-rules R404). Without FWR
+// no command writes the flash.
 // Others answer FFh. A data byte is fetched from its word when it is asked for,
 // no queue: fw_req is held until fw_ack and holds busy (a byte's 64+ DS clocks
 // cover the memory port's latency unless the port is badly behind; docs/ds-rules.md);
@@ -46,7 +52,10 @@
 // (ds-rules R119). Reset: k 16.0, o 8 (raw = t * 16 + 8). The product is shifted
 // in over 8 clocks after the control byte, long before its first answer byte
 // (64 DS clocks at least).
-module nds_spi (
+// TCQ: the touch conversion's tc_p is cleared a clock after the control byte, from a flag, and the steps wait for that clock (timing:
+// #4419 the fabric's request -> tc_p -1.014 ns). The answer bytes come at least 64 ticks later, the conversion takes 10 clocks
+// RDZ (nds_io RDZ): io_rdata is 0 but in the clock after a read's request
+module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter bit RDZ = 1'b0) (
     input  logic        clk,
     input  logic        rst,
     input  logic        tick,
@@ -57,12 +66,16 @@ module nds_spi (
     output logic [31:0] io_rdata,
     output logic        irq,
     output logic        pwr_off,
+    output logic [1:0]  bl_off,       // {upper, lower} screen's backlight off (register 0 bits 3, 2): the screen is dark
     // firmware image
     output wire         fw_req,
     output wire  [17:2] fw_addr,
     input  logic        fw_half,    // the firmware image is 128 KiB: mirrored (static from before the core runs)
     input  logic        fw_ack,
     input  logic [31:0] fw_rdata,
+    output wire         fw_we,      // (FWR) the request writes byte fw_wd at fw_be; acked once taken
+    output wire  [7:0]  fw_wd,
+    output wire  [3:0]  fw_be,
     // touchscreen
     input  logic        pen,
     input  logic [7:0]  tx,
@@ -113,7 +126,7 @@ module nds_spi (
     logic [17:0] f_ra;          // next byte address
     // the incrementer in a DSP block (nds_dsp_add): the chip is short of LABs
     logic [18:0] f_ra1;
-    nds_dsp_add #(.W(18)) u_ra1 (.clk, .a(f_ra), .b(18'd1), .s(f_ra1));
+    // (f_ra1: u_ra1 below, with the touch step's sum)
     assign fw_req  = f_wait;
 `ifdef SPI_FOLD_MUT
     assign fw_addr = {1'b0, f_ra[16:2]};                       // (mutant: folded whatever the image's size)
@@ -127,6 +140,16 @@ module nds_spi (
     wire        f_rdc   = f_cmd == 3'd1 || f_cmd == 3'd2;
     wire [17:0] f_na    = {f_ra[9:0], v};
     wire        f_take  = f_wait && fw_ack;
+    // (FWR) a page write's byte: the answer byte is the written one and stays put while busy
+    logic        f_we, f_wip;
+    assign fw_we = FWR && f_we, fw_wd = sd, fw_be = 4'b0001 << f_ra[1:0];
+`ifdef SPI_FWALL_MUT
+    wire        f_set   = 1'b1;                                // (mutant: the whole image writable)
+`elsif SPI_FWHALF_MUT
+    wire        f_set   = &f_ra[17:9];                         // (mutant: a 128 KiB image's own address of the pages refused)
+`else
+    wire        f_set   = &f_ra[16:9] && (f_ra[17] || fw_half);
+`endif
     logic [7:0] f_byte;
     always_comb case (f_ra[1:0])
         2'd0: f_byte = fw_rdata[7:0];
@@ -138,7 +161,8 @@ module nds_spi (
     // ---- power manager
     logic       p_hold, p_rd;
     logic [2:0] p_reg;
-    logic [6:0] p_r0;
+    logic [6:0] p_r0;                 // (reset: sound amplifier and both backlights on, as the DS's firmware leaves it)
+    assign bl_off = ~p_r0[3:2];
     logic       p_r2;
     logic [1:0] p_r3;
     logic [3:0] p_r4;
@@ -163,12 +187,35 @@ module nds_spi (
     wire         tc_go  = go && n_dev == 2'd2 && v[7];
     wire  [13:0] tc_k   = tc_x ? kx : ky;
     wire  [13:0] tc_o   = tc_x ? ox : oy;
+    // (the step's sum in the free half of u_ra1's DSP block, nds_dsp_add2)
+    wire  [14:0] tc_s;
 `ifdef SPI_TC_MUT
-    wire  [14:0] tc_s   = {1'b0, tc_p} + (tc_m[7] ? {1'b0, tc_k} : 15'd0);    // (mutant: the pixel's bits MSB first)
+    wire  [13:0] tc_b   = tc_m[7] ? tc_k : 14'd0;    // (mutant: the pixel's bits MSB first)
 `else
-    wire  [14:0] tc_s   = {1'b0, tc_p} + (tc_m[0] ? {1'b0, tc_k} : 15'd0);
+    wire  [13:0] tc_b   = tc_m[0] ? tc_k : 14'd0;
 `endif
+    wire  [17:0] ra_l;              // (f_ra's low 17 bits in the block, bit 17 and its carry here)
+    nds_dsp_add2 #(.W0(17), .W1(14)) u_ra1 (.a0(f_ra[16:0]), .b0(17'd1), .s0(ra_l), .a1(tc_p), .b1(tc_b), .s1(tc_s));
+    assign f_ra1 = {f_ra[17] && ra_l[17], f_ra[17] ^ ra_l[17], ra_l[16:0]};
     wire  [15:0] tc_sum = {2'b0, tc_p} + {{2{tc_o[13]}}, tc_o};
+    logic        tc_q;              // TCQ: a control byte the clock before
+    always_ff @(posedge clk) tc_q <= !rst && tc_go;
+`ifndef ALTERA_RESERVED_QIS
+    always_ff @(posedge clk) if (!rst && TCQ && go && n_dev == 2'd2 && (tc_m != 9'd1 || tc_q)) $error("nds_spi TCQ: a touch byte during a conversion");
+`endif
+    generate if (TCQ) begin : g_tcq
+        always_ff @(posedge clk) begin
+            if (rst) begin tc_x <= 1'b0; tc_m <= 9'd1; end
+            else if (tc_go) begin tc_x <= v[6:4] == 3'd5; tc_m <= {1'b1, v[6:4] == 3'd5 ? tx : ty}; end
+`ifdef SPI_TCQ_MUT
+            else if (tc_m != 9'd1) tc_m <= {1'b0, tc_m[8:1]};               // (mutant: a step lost in the clear's clock)
+`else
+            else if (tc_m != 9'd1 && !tc_q) tc_m <= {1'b0, tc_m[8:1]};
+`endif
+            if (rst || tc_q) tc_p <= '0;
+            else if (tc_m != 9'd1) tc_p <= tc_s[14:1];
+        end
+    end else begin : g_tc
     always_ff @(posedge clk) begin
         if (rst) begin tc_x <= 1'b0; tc_p <= '0; tc_m <= 9'd1; end
         else if (tc_go) begin
@@ -177,6 +224,7 @@ module nds_spi (
             tc_p <= tc_s[14:1]; tc_m <= {1'b0, tc_m[8:1]};
         end
     end
+    end endgenerate
     wire  [11:0] t_raw = tc_sum[15] ? 12'h000 : tc_sum[14:12] != 3'd0 ? 12'hFFF : tc_sum[11:0];    // channels 5 (X), 1 (Y)
     logic [11:0] t_res;
     always_comb begin
@@ -195,16 +243,21 @@ module nds_spi (
             en <= 1'b0; ie <= 1'b0; hold <= 1'b0; m16 <= 1'b0; busy <= 1'b0;
             dev <= '0; baud <= '0; tmr <= '0; sd <= '0; irq <= 1'b0; pwr_off <= 1'b0;
             io_rdata <= '0;
-            f_wel <= 1'b0; f_wait <= 1'b0;
+            f_wel <= 1'b0; f_wait <= 1'b0; f_we <= 1'b0; f_wip <= 1'b0;
             f_cmd <= '0; f_pos <= '0; f_ra <= '0;
             p_hold <= 1'b0; p_rd <= 1'b0; p_reg <= '0;
-            p_r0 <= '0; p_r2 <= 1'b0; p_r3 <= '0; p_r4 <= '0;
+            p_r0 <= 7'h0D; p_r2 <= 1'b0; p_r3 <= '0; p_r4 <= '0;
             t_pos <= '0; t_ctl <= '0;
         end else begin
             irq <= 1'b0;
             pwr_off <= 1'b0;
             io_rdata <= {8'd0, en && !busy ? sd : 8'd0,
                          en, ie, 2'd0, hold, m16, dev, busy, 5'd0, baud};
+`ifdef SPI_RDZ_MUT
+            if (RDZ && !io_req) io_rdata <= '0;                         // (mutant: a write's answer shows the word too; harmless by the contract)
+`else
+            if (RDZ && !(io_req && !io_we)) io_rdata <= '0;
+`endif
 
             if (wcnt) begin
                 en <= io_wdata[15]; ie <= io_wdata[14]; hold <= io_wdata[11];
@@ -259,9 +312,19 @@ module nds_spi (
                         3'd1, 3'd2:
                             if (f_pos <= 3'd3) begin f_ra <= f_na; sd <= 8'h00; end
                             else if (f_cmd == 3'd2 && f_pos == 3'd4) sd <= 8'h00;
-                            else f_wait <= 1'b1;
-                        3'd3: sd <= {6'd0, f_wel, 1'b0};
-                        3'd4: sd <= f_pos <= 3'd3 ? 8'h00 : v;
+                            else begin f_wait <= 1'b1; f_we <= 1'b0; end
+                        3'd3: begin sd <= {6'd0, f_wel, f_wip}; f_wip <= 1'b0; end
+                        3'd4: begin
+                            sd <= f_pos <= 3'd3 ? 8'h00 : v;
+                            if (FWR) begin
+                                if (f_pos <= 3'd3) f_ra <= f_na;
+`ifdef SPI_WREN_MUT
+                                else if (f_set) begin f_wait <= 1'b1; f_we <= 1'b1; end          // (mutant: without WREN)
+`else
+                                else if (f_set && f_wel) begin f_wait <= 1'b1; f_we <= 1'b1; end
+`endif
+                            end
+                        end
                         3'd5: sd <= f_pos == 3'd1 ? 8'h20 : f_pos == 3'd2 ? 8'h40 :
                                      f_pos == 3'd3 ? 8'h12 : 8'h00;
                         default: begin f_pos <= f_pos; sd <= 8'hFF; end
@@ -271,13 +334,24 @@ module nds_spi (
 
             // firmware flash: the byte asked for
             if (f_take) begin
-                sd <= f_byte; f_ra <= f_ra1[17:0]; f_wait <= 1'b0;
+                f_wait <= 1'b0; f_ra[7:0] <= f_ra1[7:0];
+`ifdef SPI_PAGE_MUT
+                f_ra[17:8] <= f_ra1[17:8];                     // (mutant: a write runs on into the next page)
+`else
+                if (!fw_we) f_ra[17:8] <= f_ra1[17:8];
+`endif
+                if (!fw_we) sd <= f_byte;
             end
 
             // chip select release
             if (rel) case (rdev)
                 2'd0: p_hold <= 1'b0;
-                2'd1: begin f_pos <= '0; f_cmd <= '0; end
+                2'd1: begin
+                    f_pos <= '0; f_cmd <= '0;
+`ifndef SPI_WEL_MUT
+                    if (FWR && f_cmd == 3'd4 && f_pos[2]) begin f_wel <= 1'b0; f_wip <= f_wel; end    // (mutant: the write enable stays)
+`endif
+                end
                 2'd2: t_pos <= '0;
                 default: ;
             endcase

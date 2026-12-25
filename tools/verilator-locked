@@ -1,4 +1,11 @@
 #!/bin/sh
 # Verilator, one build at a time on this machine (AGENTS.md; sim/pocket_ds/run.py takes the same lock). The Makefile's VERILATOR.
 mkdir -p "$HOME/.cache"
+# VL_HELD=1: the caller holds the lock for a batch of small builds, one after the other (flock LOCK env VL_HELD=1 ... --build-only)
+[ -n "${VL_HELD:-}" ] && exec "${TOOLS:-build/tools/oss-cad-suite/bin}/verilator" "$@"
+# VL_UNIT=1: small unit benches only, on a lock of their own, with 20 GB of memory available (coordinator, 2026-12-23 until 04:00, Laptop)
+if [ -n "${VL_UNIT:-}" ]; then
+  exec flock "$HOME/.cache/nds-sim-build-unit.lock" sh -c 'while [ "$(awk "/^MemAvailable/ {print int(\$2 / 1048576)}" /proc/meminfo)" -lt 20 ]; do sleep 5; done; exec "$@"' vl \
+    "${TOOLS:-build/tools/oss-cad-suite/bin}/verilator" "$@" -j 4
+fi
 exec flock "$HOME/.cache/nds-sim-build.lock" "${TOOLS:-build/tools/oss-cad-suite/bin}/verilator" "$@"

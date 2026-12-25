@@ -18,6 +18,10 @@ arm7_boot:
         mov     r10, #0x04000000
         add     r9, r10, #0xF00
         ldr     sp, =0x0380FF00
+        bl      regclr
+        add     r1, r10, #0x400         @ the sound channels' registers too (sound.sv CLEAR_REGS 0)
+        add     r2, r10, #0x500
+        bl      regclr1
         @ (each wait loop in one 16-byte line: the ARM7's boot ROM fetches go through the fabric
         @ (BOOT_SRAM), and a loop across two lines refetches every pass, slowing the ARM9's RAM and
         @ VRAM clear beside it: db4b38a6 moved this loop across a line, first card read 0.55 s later)
@@ -112,6 +116,9 @@ arm7_boot:
         bl      tscal
         strh    r0, [r9, #0x0A]         @ ky
         strh    r1, [r9, #0x0E]         @ oy
+        ldr     r0, [r9, #4]            @ the firmware start-up (boot9.s fwboot9): the clock, then the BIOS
+        tst     r0, #0x200
+        bne     fwboot7
 
         @ ---- registers melonDS sets for the ARM7
         add     r1, r10, #0x300
@@ -160,6 +167,9 @@ arm7_boot:
         mov     lr, #0
         msr     cpsr_c, #0xD3
         ldr     sp, =0x0380FD80
+@ (both CPUs: a program starts at r12, all other registers zero)
+        .global startprog
+startprog:
         mov     lr, r12
         mov     r0, #0
         mov     r1, #0
@@ -175,6 +185,49 @@ arm7_boot:
         mov     r11, #0
         msr     cpsr_f, #0              @ flags clear, as after reset
         bx      r12
+
+@ I/O registers 0, for both CPUs, r10 = 0x04000000: after the DS switched itself off (core_top_ds PWR_RESTART) those
+@ that are read back from a RAM (nds_sys u_regs: DMA, timer control, IE, IME; nds_io mr: KEYCNT, POWCNT, RCNT,
+@ EXMEMCNT) would show the last run's values, which a reset leaves in a RAM, although their logic is reset. Only these: all are 0 after a
+@ reset, others are not (AUXSPICNT 0x8000: the card's slot on, without which no card read starts)
+        .global regclr
+regclr: mov     r0, #0
+        str     r0, [r10, #0x130]       @ KEYCNT (KEYINPUT below it is read only)
+        str     r0, [r10, #0x134]       @ RCNT (ARM7)
+        str     r0, [r10, #0x204]       @ EXMEMCNT
+        str     r0, [r10, #0x208]       @ IME
+        str     r0, [r10, #0x210]       @ IE
+        str     r0, [r10, #0x304]       @ POWCNT1 / POWCNT2
+        add     r1, r10, #0xB0          @ DMA, timers
+        add     r2, r10, #0x110
+        .global regclr1
+regclr1:
+        str     r0, [r1], #4
+        cmp     r1, r2
+        blo     regclr1
+        bx      lr
+
+@ The firmware start-up: the RTC set (the firmware asks for the date when the chip's power-on bit is still set, and
+@ melonDS's firmware crashes on an unset clock), the touch calibration above kept, nothing else: the BIOS and the
+@ firmware set the rest, as at power-on
+fwboot7:
+        ldr     r11, [r12, #0x0C]       @ the game code (header copy)
+        bl      rtcset
+        mov     r0, #0x06000000         @ VRAM bank C (boot9.s fwboot9 maps it here): SERV's KEY1 keys and secure area
+        mov     r1, r11                 @ (key1.s key1_fw; sw/scpu/cache.c card() reads them at SDRAM byte 0x40000)
+        mov     r2, #BUF
+        mov     r3, r0                  @ the BIOS7 KEY1 table, which SERV put there (boot9.s fwboot9)
+        bl      key1_fw
+        mov     r0, #2
+        str     r0, [r9, #4]
+        .balign 16
+1:      ldr     r0, [r9, #4]
+        cmp     r0, #3
+        bne     1b
+        msr     cpsr_c, #0xD3           @ SVC mode, IRQs and FIQs off
+        msr     cpsr_f, #0
+        mov     r0, #0                  @ the ARM7 BIOS's reset vector
+        bx      r0
 
 @ ---------------------------------------------------------------- rtcset
 @ The RTC (0x04000138, nds_rtc) set from the APF's date and time, core

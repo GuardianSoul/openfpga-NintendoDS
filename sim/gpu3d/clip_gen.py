@@ -46,4 +46,35 @@ def field(kind):
         C(0x41)
     return body
 for k in ('geo', 'clip2', 'clipR', 'clipL'): trace(f'{k}{N}', field(k))
+
+
+def edge(C):
+    """vertices exactly on the planes (the inside end of a cut edge at num == den: gxasm CLIPQ's SGQE), and box tests
+    with corners far outside several planes (more new vertices than the pool has groups: SGQO)"""
+    import random
+    r = random.Random(7)
+    C(0x30, 0x7FFF | (0x2108 << 16)); C(0x31, 0x2108); C(0x32, 0x1FF << 20); C(0x33, 0x7FFF)
+    on = (-F1, F1, F1 // 2, 0, 1234, -777)
+    far = (-3 * F1, 2 * F1, F1 + 1, -F1 - 1, 5000, -7000)
+    for i in range(N):
+        n = 3 + (i & 1)
+        C(0x29, 1 | (3 << 6) | (31 << 16) | ((i & 63) << 24)); C(0x40, n - 3)
+        C(0x21, 0x1FF << 20)
+        for k in range(n):
+            C(0x20, r.getrandbits(15)); C(0x22, r.getrandbits(32))
+            p = on if (k + i) % 3 else far
+            x, y, z = r.choice(p), r.choice(p), r.choice(on[:4] if i & 4 else (0, 500, -500))
+            C(0x23, (x & 0xFFFF) | ((y & 0xFFFF) << 16)); C(0x23, z & 0xFFFF)
+        C(0x41)
+        if i % 2:
+            C(0x11)
+            # a shear and a scale, so a face's corners leave by several planes
+            # (and w from all three coordinates: corners behind the eye)
+            for v in [r.randrange(-3 * F1, 3 * F1) for _ in range(16)]: C(0x18, v)
+            o = [r.randrange(-F1, F1) for _ in range(3)]; d = [r.randrange(F1, 7 * F1) for _ in range(3)]
+            C(0x70, (o[0] & 0xFFFF) | ((o[1] & 0xFFFF) << 16)); C(0x70, (o[2] & 0xFFFF) | (d[0] << 16)); C(0x70, d[1] | (d[2] << 16))
+            C(0x12, 1)
+
+
+trace(f'edge{N}', edge)
 print('traces', N)

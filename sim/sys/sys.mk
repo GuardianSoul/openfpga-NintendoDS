@@ -3,7 +3,7 @@
 #   make test-sys                       all blocks, seed 1
 #   make test-sys SYS_ARGS='--seed 7 --only dma --scale 4'
 SYS_BUILD  := build/sys
-SYS_RTL    := rtl/ds/nds_dsp_add.sv rtl/sys/sys_ram.sv rtl/sys/sys_irq.sv rtl/sys/sys_timers.sv rtl/sys/sys_ipc.sv \
+SYS_RTL    := rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv rtl/sys/sys_ram.sv rtl/sys/sys_irq.sv rtl/sys/sys_timers.sv rtl/sys/sys_ipc.sv \
               rtl/sys/sys_math.sv rtl/sys/sys_dma.sv rtl/sys/nds_sys.sv
 SYS_TB     := $(SYS_BUILD)/obj/Vnds_sys
 SYS_ARGS   ?=

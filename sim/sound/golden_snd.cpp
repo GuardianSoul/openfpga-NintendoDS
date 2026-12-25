@@ -22,6 +22,7 @@ Golden::Golden(std::function<uint32_t(uint32_t)> rd, std::function<void(uint32_t
     p->nds.Write32 = wr;
     p->spu = new SPU(p->nds, AudioBitDepth::_16Bit, AudioInterpolation::None, 32768.0);
     p->spu->Reset();
+    p->spu->SetApplyBias(false);    // the core does not put SOUNDBIAS out (sound.sv mob)
     p->spu->SetPowerCnt(1);
 }
 

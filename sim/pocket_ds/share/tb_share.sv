@@ -4,8 +4,10 @@
 // read's words with a random lag, before or after c_ready. Every word carries its request's address, so a
 // word reaching the wrong client or out of order is caught; while B is idle the port must see A's signals
 // exactly (same clock). +seed=N
+// BLOW 1 (core_top_ds SAVE_LOW): a random b_low; A begins no request under it, and none that the port has seen is withdrawn
 `timescale 1ns/1ps
-module tb_share;
+module tb_share #(parameter bit BLOW = 0);
+    logic b_low = 0, cv_q = 0; integer held = 0;
     logic clk = 0, reset = 1;
     always #5 clk = !clk;
     logic a_valid = 0, a_write = 0, a_quad = 0, b_valid = 0;
@@ -18,8 +20,8 @@ module tb_share;
     wire [3:0] c_be;
     logic c_ready = 0, r_valid = 0;
     logic [31:0] r_data = 0;
-    nds_bport_share dut (.clk, .reset, .a_valid, .a_write, .a_quad, .a_addr, .a_wdata, .a_be, .a_ready, .a_rvalid,
-        .b_valid, .b_addr, .b_ready, .b_rvalid, .c_valid, .c_write, .c_quad, .c_addr, .c_wdata, .c_be, .c_ready, .r_valid);
+    nds_bport_share #(.BLOW(BLOW)) dut (.b_low, .clk, .reset, .a_valid, .a_write, .a_quad, .a_addr, .a_wdata, .a_be, .a_ready, .a_rvalid,
+        .b_valid, .b_addr, .b_ready, .b_rvalid, .c_valid, .c_write, .c_quad, .c_addr, .c_wdata, .c_be, .c_ready, .r_valid, .b_own());
     integer errors = 0, a_reqs = 0, b_reqs = 0, a_words = 0, b_words = 0, shared = 0;
     task automatic err(input string m); errors++; if (errors < 10) $display("ERROR %0t %s", $time, m); endtask
     // the port model: latch a request when idle (as nds_sdram_bport), c_ready after 2-8 clocks; read words
@@ -58,9 +60,15 @@ module tb_share;
         if (a_valid && a_ready) a_reqs++;
         if (b_valid && b_ready) b_reqs++;
         // while B neither requests nor owns the port, the port is A's, the same clock
-        if (!b_valid && !dut.own_b && (c_valid !== a_valid || c_addr !== a_addr || c_write !== a_write || c_quad !== a_quad
+        if (!(BLOW && b_low) && !b_valid && !dut.own_b && (c_valid !== a_valid || c_addr !== a_addr || c_write !== a_write || c_quad !== a_quad
             || a_ready !== c_ready || a_rvalid !== r_valid)) err("the port is not A's while B is idle");
         if (b_valid && a_valid) shared++;
+        // a request the port has seen stays until its c_ready; under b_low A begins none
+        cv_q <= c_valid && !c_ready;
+        if (cv_q && !c_valid) err("a request was withdrawn");
+        if (BLOW && b_low && !cv_q && c_valid && c_addr == a_addr && !dut.own_b) err("A began a request under b_low");
+        if (BLOW && b_low && a_valid && !c_valid) held++;
+        b_low <= BLOW && (b_low ? $urandom % 24 != 0 : $urandom % 40 == 0);
     end
     initial begin
         int seed;
@@ -89,6 +97,7 @@ module tb_share;
         if (a_valid || b_valid) err("a request was never served");
         repeat (100) @(posedge clk);
         if (ea.size() || eb.size()) err($sformatf("words never came: A %0d, B %0d", ea.size(), eb.size()));
+        if (BLOW && held == 0) err("b_low never held A");
         $display("share: A %0d requests %0d words, B %0d requests %0d words, %0d clocks both waiting, %0d errors",
                  a_reqs, a_words, b_reqs, b_words, shared, errors);
         if (errors == 0 && b_reqs > 0 && a_reqs > 0) $display("PASS"); else $display("FAIL");

@@ -59,6 +59,37 @@
 #define UENT(x) gpu3d_geom__DOT__u_front__DOT__g_ent__DOT__u_ent__DOT__##x
 #endif
 using namespace melonDS;
+#include "../../sw/savestate/gxwords.h"      // (the save states' program's own rules)
+
+// The DS takes SWAP_BUFFERS' parameter for the commands after it: the list a swap ends is sorted as the swap before it said (bit 0,
+// manual sort; R209, cap3d `shadow` v1 against v3). melonDS sorts with the swap's own: here it gets the old bit for its sort.
+// --swsold: melonDS as it is (the engine's image with GX_SWS_OLD). The counts say how many lists the rule orders differently
+static bool g_swsold = false;
+static u64 g_sws_change = 0, g_sws_order = 0;
+static void ds_vblank(GPU3D* g)
+{
+    static u32 prev = 0;
+    const u32 now = g->FlushAttributes;
+    if (!g->FlushRequest) { g->VBlank(); return; }
+    if (!g_swsold) g->FlushAttributes = (now & ~1u) | (prev & 1);
+    g->VBlank();
+    g->FlushAttributes = now;
+    if (g->FlushRequest) return;                // (not taken: the engine off)
+    if ((now ^ prev) & 1)
+    {
+        g_sws_change++;
+        std::vector<Polygon*> v[2];
+        for (int m = 0; m < 2; m++)
+        {
+            v[m].assign(g->RenderPolygonRAM.begin(), g->RenderPolygonRAM.begin() + g->RenderNumPolygons);
+            std::sort(v[m].begin(), v[m].end());                                            // (by index: one array)
+            auto mid = std::stable_partition(v[m].begin(), v[m].end(), [](Polygon* p) { return !p->Translucent; });
+            std::stable_sort(v[m].begin(), m ? mid : v[m].end(), [](Polygon* a, Polygon* b) { return a->SortKey < b->SortKey; });
+        }
+        g_sws_order += v[0] != v[1];
+    }
+    prev = now;
+}
 
 namespace
 {
@@ -69,6 +100,7 @@ int g_prof_from = 0, g_prof_to = 1 << 30, g_cur_frame = 0;
 bool g_fstat = false;
 FILE* g_podump = nullptr;         // --podump FILE: every polygon record (header, beats) and sort output in order, no cycles
 u64 g_async_reads = 0;          // trace R records served (run_trace)
+int g_postall = 0, g_popct = 0;  // --postall N P (Rtl::cycle)
 bool g_pofin = false;           // --pofin: the store refuses a background header through its step 2, takes it at step 3 (Rtl::cycle)
 
 u64 g_div_hist[100][128];
@@ -97,6 +129,11 @@ const u8 kNumParams[256] = {
 struct Entry { u8 cmd; u32 param; };
 
 // ------------------------------------------------------------------ RTL
+#ifdef GEOM_LFU                          // gpu3d_gxeng LFU: gpu3d_gxfin's branch
+#define FU_BUSY_ gpu3d_geom__DOT__u_eng__DOT__g_fin__DOT__fu_busy
+#else
+#define FU_BUSY_ gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__fu_busy
+#endif
 struct Rtl
 {
     std::unique_ptr<Vgpu3d_geom> m;
@@ -115,6 +152,7 @@ struct Rtl
     std::vector<Entry> fed;
     u64 n_exec = 0, bad_hd = 0, n_pop = 0, dbg_from = ~0ull, dbg_to = 0;
 
+    ~Rtl() { m->final(); }             // (the RTL's own counts, printed at the end)
     Rtl()
     {
         m = std::make_unique<Vgpu3d_geom>();
@@ -127,16 +165,29 @@ struct Rtl
     // --poready P: the store refuses a record (po_ready low) P% of the clocks, as the system's store does while
     // its memory is busy
     int po_busy = 0;
+    int po_stall = 0, po_pct = 0, po_hold = 0;
+    u32 hseed = 11;
     u32 pseed = 7;
+    u64 last_po = 0;                     // the clock of the last polygon's header
     void cycle()
     {
         m->tick = cyc & 1;
         if (po_busy) { pseed = pseed * 1103515245u + 12345u; m->po_ready = (int)((pseed >> 16) % 100) >= po_busy; }
+        // --postall N P: after P% of the headers taken the store refuses every record for N to 2N clocks (its list build, a full queue)
+        if (po_hold) { po_hold--; m->po_ready = 0; }
+        else if (po_stall && !po_busy) m->po_ready = 1;
         // --pofin: in the finish unit's background header phase 1 (FU_BG), the store refuses through step 2 and takes at
         // step 3: a record still held at step 2 is taken between the two (gxfu's fin at step 3, GXFU_BG_FIN_MUT)
         if (g_pofin)
         {
             auto* r = m->rootp;
+#ifdef GEOM_LFU                          // (gpu3d_gxfin: its header's four clocks)
+            if (r->gpu3d_geom__DOT__u_eng__DOT__g_fin__DOT__u_fu__DOT__ph)
+            {
+                u32 st = r->gpu3d_geom__DOT__u_eng__DOT__g_fin__DOT__u_fu__DOT__rs;
+                m->po_ready = st == 3;
+            }
+#else
             if (r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__p1 && r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__hdr &&
                 r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__u_fu__DOT__bgm)
             {
@@ -144,10 +195,16 @@ struct Rtl
                 if (st <= 2) m->po_ready = 0;
                 else if (st == 3) m->po_ready = 1;
             }
+#endif
         }
         m->clk = 0; m->clk_2x = 0;
         m->eval();
         // outputs valid in this cycle (transfers happen at the edge)
+        if (po_stall && m->po_valid && m->po_ready && m->po_type == 0)
+        {
+            hseed = hseed * 1103515245u + 12345u;
+            if ((int)((hseed >> 16) % 100) < po_pct) po_hold = po_stall + (int)((hseed >> 8) % (u32)po_stall);
+        }
         if (m->po_valid && m->po_ready)
         {
             if (g_podump)
@@ -158,6 +215,7 @@ struct Rtl
             }
             if (m->po_type == 0)
             {
+                last_po = cyc;
                 cur = m->po_index;
                 Rec& r = recs[cur];
                 r.v.clear();
@@ -194,6 +252,7 @@ struct Rtl
             // --luprof (engine31 step 2): the lighting unit's clocks a NORMAL by kind: S_DLY, S_NT, S_LT (compute),
             // S_FIN's drain, its writes, its write waits (the engine writes in M), its held writes (an unconfirmed
             // speculative start); per busy interval, with the enabled lights
+#ifdef GEOM_LUPROF   // (the states of gpu3d_gxlight: a build with LU2X 0)
             if (g_luprof)
             {
                 auto* lr = r;
@@ -222,6 +281,7 @@ struct Rtl
                     if (t < 400) g_lu_hist[t]++;
                 }
             }
+#endif
             // --clog FILE (engine31 study): one u32 a clock: upc[10:0], idle 11, pop 12, the popped entry's handler
             // index [18:13], a parameter collect 19, fu_busy 20, we_m 21, rf_we 22, div_busy 23, v_opo 24,
             // po beat out 25, lu_busy 26, TC1 lane step 27, pu_done 28, scalar MAC op 29, fu_rd 30, po held 31
@@ -233,7 +293,7 @@ struct Rtl
                 u32 w = (pc & 0x7FF) | ((u32)(m->dbg_idle != 0) << 11) | ((u32)pp << 12) |
                         ((pp ? (u32)((r->UENT(rdata) >> 32) & 63) : 0u) << 13) |
                         ((u32)(pp && r->gpu3d_geom__DOT__u_eng__DOT__mp && !r->gpu3d_geom__DOT__u_eng__DOT__mp_last) << 19) |
-                        ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__g_fu__DOT__fu_busy != 0) << 20) |
+                        ((u32)(r->FU_BUSY_ != 0) << 20) |
                         ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__we_m != 0) << 21) |
                         ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__rf_we != 0) << 22) |
                         ((u32)(r->gpu3d_geom__DOT__u_eng__DOT__div_busy != 0) << 23) |
@@ -525,11 +585,12 @@ void prof_report()
 }
 int g_fail_shown = 0;
 u64 g_wide_colors = 0;
+u64 g_wpast = 0;                     // drawn vertices outside their 24-bit W: a W of 4096.0 and more (melonDS cuts it; gpu3d_gxfin takes |x|, |y|, |z| <= W)
 
 bool compare_frame(Golden& gd, Rtl& rtl, int frame, bool verbose)
 {
     GPU3D& g = *gd.g;
-    int n = g.RenderNumPolygons;
+    int n = g.RenderNumPolygons, wp = 0;
     bool ok = true;
     auto fail = [&](const char* what, int pos, long a, long b) {
         ok = false;
@@ -570,6 +631,7 @@ bool compare_frame(Golden& gd, Rtl& rtl, int frame, bool verbose)
         {
             const Vertex* v = p->Vertices[j];
             const u32* b = r.v[j].data();
+            for (int k = 0; k < 3; k++) if (std::abs((s64)v->Position[k]) > v->Position[3]) { wp++; break; }
             char what[64];
             auto chk = [&](const char* f, long a, long bv) { if (a != bv) { snprintf(what, sizeof what, "v%u %s", j, f); fail(what, i, a, bv); } };
             chk("x", v->FinalPosition[0], bits(b, 0, 9));
@@ -595,7 +657,8 @@ bool compare_frame(Golden& gd, Rtl& rtl, int frame, bool verbose)
             printf("  %2d melonDS key %05X attr %08X tp %08X | RTL idx %d key %05X attr %08X tp %08X\n", i, p->SortKey, p->Attr, p->TexParam,
                    ri, r ? ((bits(r->h, 97, 8) << 8) | bits(r->h, 89, 8)) : 0, r ? r->h[0] : 0, r ? r->h[1] : 0);
         }
-    if (verbose || !ok) printf("frame %d: %d polygons %s\n", frame, n, ok ? "ok" : "DIFFER");
+    g_wpast += wp;
+    if (verbose || !ok) printf("frame %d: %d polygons %s%s\n", frame, n, ok ? "ok" : "DIFFER", wp ? " (a vertex with W past 24 bits)" : "");
     return ok;
 }
 
@@ -620,6 +683,32 @@ struct Trace
 
 // test results, read as a game does: wait for GXSTAT bit 0, then the registers
 u64 g_tests = 0;
+// POS_RESULT / VEC_RESULT against melonDS's; they stay until the next test, so they are read again at each frame's end (g_test_seen)
+int g_test_seen = 0;
+bool g_swords = false;                   // --swords: the words a save state reads, at each frame's end (and VIEWPORT's behind each)
+u64 g_nvpw = 0;
+u64 g_polycyc = 0;                      // clocks from each frame's start to its last polygon's header, all frames
+bool test_results(Golden& gd, Rtl& rtl, u8 cmd, u64 at)
+{
+    GPU3D& g = *gd.g;
+    bool ok = true;
+    if (cmd == 0x71)
+        for (int k = 0; k < 4; k++)
+        {
+            u32 v = rtl.read(0x04000620 + 4 * k);
+            if (v != (u32)g.PosTestResult[k])
+            { ok = false; fprintf(stderr, "entry %llu: POS_TEST[%d] melonDS %08X RTL %08X\n", (unsigned long long)at, k, g.PosTestResult[k], v); }
+        }
+    if (cmd == 0x72)
+    {
+        u32 a = rtl.read(0x04000630), b = rtl.read(0x04000634);
+        u32 ea = (u16)g.VecTestResult[0] | ((u32)(u16)g.VecTestResult[1] << 16), eb = (u16)g.VecTestResult[2];
+        if (a != ea || (b & 0xFFFF) != eb)
+        { ok = false; fprintf(stderr, "entry %llu: VEC_TEST melonDS %08X %04X RTL %08X %04X\n", (unsigned long long)at, ea, eb, a, b & 0xFFFF); }
+    }
+    return ok;
+}
+
 bool check_tests(Golden& gd, Rtl& rtl, u8 cmd, u64 at)
 {
     GPU3D& g = *gd.g;
@@ -640,27 +729,80 @@ bool check_tests(Golden& gd, Rtl& rtl, u8 cmd, u64 at)
         ok = false;
         fprintf(stderr, "entry %llu: BOX_TEST melonDS %u RTL %u\n", (unsigned long long)at, (g.GXStat >> 1) & 1, (st >> 1) & 1);
     }
-    if (cmd == 0x71)
-        for (int k = 0; k < 4; k++)
-        {
-            u32 v = rtl.read(0x04000620 + 4 * k);
-            if (v != (u32)g.PosTestResult[k])
-            { ok = false; fprintf(stderr, "entry %llu: POS_TEST[%d] melonDS %08X RTL %08X\n", (unsigned long long)at, k, g.PosTestResult[k], v); }
-        }
-    if (cmd == 0x72)
+    if (!test_results(gd, rtl, cmd, at)) ok = false;
+    g_test_seen |= cmd == 0x71 ? 1 : cmd == 0x72 ? 2 : 0;
+    return ok;
+}
+
+// a word of the register file, as a save state's program reads it
+u32 ss_word(Rtl& rtl, u32 a)
+{
+    u32 s = (a - 0x278 + 25) & 0x7FF;
+    rtl.m->ss_gxpage = s >> 4; u32 v = rtl.read(0x04000640 + 4 * (s & 15)); rtl.m->ss_gxpage = 0;
+    return v;
+}
+
+// the VIEWPORT a load would send for the words the last one left, by the program's own rule
+bool check_viewport(Rtl& rtl, u32 param, u64 at)
+{
+    if (!rtl.wait_idle()) { fprintf(stderr, "entry %llu: not idle\n", (unsigned long long)at); return false; }
+    u32 w[4];
+    for (int k = 0; k < 4; k++) w[k] = ss_word(rtl, 0x167 + k);
+    u32 v = gxw_viewport(w);
+    g_nvpw++;
+    if (v == param) return true;
+    fprintf(stderr, "entry %llu: save state VIEWPORT %08X, a load's %08X (words %X %X %X %X)\n", (unsigned long long)at, param, v, w[0], w[1], w[2], w[3]);
+    return false;
+}
+
+// the materials and lights a save state takes from the register file, read as sw/savestate/ss9.c reads and replays them
+bool check_lights(Golden& gd, Rtl& rtl, int frame)
+{
+    GPU3D& g = *gd.g;
+    bool ok = true;
+    auto rf = [&](u32 a) { return ss_word(rtl, a); };
+    auto c5 = [&](u32 a, u32 sh) { u32 v = 0; for (int k = 0; k < 3; k++) v |= (rf(a + k) >> sh & 31) << (5 * k); return v; };
+    auto col = [](const u8* p) { return (u32)(p[0] & 31) | (p[1] & 31) << 5 | (p[2] & 31) << 10; };
+    auto cmp = [&](const char* n, int k, u32 v, u32 e) { if (v != e) { ok = false; fprintf(stderr, "frame %d: save state %s %d melonDS %08X RTL %08X\n", frame, n, k, e, v); } };
+    for (u32 l = 0; l < 4; l++)
     {
-        u32 a = rtl.read(0x04000630), b = rtl.read(0x04000634);
-        u32 ea = (u16)g.VecTestResult[0] | ((u32)(u16)g.VecTestResult[1] << 16), eb = (u16)g.VecTestResult[2];
-        if (a != ea || (b & 0xFFFF) != eb)
-        { ok = false; fprintf(stderr, "entry %llu: VEC_TEST melonDS %08X %04X RTL %08X %04X\n", (unsigned long long)at, ea, eb, a, b & 0xFFFF); }
+        for (u32 c = 0; c < 3; c++) cmp("light direction", 4 * l + c, rf(0x100 + 16 * l + c), (u32)(s32)g.LightDirection[l][c]);
+        u32 w = rf(0x104 + 16 * l);
+        cmp("light color", l, w >> 31 ? w & 0x7FFF : c5(0x104 + 16 * l, 0), col(g.LightColor[l]));
     }
+    u32 d = rf(0x158), s = rf(0x15E);
+    cmp("DIF_AMB", 0, d >> 31 ? d & 0x7FFF7FFF : c5(0x158, 0) | c5(0x15B, 9) << 16, col(g.MatDiffuse) | col(g.MatAmbient) << 16);
+    cmp("SPE_EMI", 0, s >> 31 ? s & 0x7FFFFFFF : c5(0x15E, 0) | (rf(0x0E1) & 1) << 15 | c5(0x161, 0) << 16, col(g.MatSpecular) | (u32)g.UseShininessTable << 15 | col(g.MatEmission) << 16);
+    return ok;
+}
+
+// every other word a load replays (sw/savestate/ss9.c gx_replay): the current matrices, the stacks with their pointer, the modes, attributes,
+// the last swap's parameter and the shininess table
+bool check_state(Golden& gd, Rtl& rtl, int frame)
+{
+    GPU3D& g = *gd.g;
+    bool ok = true; int n = 0;
+    auto cmp = [&](const char* t, u32 k, u32 a, u32 e) { u32 v = ss_word(rtl, a); if (v == e) return; ok = false;
+        if (n++ < 12) fprintf(stderr, "frame %d: save state word %03X, %s %u melonDS %08X RTL %08X\n", frame, a, t, k, e, v); };
+    auto mat = [&](const char* t, u32 a, const s32* m) { for (u32 k = 0; k < 16; k++) cmp(t, k, a + k, (u32)m[k]); };
+    mat("projection matrix", 0x000, g.ProjMatrix); mat("position matrix", 0x010, g.PosMatrix);
+    mat("vector matrix", 0x020, g.VecMatrix); mat("texture matrix", 0x030, g.TexMatrix);
+    mat("projection stack", 0x0B0, g.ProjMatrixStack); mat("texture stack", 0x0C0, g.TexMatrixStack);
+    for (u32 i = 0; i < 31; i++) { mat("position stack", 0x400 + 16 * i, g.PosMatrixStack[i]); mat("vector stack", 0x600 + 16 * i, g.VecMatrixStack[i]); }
+    u32 sp = ss_word(rtl, 0x0D7) & 31, md = ss_word(rtl, 0x0D0) & 3;
+    if (sp != (u32)(g.PosMatrixStackPointer & 31)) { ok = false; fprintf(stderr, "frame %d: save state stack pointer melonDS %d RTL %u\n", frame, g.PosMatrixStackPointer, sp); }
+    if (md != g.MatrixMode) { ok = false; fprintf(stderr, "frame %d: save state matrix mode melonDS %u RTL %u\n", frame, g.MatrixMode, md); }
+    cmp("POLYGON_ATTR", 0, 0x0D2, g.PolygonAttr); cmp("TEXIMAGE_PARAM", 0, 0x0D4, g.TexParam); cmp("PLTT_BASE", 0, 0x0D6, g.TexPalette);
+    cmp("SWAP_BUFFERS", 0, 0x0DD, g.FlushAttributes);
+    for (u32 i = 0; i < 128; i++) cmp("SHININESS", i, 0x180 + i, g.ShininessTable[i]);
     return ok;
 }
 
 bool check_matrices(Golden& gd, Rtl& rtl, int frame)
 {
     GPU3D& g = *gd.g;
-    bool ok = true;
+    bool ok = !g_swords || check_lights(gd, rtl, frame);
+    if (g_swords && !check_state(gd, rtl, frame)) ok = false;
     for (int k = 0; k < 16; k++)
     {
         u32 v = rtl.read(0x04000640 + 4 * k);
@@ -750,7 +892,7 @@ int run_rwlog(const char* path)
             u32 v = rtl.read(0x04000400 + a);
             // a GXSTAT read the game saw not busy: poll as it does until bit 27 clears
             if ((a & 0x3FC) == 0x200 && !(d & (1u << 27)))
-                for (int t = 0; (v & (1u << 27)) && t < 2000000; t++) v = rtl.read(0x04000400 + a);
+                for (int t = 0; (v & (1u << 27)) && t < 200000; t++) v = rtl.read(0x04000400 + a);
             if (g_rwall) printf("R %llu %03X %08X cyc %llu\n", (unsigned long long)n, a, v, (unsigned long long)rtl.cyc);
             if (v != d && (a & 0x3FC) != 0x200 && bad++ < 40 && !g_rwall)
                 printf("line %llu: read %03X system %08X bench %08X\n", (unsigned long long)n, a, d, v);
@@ -771,7 +913,7 @@ int run_trace(const char* path, int max_frames, bool verbose)
     Rtl rtl;
     rtl.dbg_from = g_from; rtl.dbg_to = g_to;
     rtl.gap = g_gap; rtl.gseed = g_gseed; rtl.packed = g_packed;
-    rtl.po_busy = g_pobusy;
+    rtl.po_busy = g_pobusy; rtl.po_stall = g_postall; rtl.po_pct = g_popct;
     int frames = 0, bad = 0;
     u64 entries = 0;
     while (t.i < t.d.size())
@@ -787,9 +929,11 @@ int run_trace(const char* path, int max_frames, bool verbose)
             entries++;
             if (e.cmd >= 0x70 && e.cmd <= 0x72 && gd.g->ExecParamCount == 0)
                 if (!check_tests(gd, rtl, e.cmd, entries)) bad++;
+            if (g_swords && e.cmd == 0x60 && gd.g->ExecParamCount == 0)
+                if (!check_viewport(rtl, e.param, entries)) bad++;
             // --mread N: the clip and vector matrices read back (CLIPMTX_RESULT, VECMTX_RESULT) after every Nth
             // complete command, once the engine is idle, as a game reads them mid-frame
-            if (g_mread && entries % g_mread == 0 && gd.g->ExecParamCount == 0)
+            if (g_mread && entries % g_mread == 0 && gd.g->ExecParamCount == 0 && e.cmd != 0x50)   // (SWAP_BUFFERS holds a read until VBlank)
             {
                 // --mpoll: poll GXSTAT bit 27 as a game does (the DS timing model's busy), not the engine's idle: entries
                 // the model executed can still wait in the engine's queue (on chip, in the gather or in the SDRAM spill),
@@ -797,8 +941,8 @@ int run_trace(const char* path, int max_frames, bool verbose)
                 if (g_mpoll)
                 {
                     u32 st = 0; int t = 0;
-                    for (; ((st = rtl.read(0x04000600)) >> 27) & 1 && t < 2000000; t++) {}
-                    if (t >= 2000000) { fprintf(stderr, "entry %llu: GXSTAT stays busy\n", (unsigned long long)entries); return 2; }
+                    for (; ((st = rtl.read(0x04000600)) >> 27) & 1 && t < 200000; t++) {}
+                    if (t >= 200000) { dbg(rtl, "busy"); fprintf(stderr, "GXSTAT %08X idle %d front gxstat %08X\n", st, (int)rtl.m->dbg_idle, (u32)rtl.m->rootp->gpu3d_geom__DOT__gxstat); fprintf(stderr, "entry %llu: GXSTAT stays busy\n", (unsigned long long)entries); return 2; }
                 }
                 else if (!rtl.wait_idle()) { fprintf(stderr, "entry %llu: RTL not idle\n", (unsigned long long)entries); return 2; }
                 if (!check_matrices(gd, rtl, frames)) { bad++; if (bad < 20) fprintf(stderr, "  (entry %llu, cmd %02X)\n", (unsigned long long)entries, e.cmd); }
@@ -867,16 +1011,23 @@ int run_trace(const char* path, int max_frames, bool verbose)
                 }
             }
             if (!rtl.wait_idle()) { fprintf(stderr, "frame %d: RTL not idle\n", frames); return 2; }
+            if ((g_test_seen & 1) && !test_results(gd, rtl, 0x71, entries)) bad++;
+            if ((g_test_seen & 2) && !test_results(gd, rtl, 0x72, entries)) bad++;
             if (rtl.m->dbg_npoly != gd.g->NumPolygons || rtl.m->dbg_nvert != gd.g->NumVertices)
             {
                 bad++;
                 fprintf(stderr, "frame %d: counts melonDS %u/%u RTL %u/%u\n", frames, gd.g->NumPolygons,
                         gd.g->NumVertices, rtl.m->dbg_npoly, rtl.m->dbg_nvert);
             }
-            if (g_counts) printf("counts %d %u %u\n", frames, (unsigned)rtl.m->dbg_npoly, (unsigned)rtl.m->dbg_nvert);
+            if (g_counts)
+            {
+                printf("counts %d %u %u ram_count %u %u ovf %d\n", frames, (unsigned)rtl.m->dbg_npoly, (unsigned)rtl.m->dbg_nvert,
+                       (unsigned)rtl.m->dbg_ncp, (unsigned)rtl.m->dbg_ncv, (int)rtl.ovf);
+                rtl.ovf = false;
+            }
             gd.g->FlushRequest = 1;
             gd.g->FlushAttributes = fattr;
-            gd.g->VBlank();
+            ds_vblank(gd.g);
             rtl.swapped = false;
             rtl.order.assign(2048, -1);
             rtl.m->vblank = 1;
@@ -896,6 +1047,10 @@ int run_trace(const char* path, int max_frames, bool verbose)
             if (!compare_frame(gd, rtl, frames, verbose)) bad++;
             if (!check_matrices(gd, rtl, frames)) bad++;
             {
+                // from a frame's start to its last polygon's header (dsunits' `last`: without the swap's sort)
+                static u64 fstart = 0;
+                if (rtl.last_po > fstart) g_polycyc += rtl.last_po - fstart;
+                fstart = rtl.cyc;
                 // engine clocks for this flush's entries (the replay runs flat out)
                 // against the time the game gave it: video frames since the last flush
                 static u64 last = 0;
@@ -932,6 +1087,14 @@ int run_trace(const char* path, int max_frames, bool verbose)
             g_async_reads++;
             if (verbose) printf("R %08X = %08X at cycle %llu\n", a, v, (unsigned long long)rtl.cyc);
         }
+        else if (k == 'W')
+        {
+            // a directed trace's register write (DISP_1DOT_DEPTH), once the engine is idle (melonDS has executed every entry)
+            u32 a = t.get<u32>(), v = t.get<u32>();
+            if (!rtl.wait_idle()) { fprintf(stderr, "entry %llu: RTL not idle\n", (unsigned long long)entries); return 2; }
+            gd.g->Write32(a, v);
+            rtl.write(a, v);
+        }
         else if (k == 'V')
         {
             t.get<u32>();
@@ -943,9 +1106,12 @@ int run_trace(const char* path, int max_frames, bool verbose)
     }
     if (rtl.eq_bad) { bad++; printf("EQ: %llu cycles where the reference front disagrees\n", (unsigned long long)rtl.eq_bad); }
     if (g_async_reads) printf("%llu directed reads served\n", (unsigned long long)g_async_reads);
-    printf("%s: %d frames, %llu entries, %llu test results, %d differ; RTL %llu cycles, model waited %llu, writes waited %llu\n",
+    if (g_swords) printf("save state: the words of %llu VIEWPORTs read back\n", (unsigned long long)g_nvpw);
+    if (g_sws_change) printf("swap bit 0: %llu lists after a swap with the other bit, %llu of them in another order for it\n",
+                             (unsigned long long)g_sws_change, (unsigned long long)g_sws_order);
+    printf("%s: %d frames, %llu entries, %llu test results, %d differ; RTL %llu cycles, model waited %llu, writes waited %llu, to the last polygon %llu\n",
            path, frames, (unsigned long long)entries, (unsigned long long)g_tests, bad, (unsigned long long)rtl.cyc,
-           (unsigned long long)rtl.stall_cycles, (unsigned long long)rtl.wait_cycles);
+           (unsigned long long)rtl.stall_cycles, (unsigned long long)rtl.wait_cycles, (unsigned long long)g_polycyc);
     if (!futil.empty())
     {
         std::vector<double> u = futil;
@@ -1188,8 +1354,10 @@ int run_synth(int nframes, u32 seed, bool verbose)
     {
         gen.w.clear();
         gen.frame();
+        size_t wi = 0;
         for (auto [a, v] : gen.w)
         {
+            wi++;
             rtl.write(a, v);
             gd.g->Write32(a, v);
             writes++;
@@ -1202,13 +1370,15 @@ int run_synth(int nframes, u32 seed, bool verbose)
                 // CurCommand: the packed word shifted to its current command's byte (gxfront a2's pointer form)
                 const unsigned pk_p = rr->gpu3d_geom__DOT__u_front__DOT__pk_p;
                 const u32 pk_cur = pk_p >= 4 ? 0u : (u32)rr->gpu3d_geom__DOT__u_front__DOT__pk_w >> (8 * pk_p);
+                // the parameter words it already has: pk_pc, or with SRCH1 pk_c, the next one's number from 1 (the one not in use keeps its reset value)
+                const unsigned pk_pc = rr->gpu3d_geom__DOT__u_front__DOT__pk_pc + rr->gpu3d_geom__DOT__u_front__DOT__pk_c - 1u;
                 if (rr->gpu3d_geom__DOT__u_front__DOT__pk_nc != gd.g->NumCommands ||
                     (gd.g->NumCommands && (pk_cur != gd.g->CurCommand ||
-                                           rr->gpu3d_geom__DOT__u_front__DOT__pk_pc != gd.g->ParamCount)))
+                                           pk_pc != gd.g->ParamCount)))
                 {
                     printf("write %llu (%08X = %08X): packer melonDS %u %08X %u RTL %u %08X %u\n", (unsigned long long)writes, a, v,
                            gd.g->NumCommands, gd.g->CurCommand, gd.g->ParamCount, rr->gpu3d_geom__DOT__u_front__DOT__pk_nc,
-                           pk_cur, rr->gpu3d_geom__DOT__u_front__DOT__pk_pc);
+                           pk_cur, pk_pc);
                     return 2;
                 }
             }
@@ -1246,6 +1416,22 @@ int run_synth(int nframes, u32 seed, bool verbose)
                 {
                     printf("write %llu (%08X = %08X) cmd %02X: diverged (polys melonDS %u RTL %u) at cycle %llu\n", (unsigned long long)writes,
                            a, v, c, gd.g->NumPolygons, rtl.m->dbg_npoly, (unsigned long long)rtl.cyc);
+                    printf("  last writes:");             // (command port writes as CC:value)
+                    for (size_t n = 0, at = wi - 1; n < 48; n++)
+                        if (at + n >= 47 && at + n - 47 < gen.w.size())
+                        {
+                            auto [wa, wv] = gen.w[at + n - 47];
+                            if (wa == 0x04000400) printf(" FIFO:%08X", wv); else printf(" %02X:%08X", (wa & 0x1FC) >> 2, wv);
+                        }
+                    printf("\n  RTL PARAM:");
+                    for (int k = 0; k < 16; k++) printf(" %08X", RF(0x80 + k));
+                    printf("\n  melonDS params:");
+                    for (int k = 0; k < 16; k++) printf(" %08X", gd.g->ExecParams[k]);
+                    printf("\n  RTL POS:");
+                    for (int k = 0; k < 16; k++) printf(" %08X", RF(0x10 + k));
+                    printf("\n  melonDS PosMatrix:");
+                    for (int k = 0; k < 16; k++) printf(" %08X", gd.g->PosMatrix[k]);
+                    printf("\n");
                     u32 wrp = rr->gpu3d_geom__DOT__u_front__DOT__wr;
                     for (int k = 6; k >= 1; k--) {
                         u64 e = rr->UENT(mem)[(wrp - k) & 511];
@@ -1292,7 +1478,7 @@ int run_synth(int nframes, u32 seed, bool verbose)
         if (govf != rtl.ovf) { bad++; fprintf(stderr, "synth frame %d: overflow melonDS %d RTL %d\n", f, govf, rtl.ovf); }
         gd.g->DispCnt &= ~(1u << 13);
         rtl.ovf = false;
-        gd.g->VBlank();
+        ds_vblank(gd.g);
         rtl.swapped = false;
         rtl.order.assign(2048, -1);
         rtl.m->vblank = 1;
@@ -1308,6 +1494,8 @@ int run_synth(int nframes, u32 seed, bool verbose)
         rtl.recs.clear();
     }
     if (rtl.eq_bad) { bad++; printf("EQ: %llu cycles where the reference front disagrees\n", (unsigned long long)rtl.eq_bad); }
+    if (g_sws_change) printf("swap bit 0: %llu lists after a swap with the other bit, %llu of them in another order for it\n",
+                             (unsigned long long)g_sws_change, (unsigned long long)g_sws_order);
     printf("synth seed %u: %d frames, %llu writes, %llu test results, %d differ (%llu vertex colours beyond 9 bits)\n", seed, nframes,
            (unsigned long long)writes, (unsigned long long)g_tests, bad, (unsigned long long)g_wide_colors);
     return bad ? 2 : 0;
@@ -1361,13 +1549,14 @@ int run_dstime(const char* path, int max_frames)
             if (frames > 0)
                 printf("dstime flush %d frame %u: DS %llu system cycles = %llu clocks\n", frames, fframe,
                        (unsigned long long)(t - t0), 2 * (unsigned long long)(t - t0));
-            gd.g->VBlank();
+            ds_vblank(gd.g);
             step();
             t0 = t;
             frames++;
             if (max_frames && frames >= max_frames) break;
         }
         else if (k == 'R') tr.get<u32>();     // (a directed trace's read: no effect on the DS's time here)
+        else if (k == 'W') { tr.get<u32>(); tr.get<u32>(); }
         else if (k == 'V')
         {
             tr.get<u32>(); tr.i += 9;
@@ -1412,7 +1601,7 @@ int run_timing(int nframes, u32 seed)
         t++;
         gd.nds->ARM9Timestamp = t << gd.nds->ARM9ClockShift;
         gd.g->Run();
-        if (vb) gd.g->VBlank();
+        if (vb) ds_vblank(gd.g);
     };
     for (int f = 0; f < nframes; f++)
     {
@@ -1576,7 +1765,7 @@ int run_gxcost()
         }
     };
     auto writes = [&](const L& l) { int n = 0; for (size_t i = 0; i < l.size(); i++) { int k = np[l[i]]; n += k ? k : 1; i += k; } return n; };
-    auto busy = [&]() { return (r->gpu3d_geom__DOT__gxstat >> 27) & 1; };
+    auto busy = [&]() { return (rtl.m->dbg_gxstat >> 27) & 1; };       // (as a program reads it: with BSYE the engine's too)
     auto idle = [&]() { for (int g = 0; g < 4000000 && busy(); g++) sys(false, 0, 0, false); };
     auto drain = [&](const T& t, int n) -> u64 {
         emit(S0); emit(t.setup); idle();
@@ -1720,6 +1909,62 @@ int run_swapmany(int n)
     return ok ? 0 : 1;
 }
 
+// --swapbusy: GXSTAT's busy bit around the VBlank that takes a swap, as a program polls it.
+// 1. A list of n triangles, SWAP_BUFFERS, the VBlank: busy ends when the DS timing model's does (at most 3 clocks later), whatever n:
+//    on the DS the time is the same with 0 to 2,000 triangles (gxtime swap_poly, R205). Golden Sun's title shows a frame twice, on
+//    the wrong screen, when it is still set in the VBlank handler. Mutant GXGEOM_SWQ_MUT.
+// 2. The same with a second list right behind the VBlank: when busy ends the engine has done that list (RAM_COUNT, I18), though its
+//    sort of the first came before it. Mutant GXGEOM_SWQ2_MUT.
+// 3. As 1, the VBlank as soon as the model has run the SWAP: what the engine still owes of the list does not show either.
+int run_swapbusy()
+{
+    int bad = 0;
+    long first = -1;
+    for (int c = 0; c < 3; c++)
+    for (int n : {0, 1, 500, 2000})
+    {
+        const bool two = c == 1, late = c == 2;
+        Rtl rtl;
+        auto* r = rtl.m->rootp;
+        auto tris = [&](int k) {
+            rtl.entry(Entry{0x40, 0});
+            for (int i = 0; i < k; i++)
+            {
+                const u32 y = (u32)((i % 97) * 32 + 64);
+                rtl.entry(Entry{0x24, (u32)(0x000 | y << 10)}); rtl.entry(Entry{0x24, (u32)(0x040 | y << 10)}); rtl.entry(Entry{0x24, (u32)(0x040 | (y + 40) << 10)});
+            }
+        };
+        rtl.entry(Entry{0x10, 0}); rtl.entry(Entry{0x15, 0}); rtl.entry(Entry{0x10, 2}); rtl.entry(Entry{0x15, 0});
+        rtl.entry(Entry{0x60, 0xBFFF0000u}); rtl.entry(Entry{0x29, 0x001F00C0u});
+        tris(n);
+        if (!late && !rtl.wait_idle()) { printf("swapbusy %d: not idle\n", n); return 2; }
+        const u32 got = rtl.m->dbg_npoly;
+        rtl.entry(Entry{0x50, 0});
+        for (int w = 0; !rtl.m->dbg_flush && w < 4000000; w++) rtl.cycle();
+        if (!late) rtl.wait_idle();
+        const bool behind = !rtl.m->dbg_idle;
+        rtl.swapped = false;
+        rtl.m->vblank = 1; rtl.cycle(); rtl.m->vblank = 0;
+        long model = -1, seen = -1, sorted = -1;
+        const int n2 = 7;
+        if (two) { rtl.entry(Entry{0x29, 0x001F00C0u}); tris(n2); }
+        for (long t = 1; t < 400000 && (model < 0 || seen < 0 || sorted < 0); t++)
+        {
+            if (sorted < 0 && rtl.swapped) sorted = t;
+            if (model < 0 && !((r->gpu3d_geom__DOT__gxstat >> 27) & 1)) model = t;
+            if (seen < 0 && !((rtl.m->dbg_gxstat >> 27) & 1)) { seen = t; if (two && (!rtl.m->dbg_idle || rtl.m->dbg_npoly != (u32)n2)) bad++, printf("  counts %u after busy, not %d\n", rtl.m->dbg_npoly, n2); }
+            rtl.cycle();
+        }
+        bool ok = (late || got == (u32)n) && model > 0 && seen > 0 && sorted > 0;
+        if (!two) { if (first < 0) first = seen; ok = ok && seen <= model + 3 && std::labs(seen - first) <= 3; }
+        printf("swapbusy %4d triangles (%u stored)%s: from the VBlank the model's busy ends at %ld, GXSTAT's at %ld, the sort at %ld clocks: %s\n", n, got,
+               two ? ", a list behind it" : late ? behind ? ", the engine behind" : ", no wait" : "", model, seen, sorted, ok ? "ok" : "WRONG");
+        bad += !ok;
+    }
+    printf("swapbusy: %s\n", bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -1767,14 +2012,18 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[a], "--rwall")) g_rwall = true;
         else if (!strcmp(argv[a], "--rwprobe") && a + 2 < argc) { g_rwp_from = atoll(argv[++a]); g_rwp_to = atoll(argv[++a]); }
         else if (!strcmp(argv[a], "--poready") && a + 1 < argc) g_pobusy = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--postall") && a + 2 < argc) { g_postall = atoi(argv[++a]); g_popct = atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--pofin")) g_pofin = true;
         else if (!strcmp(argv[a], "--mread") && a + 1 < argc) g_mread = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--mpoll")) g_mpoll = true;
+        else if (!strcmp(argv[a], "--swapbusy")) return run_swapbusy();
         else if (!strcmp(argv[a], "--lockframe") && a + 1 < argc) { g_lock = true; g_lockframe = atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--synth") && a + 1 < argc) synth = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--seed") && a + 1 < argc) seed = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--timing") && a + 1 < argc) g_timing = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--swords")) g_swords = true;
         else if (!strcmp(argv[a], "--gxcost")) return run_gxcost();
+        else if (!strcmp(argv[a], "--swsold")) g_swsold = true;
         else if (!strcmp(argv[a], "--swaprace")) return run_swaprace();
         else if (!strcmp(argv[a], "--swapmany") && a + 1 < argc) return run_swapmany(atoi(argv[++a]));
         else if (!strcmp(argv[a], "--wild")) g_wild = true;

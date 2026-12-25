@@ -5,7 +5,7 @@
 #   make dsdev-mutate                            planted faults (sim/ds_dev/mutate.sh)
 #   make synth-yosys-dsdev                       Yosys cell estimate per module
 DSDEV_BUILD  := build/ds_dev
-DSDEV_RTL    := rtl/ds/nds_dsp_add.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv
+DSDEV_RTL    := rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv rtl/ds/nds_spi.sv rtl/ds/nds_rtc.sv
 DSDEV_TB     := $(DSDEV_BUILD)/obj/Vtb_ds_dev
 DSDEV_FW     ?= $(HOME)/Git/NDS_Pocket/roms/firmware.bin
 DSDEV_ARGS   ?=

@@ -26,6 +26,10 @@ module gpu2d_obj
     // (its port is free until the drawing scan) and queues only the blocks it misses: an OBJ's tile row serves 8 lines,
     // so most of a line's row blocks are cached from the line before (burnout-race: 87K of 129K OBJ prefetches)
     parameter bit OPFT = 0,
+    // OMQ (#4421: o_k -> the parameter's factor -> multiplier -> adder -> o_ry -1.557 ns, o_rx -1.034, 45 endpoints): an affine OBJ's
+    // setup multiplies the parameter as it leaves the OAM and registers the product, where it registered the parameter and multiplied
+    // and added in the next clock. The sums are the same on the same clocks
+    parameter bit OMQ = 0,
     parameter int AMF = 0            // gpu2d_bg AMF, for OBJ-view writes and the texel cache
 ) (
     input  logic        clk,
@@ -321,7 +325,13 @@ module gpu2d_obj
     logic           c_scrub_v;
     gpu2d_cgen #(.SW(CSW)) u_cgen (.clk, .clear(cclear), .sel(1'b0), .idle(os == O_IDLE), .gen(c_gen), .gen_o(), .scrub(c_scrub),
         .scrub_q(c_scrub_q), .scrub_v(c_scrub_v));
-    gpu2d_cache #(.ER(ER), .IDXW(TEX_IDXW), .HASH(OHASH), .HALF(1)) u_tc (.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .lvol(2'b00), .inv_v(w_inv), .inv_blk(w_blk), .scrub(c_scrub[TEX_IDXW-1:0]),
+    // VLO 13 (aa-grind 2026-12-19): every block in this cache is {SP_OBJ, engine, 0, 13 bits} (t_ablk, pf_in; fills from
+    // requesters 3 and 6 carry those), so the tag keeps the engine bit and bits 12:IDXW; invalidation is by index alone
+`ifdef G2D_OVLO_MUT
+    gpu2d_cache #(.ER(ER), .IDXW(TEX_IDXW), .HASH(OHASH), .HALF(1), .VLO(12)) u_tc (   // (mutant: bit 12 dropped)
+`else
+    gpu2d_cache #(.ER(ER), .IDXW(TEX_IDXW), .HASH(OHASH), .HALF(1), .VLO(13)) u_tc (
+`endif.clk, .idle(os == O_IDLE), .gen(c_gen), .gen_o({c_gen, c_gen}), .lgen(c_gen), .lvol(2'b00), .inv_v(w_inv), .inv_blk(w_blk), .scrub(c_scrub[TEX_IDXW-1:0]),
         .scrub_q(c_scrub_q[TEX_IDXW-1:0]), .scrub_v(c_scrub_v), .hold(stall), .a_blk(t_ablk), .a_word(t_aword), .a_half(t_aword_h),
         .q(t_q), .hit(t_hit), .cur_blk(t_cur), .cur_word(t_curw),
         .fill_we(fill_we[0]), .fill_blk(fill_fblk), .fill_beat, .fill_first, .fill_last, .fill_data);
@@ -512,19 +522,14 @@ module gpu2d_obj
         e_aword = ea1[4:3];
     end
     // OBJ palette: halfword 0x100 of the engine's 512 (melonDS Palette[0x200 / 0x600])
-    logic [8:0] pal_a_q;
-    logic       olb_e_q;      // the held line-buffer read's engine bit
     logic [7:0] palidx;
     assign palidx = o_bpp8 ? ci : {o_pal, ci[3:0]};
     always_comb begin
-        pal_raddr = stall ? pal_a_q : {j_eng, 1'b1, palidx[7:1]};
-        // a stall holds the line-buffer read of P2's own pixel: P2 took p1.x on the clock that read was issued
-        // (or holds it, stalled), so p2.x is its x and only the engine bit needs a copy (after a reset nothing stalls)
-`ifdef G2D_OLBH_MUT
-        olb_raddr = stall ? {olb_e_q, p1.x} : {j_eng, p1.x};
-`else
-        olb_raddr = stall ? {olb_e_q, p2.x} : {j_eng, p1.x};
-`endif
+        // the palette and line-buffer reads are held over a stall by the RAM blocks (gpu2d_ram_as on stat_stall in
+        // gpu2d): the address of the last clock the pipeline advanced, as the held copies here gave (P2 took p1.x on
+        // the clock its line-buffer read was issued; aa-grind 2026-12-19)
+        pal_raddr = {j_eng, 1'b1, palidx[7:1]};
+        olb_raddr = {j_eng, p1.x};
     end
 
     // ---------------------------------------------------------------- P2: DrawSpritePixel
@@ -549,18 +554,38 @@ module gpu2d_obj
     assign olb_we    = os == O_CLR || (p2.v && !stall);
     assign olb_waddr = os == O_CLR ? {j_eng, clr_x} : {j_eng, p2.x};
     // (O_CLR, without MOSAIC: the window and opaque bits only, as the BG side's clear: gpu2d.sv)
-    assign olb_wdata = os == O_CLR ? {2'b00, MOSAIC ? 27'd0 : nw[26:0]} : nw;
+    // (with MOSAIC, the priority and mosaic bits too: 23:0 are read only under the opaque bit)
+`ifdef G2D_OLBC_MUT
+    assign olb_wdata = os == O_CLR ? {2'b00, nw[26:0]} : nw;
+`else
+    assign olb_wdata = os == O_CLR ? {2'b00, MOSAIC ? {3'd0, nw[23:0]} : nw[26:0]} : nw;
+`endif
 
     // ---------------------------------------------------------------- affine multiply
     logic signed [15:0] m_b, mb_q;   // parameter read last clock (OAM -> multiplier was the critical path)
     always_ff @(posedge clk) mb_q <= oam_rdata[63:48];
     logic signed [8:0]  m_a;
     logic signed [24:0] m_p;
-    always_comb begin
-        m_b = mb_q;
-        m_a = (o_k == 3'd2 || o_k == 3'd4) ? o_dx : o_dy;
-        m_p = m_a * m_b;
-    end
+    logic signed [24:0] mp_q;        // OMQ: the product of the parameter on the OAM's output, a register instead of mb_q
+    generate if (OMQ) begin : g_omq
+        always_comb begin
+            m_b = $signed(oam_rdata[63:48]);
+            m_a = (o_k == 3'd1 || o_k == 3'd3) ? o_dx : o_dy;
+            m_p = mp_q;
+        end
+        always_ff @(posedge clk) mp_q <= m_a * m_b;
+`ifndef ALTERA_RESERVED_QIS
+        always_ff @(posedge clk) if (!rst && os == O_AFF && o_k >= 3'd2 && o_k <= 3'd5 && m_p !== $signed(mb_q) * ((o_k == 3'd2 || o_k == 3'd4) ? o_dx : o_dy))
+            $error("gpu2d_obj OMQ: k %0d, product %h", o_k, m_p);
+`endif
+    end else begin : g_mq
+        always_comb begin
+            m_b = mb_q;
+            m_a = (o_k == 3'd2 || o_k == 3'd4) ? o_dx : o_dy;
+            m_p = m_a * m_b;
+        end
+        assign mp_q = '0;
+    end endgenerate
 
     // ---------------------------------------------------------------- sequencing
     logic [4:0] o_dx_g;   // affine group
@@ -581,8 +606,16 @@ module gpu2d_obj
     assign busy = os != O_IDLE;
     logic pipe_empty;
     assign pipe_empty = !p1.v && !p2.v;
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    logic j_eng_d;   // the held addresses' engine bit is j_eng (aa-grind 2026-12-19): j_eng holds over every stall
     always_ff @(posedge clk) begin
-        pal_a_q <= pal_raddr; olb_e_q <= olb_raddr[8];
+        j_eng_d <= j_eng;
+        if (!rst && stall && j_eng != j_eng_d) $error("%m: j_eng moved under a stall");
+    end
+    // synthesis translate_on
+`endif
+    always_ff @(posedge clk) begin
         done <= 1'b0;
         if (rst) begin
             os <= O_IDLE; p1.v <= 1'b0; p2.v <= 1'b0;
@@ -662,8 +695,16 @@ module gpu2d_obj
                         o_ext <= !e_win && a0[11:10] != 2'd3 && a0[13] && st.dispcnt[31];
                         o_xflip <= !e_type[0] && a1[12];
                         o_prio <= a2[11:10];
-                        o_mos <= a0[12] && !e_win;
-                        o_pal <= (a0[13] && !st.dispcnt[31]) ? 4'd0 : a2[15:12];
+                        // (aa-grind 2026-12-19: a window OBJ writes only the window bit, nw[28], so its mosaic bit is
+                        // unread; o_pal is read by palidx only for 4bpp and by the extended palette only with
+                        // DISPCNT bit 31, so the 8bpp case's 0 was never read)
+`ifdef G2D_OPAL_MUT
+                        o_mos <= a0[12];
+                        o_pal <= a2[15:12] ^ 4'd1;   // (mutant: the wrong palette)
+`else
+                        o_mos <= a0[12];
+                        o_pal <= a2[15:12];
+`endif
                         o_w <= e_w; o_h <= e_h;
                         o_mask <= j_eng ? 18'h1FFFF : 18'h3FFFF;
                         if (e_xpos >= 0) begin
@@ -697,9 +738,16 @@ module gpu2d_obj
                 end
                 O_BASE: begin o_base <= e_base; os <= O_DRAW; end
                 O_AFF: begin
-                    // parameter k (A, B, C, D) is read at k, registered, used at k + 2
+                    // parameter k (A, B, C, D) is read at k, registered (OMQ: multiplied, the product registered), used at k + 2
                     o_k <= o_k + 3'd1;
-                    case (o_k)
+`ifdef G2D_OMQ_MUT
+                    if (OMQ && o_k == 3'd2) o_pa <= m_b;                             // (mutant: B for A)
+`else
+                    if (OMQ && o_k == 3'd1) o_pa <= m_b;
+`endif
+                    if (OMQ && o_k == 3'd3) o_pc <= m_b;
+                    if (OMQ && o_k == 3'd5) os <= O_DRAW;
+                    if (!OMQ) case (o_k)
                         3'd2: o_pa <= m_b;
                         3'd4: o_pc <= m_b;
                         3'd5: os <= O_DRAW;

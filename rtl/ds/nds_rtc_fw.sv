@@ -37,7 +37,8 @@ module nds_rtc_fw (
     logic [2:0]  bitn, pos;              // the bit of this byte; the data byte (stops at 7)
     logic        have, c_ok, c_rd;       // the command byte is in; it is one; it reads
     logic [2:0]  c_reg;
-    logic        s2_2;                   // status 2 bit 2: INT1 takes three bytes, not one
+    logic        s2_2 = 1'b0;            // status 2 bit 2: INT1 takes three bytes, not one (no reset: the clock's own registers run on
+                                         // through a DS that switches itself off, core_top_ds PWR_RESTART)
     logic        bank = 1'b0;
 
     // the register: a write with CS (bit 2) high and SCK (bit 1) low clocks one bit, in (bit 4 set) or out
@@ -101,7 +102,7 @@ module nds_rtc_fw (
 `endif
         if (hw_w) fw_dirty <= 1'b1;
         if (rst) begin
-            io <= '0; s2_2 <= 1'b0; have <= 1'b0; bitn <= '0; pos <= '0;
+            io <= '0; have <= 1'b0; bitn <= '0; pos <= '0;
         end
     end
 endmodule

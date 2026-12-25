@@ -7,7 +7,7 @@ for f in files:
  (D/('old_'+f+'.sv')).write_text(pat.sub(lambda m:'old_'+m[0],old[f]));s=(R/'rtl/sys'/(f+'.sv')).read_text()
  if f=='nds_sys':s=s.replace('module nds_sys #(','module new_nds_sys #(')
  (D/(f+'.sv')).write_text(s)
-for f in ['rtl/ds/nds_dsp_add.sv','sim/sys/golden_sys.h']:shutil.copy2(R/f,D/Path(f).name)
+for f in ['rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv','sim/sys/golden_sys.h']:shutil.copy2(R/f,D/Path(f).name)
 for f in ['worker.py','primitive.sv','tb_regs.sv']:shutil.copy2(R/'sim/sys/regs_mlab'/f,D/f)
 s=(R/'rtl/sys/nds_sys.sv').read_text();ports=s[s.index(') (')+3:s.index(');',s.index(') ('))];ports=re.sub(r'//[^\n]*','',ports);items=re.findall(r'\b(input|output)\s+logic\s*(\[[^\]]+\])?\s*(\w+)',ports)
 wrapper='module nds_sys ('+ports.rstrip()+',input logic do_import, output logic diff,state_diff, output logic[31:0] imports,arb_stalls,collisions,dma_loads,reg_reads,reg_writes);\n'

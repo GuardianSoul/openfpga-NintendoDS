@@ -64,6 +64,8 @@ input   wire    [31:0]  savestate_size,
 input   wire    [31:0]  savestate_maxloadsize,
 
 output  reg             osnotify_inmenu,
+output  wire    [31:0]  osnotify_cart,      // (NDS) 0x00B1's parameter word's bits 24, 16, 15, 7:0 (core_top_ds GC_DIAG)
+output  reg             host_other = 0,     // (NDS) a host command other than 0x000x and the savestates' 0x00Ax is being parsed
 
 output  reg             savestate_start,        // core should detect rising edge on this,
 input   wire            savestate_start_ack,    // and then assert ack for at least 1 cycle
@@ -85,6 +87,9 @@ input   wire            target_dataslot_openfile,
 output  reg             target_dataslot_ack,        // asserted upon command start until completion
 output  reg             target_dataslot_done,       // asserted upon command finish until next command is issued
 output  reg     [2:0]   target_dataslot_err,        // contains result of command execution. zero is OK
+
+input   wire            target_abort,               // (NDS, nds_apf_host LINK_FIX) one clock: the command under way is withdrawn
+output  wire    [3:0]   target_live,                // (the same) the Pocket's "ok" stands in the command register, its result code
 
 input   wire    [15:0]  target_dataslot_id,         // parameters for each of the read/reload/write commands
 input   wire    [31:0]  target_dataslot_slotoffset,
@@ -146,9 +151,10 @@ end
     reg     [31:0]  host_28;
     reg     [31:0]  host_2C;
 
-    reg     [31:0]  host_40; // response data
-    reg     [31:0]  host_44;
-    reg     [31:0]  host_48;
+    reg             host_ld = 0;   // the last savestate command was a load
+    wire    [31:0]  host_40 = savestate_supported; // response data
+    wire    [31:0]  host_44 = savestate_addr;
+    wire    [31:0]  host_48 = host_ld ? savestate_maxloadsize : savestate_size;
     reg     [31:0]  host_4C;
 
     reg             host_cmd_start;
@@ -161,6 +167,8 @@ localparam  [3:0]   ST_DONE_OK      = 'd13;
 localparam  [3:0]   ST_DONE_CODE    = 'd14;
 localparam  [3:0]   ST_DONE_ERR     = 'd15;
     reg     [3:0]   hstate;
+    reg     [10:0]  cart_note = 0;  // (NDS) 0x00B1: Play Cartridge, power, a GBA cartridge, the adapter
+    assign osnotify_cart = {7'd0, cart_note[10], 7'd0, cart_note[9:8], 7'd0, cart_note[7:0]};
     assign rtc_epoch_seconds = host_20;
     assign rtc_date_bcd = host_24;
     assign rtc_time_bcd = host_28;
@@ -323,6 +331,9 @@ always @(posedge clk) begin
     end
     if(bridge_rd && rd_hit) bridge_rd_data_out <= rd_val;
 
+    // (NDS) the Pocket has gone on from a savestate (core_top_ds ss_blk: its blob has been read)
+    host_other <= hstate == ST_PARSE && host_cmd[7:4] != 4'h0 && host_cmd[7:4] != 4'hA;
+
     // host > target command executer
     case(hstate)
     ST_IDLE: begin
@@ -407,44 +418,17 @@ always @(posedge clk) begin
             rtc_valid <= 1;
             hstate <= ST_DONE_OK;
         end
-        16'h00A0: begin
-            // Savestate: Start/Query
-            host_40 <= savestate_supported;
-            host_44 <= savestate_addr;
-            host_48 <= savestate_size;
-
-            host_resultcode <= 0;
-            if(savestate_start_busy) host_resultcode <= 1;
-            if(savestate_start_ok) host_resultcode <= 2;
-            if(savestate_start_err) host_resultcode <= 3;
+        16'h00A0, 16'h00A4: begin
+            // Savestate: Start/Query, Load/Query. The core has one request at a time and one answer for both (nds_ss), so
+            // the load inputs' ack/busy/ok/err aren't read; the response data (0x40-0x48) need no registers
+            host_resultcode <= savestate_start_err ? 3 : savestate_start_ok ? 2 : savestate_start_busy ? 1 : 0;
+            host_ld <= host_cmd[2];
 
             if(host_20[0]) begin
                 // Request Start!
-                savestate_start <= 1;
+                savestate_start <= !host_cmd[2]; savestate_load <= host_cmd[2];
                 // stay in this state until ack'd
                 if(savestate_start_ack) begin
-                    hstate <= ST_DONE_CODE;
-                end
-            end else begin
-                hstate <= ST_DONE_CODE;
-            end
-        end
-        16'h00A4: begin
-            // Savestate: Load/Query
-            host_40 <= savestate_supported;
-            host_44 <= savestate_addr;
-            host_48 <= savestate_maxloadsize;
-
-            host_resultcode <= 0;
-            if(savestate_load_busy) host_resultcode <= 1;
-            if(savestate_load_ok) host_resultcode <= 2;
-            if(savestate_load_err) host_resultcode <= 3;
-
-            if(host_20[0]) begin
-                // Request Load!
-                savestate_load <= 1;
-                // stay in this state until ack'd
-                if(savestate_load_ack) begin
                     hstate <= ST_DONE_CODE;
                 end
             end else begin
@@ -454,6 +438,12 @@ always @(posedge clk) begin
         16'h00B0: begin
             // OS Notify: Menu State
             osnotify_inmenu <= host_20[0];
+            hstate <= ST_DONE_OK;
+        end
+        16'h00B1: begin
+            // (NDS, 2026-12-20) OS Notify: the cartridge slot (core.json cartridge_adapter; kewalker/gba-core reads
+            // bit 24 Play Cartridge, 16 power, 15 a GBA cartridge, 7:0 the adapter): kept, answered OK, not an error
+            cart_note <= {host_20[24], host_20[16:15], host_20[7:0]};
             hstate <= ST_DONE_OK;
         end
         default: begin
@@ -550,9 +540,15 @@ always @(posedge clk) begin
 
     end
     endcase
+    if (target_abort && tstate != TARG_ST_READYTORUN && tstate != TARG_ST_WAITRESULT_RTR) begin
+        targ_st <= 2'd0; target_dataslot_ack <= 0;
+        tstate <= TARG_ST_IDLE;
+    end
 
 
 end
+
+    assign target_live = {targ_st == 2'd3, targ_lo[2:0]};
 
     wire    [31:0]  b_datatable_q;
     reg     [9:0]   b_datatable_addr;

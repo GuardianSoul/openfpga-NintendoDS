@@ -5,7 +5,7 @@ import sys,ast,tarfile
 assert '--out'in sys.argv,'fresh explicit output required'
 exec(compile(Path(__file__).with_name('cpu.py').read_text().split('models={}')[0],str(Path(__file__).with_name('cpu.py')),'exec'))
 CPU='arm_pkg arm_regfile arm_mul arm_thumb arm_core arm9_ram arm9_mem arm_cpu'.split()
-FILES=['rtl/arm/'+x+'.sv'for x in CPU]+['rtl/mem/psx_pq_psram.sv','sim/phase1/sim_prims.sv','rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv','rtl/ds/nds_fabric.sv','rtl/ds/nds_mr_arb.sv','rtl/pocket/nds_psram.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_io.sv']
+FILES=['rtl/arm/'+x+'.sv'for x in CPU]+['rtl/mem/psx_pq_psram.sv','sim/phase1/sim_prims.sv','rtl/gpu2d/gpu2d_ram.sv','rtl/ds/nds_ram.sv','rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv','rtl/ds/nds_fabric.sv','rtl/ds/nds_mr_arb.sv','rtl/pocket/nds_psram.sv']+['rtl/sys/'+x+'.sv'for x in 'sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys'.split()]+['rtl/ds/nds_io.sv']
 archive=R/'docs/results/io-replay-main40-20261101/evidence.tar.gz';q=json.load(open(archive.parent/'qualification.json'));assert sha(archive)==q['artifact']['sha256']
 with tarfile.open(archive)as t:donor=t.extractfile('inputs/cram_model.sv').read()
 assert hashlib.sha256(donor).hexdigest()=='f0c1d9c1f2f85350a6e2eced7d7defa3ec2907ece01a7ba0fecb4b507e4f6e1c'

@@ -21,15 +21,15 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 RTL = ['arm/arm_pkg.sv', 'arm/arm_regfile.sv', 'arm/arm_mul.sv', 'arm/arm_thumb.sv', 'arm/arm_core.sv', 'arm/arm9_core.sv', 'arm/arm7_ds.sv',
        'arm/arm9_ram.sv', 'arm/arm9_mem.sv', 'arm/arm_cpu.sv', 'arm/cdc_req.sv', 'arm/cdc_fifo.sv', 'arm/cdc_a7.sv', 'arm/cpu_domain.sv',
-       'sys/sys_ram.sv', 'sys/sys_irq.sv', 'ds/nds_dsp_add.sv', 'sys/sys_timers.sv', 'sys/sys_ipc.sv', 'sys/sys_math.sv', 'sys/sys_dma.sv',
+       'sys/sys_ram.sv', 'sys/sys_irq.sv', 'ds/nds_dsp_add.sv', 'ds/nds_dsp_add2.sv', 'sys/sys_timers.sv', 'sys/sys_ipc.sv', 'sys/sys_math.sv', 'sys/sys_dma.sv',
        'sys/nds_sys.sv', 'gpu2d/gpu2d_pkg.sv', 'gpu2d/gpu2d_ram.sv', 'gpu2d/gpu2d_cache.sv', 'gpu2d/gpu2d_bg.sv',
        'gpu2d/gpu2d_obj.sv', 'gpu2d/gpu2d.sv', 'sound/sound_ram.sv', 'sound/sound.sv',
        'ds/nds_ram.sv', 'ds/nds_lcache.sv', 'ds/nds_arm7_port.sv', 'ds/nds_arm7_port_min.sv', 'ds/nds_fabric.sv', 'ds/nds_vram.sv', 'ds/nds_io.sv', 'ds/nds_disp_refs.sv', 'ds/nds_disp.sv',
        'gpu3d/gpu3d_pkg.sv', 'gpu3d/gpu3d_div4.sv', 'gpu3d/gpu3d_ram.sv', 'gpu3d/gpu3d_edge.sv', 'gpu3d/gpu3d_front.sv', 'gpu3d/gpu3d_fpass.sv', 'gpu3d/gpu3d_raster.sv',
-       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxrom_up3mc.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
-       'ds/nds_cart.sv', 'ds/nds_spi.sv', 'ds/nds_rtc.sv', 'ds/nds_rtc_fw.sv', 'ds/nds_wifi.sv', 'ds/nds_wifi_mc.sv', 'ds/nds_top.sv',
-       'pocket/nds_sig.sv', 'pocket/nds_cdc.sv', 'pocket/nds_sdram_mc.sv', 'pocket/nds_sdram_bus.sv', 'pocket/nds_apf_host.sv', 'pocket/nds_save_read.sv',
-       'pocket/nds_cart_cache.sv', 'pocket/nds_cart_scpu.sv', 'pocket/nds_bport_share.sv', 'pocket/nds_diag.sv', 'pocket/nds_diag_lat.sv', 'pocket/nds_diag_xmem.sv', 'pocket/nds_bus_tests.sv', 'pocket/nds_log.sv', 'pocket/psx_pocket_pad_combo.sv',
+       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxrom_up3mc.sv', 'gpu3d/gpu3d_gxrom_up3mf.sv', 'gpu3d/gpu3d_gxrom_up3mfn.sv', 'gpu3d/gpu3d_gxrom_up3mv.sv', 'gpu3d/gpu3d_gxrom_up3ml.sv', 'gpu3d/gpu3d_gxrom_up3mu.sv', 'gpu3d/gpu3d_gxrom_up3mt.sv', 'gpu3d/gpu3d_gxrom_up3mtn.sv', 'gpu3d/gpu3d_gxrom_up3mx.sv', 'gpu3d/gpu3d_gxrom_up3my.sv', 'gpu3d/gpu3d_gxrom_up3mz.sv', 'gpu3d/gpu3d_gxclip.sv', 'gpu3d/gpu3d_gxcull.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
+       'ds/nds_cart.sv', 'ds/nds_gbaslot.sv', 'ds/nds_spi.sv', 'ds/nds_rtc.sv', 'ds/nds_rtc_fw.sv', 'ds/nds_wifi.sv', 'ds/nds_wifi_mc.sv', 'ds/nds_top.sv',
+       'pocket/nds_sig.sv', 'pocket/nds_cdc.sv', 'pocket/nds_sdram_mc.sv', 'pocket/nds_sdram_bus.sv', 'pocket/nds_apf_host.sv', 'pocket/nds_fetch_hold.sv', 'pocket/nds_save_read.sv', 'pocket/nds_ss.sv',
+       'pocket/nds_cart_cache.sv', 'pocket/nds_cart_scpu.sv', 'pocket/nds_gba_cart.sv', 'pocket/nds_bport_share.sv', 'pocket/nds_diag.sv', 'pocket/nds_diag_lat.sv', 'pocket/nds_diag_xmem.sv', 'pocket/nds_bus_tests.sv', 'pocket/nds_log.sv', 'pocket/psx_pocket_pad_combo.sv',
        'pocket/nds_controls.sv', 'pocket/nds_x2b.sv', 'pocket/nds_psram.sv', 'pocket/nds_psb.sv', 'pocket/nds_video.sv', 'pocket/nds_audio_interp.sv', 'pocket/nds_sram.sv', 'pocket/core_top_ds.sv',
        'mem/psx_sdram_ctrl.sv', 'mem/psx_psram_pair.sv', 'mem/psx_pq_psram.sv',
        'apf/nds_dt_sdp.sv', 'apf/core_bridge_cmd_lean.v', 'apf/common.v', 'apf/sound_i2s.sv'] + \
@@ -116,6 +116,9 @@ def main():
     ap.add_argument('--define', action='append', default=[], metavar='NAME',
                     help='a simulation define (+define+NAME), e.g. G2D_ABL_BLK for an ablation; builds into its own obj')
     ap.add_argument('--cwatch', help='hex ROM offset: log card reads of its 64-byte window')
+    ap.add_argument('--gba', help='a .gba in data slot 13 (deferload, the data table entry; up to 256 KiB), for "Insert Slot 2"')
+    ap.add_argument('--scpu', help="SERV's firmware instead of sw/scpu/cache.bin (a mutant's)")
+    ap.add_argument('--slot2', type=int, help='Core Setting "Insert Slot 2" (0 Empty, 1 GBA ROM File, 2 Cartridge)')
     ap.add_argument('--sav', help='a .sav for slot 10, loaded before the core starts (docs/saves.md)')
     ap.add_argument('--sav-out', help='at the end, quit as the Pocket does and write the exported save here')
     ap.add_argument('--diag-out', help='DIAG=1 builds: at the end, read the NDSDiag log (slot 11) as the Pocket does into this .ndg')
@@ -124,6 +127,12 @@ def main():
     ap.add_argument('--wwatch', help='hex byte address: log main-RAM writes to its 64-byte window')
     ap.add_argument('--core-param', action='append', default=[], metavar='NAME=V',
                     help='a core_top_ds parameter for this build (e.g. --core-param RING=1); repeatable, own obj directory')
+    ap.add_argument('--rom-aw', type=int, help='the tb ROM image\'s word-address bits at least this (one build for several ROMs)')
+    ap.add_argument('--build-only', action='store_true', help='stop after the Verilator build (runs with the same options then share it)')
+    ap.add_argument('--no-build', action='store_true', help='use the build already in --obj-root')
+    ap.add_argument('--cheats', help='the Cheat Manager\'s nds.bin (slot 16; tools/ds/cheatfile.py), with --core-param CHEATS=1; loads --cheat-prog too')
+    ap.add_argument('--cheat-prog', nargs='?', const=str(ROOT / 'sw/cheats/nds_cheat.bin'), help='the cheats\' program (slot 15)')
+    ap.add_argument('--ss-prog', help='the save states\' program (sw/savestate/ss.bin)')
     ap.add_argument('--plus', action='append', default=[], help='an extra plusarg for the testbench (e.g. --plus g3dperf); repeatable')
     a = ap.parse_args()
     out = Path(a.out).resolve()
@@ -131,6 +140,8 @@ def main():
     obj = (Path(a.obj_root).resolve() if a.obj_root else out) / (('obj_fst' if a.fst else 'obj') + (f'_t{a.threads}' if a.threads != 1 else '') + ('_nodebug' if a.nodebug else '')
                  + ('_import' if a.imp else '') + ''.join('_' + p.replace('=', '') for p in a.core_param) + ''.join('_D' + d for d in a.define))
     rom_aw = max(24, (Path(a.rom).stat().st_size - 1).bit_length() - 2)     # the tb's ROM image: 64 MiB, or larger
+    if a.rom_aw:
+        rom_aw = max(rom_aw, a.rom_aw)
     if rom_aw > 24:
         obj = obj.with_name(obj.name + f'_rom{rom_aw}')
     if a.imp and not a.sav and (Path(a.imp) / 'save.bin').exists():
@@ -143,6 +154,7 @@ def main():
     srcs = [str(rtl / f) for f in RTL] + [str(ROOT / f) for f in SIM]
     cmd = [str(Path(a.tools) / 'verilator'), '--binary', '--timing', '-O3', '-j', '8', '-Wno-fatal', '-Wno-WIDTHEXPAND',
            '-Wno-WIDTHTRUNC', '-Wno-UNUSEDSIGNAL', '--timescale', '1ns/1ps', '--top-module', 'tb_ds_pocket',
+           *(['-CFLAGS', os.environ['SIM_CFLAGS']] if os.environ.get('SIM_CFLAGS') else []),      # (e.g. '-O2 -march=native' for a long run here)
            *(['--trace-fst', '--trace-structs'] if a.fst else []),
            *(['-DRING_GEN'] if a.ringgen is not None else []),
            *([f'-GSLOTS={a.slots}'] if a.slots else []), *(['+define+NODEBUG'] if a.nodebug else []), *(['+define+IMPORT'] if a.imp else []),
@@ -151,25 +163,44 @@ def main():
     # one build at a time on this machine, with 12 GB free (AGENTS.md: three at once ran the Desktop out of memory)
     lock = Path.home() / '.cache/nds-sim-build.lock'
     lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, 'w') as lf:
+    # NDS_BUILD_LOCK: a lock shared with builds that don't go through run.py, taken before this one (scripts that hold
+    # it call run.py: the other order deadlocks)
+    with open(os.environ.get('NDS_BUILD_LOCK', os.devnull), 'w') as l0, open(os.devnull if a.no_build else lock, 'w') as lf:
+        if a.no_build:
+            cmd = ['test', '-x', str(obj / 'Vtb_ds_pocket')]
+        elif os.environ.get('NDS_BUILD_LOCK'):
+            fcntl.flock(l0, fcntl.LOCK_EX)
         fcntl.flock(lf, fcntl.LOCK_EX)
         while int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1]) < 12 << 20:
             time.sleep(30)
         r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         sys.exit(r.stdout[-3000:] + r.stderr[-3000:])
+    if a.build_only:
+        return
     rom = Path(a.rom).read_bytes()
     write_hex(out / 'rom.hex', rom)
     rd = Path(a.roms_dir)
     for name in ('bios9', 'bios7', 'firmware'):
         write_hex(out / f'{name}.hex', (rd / f'{name}.bin').read_bytes())
     boot = (ROOT / 'sw/boot/bootrom.bin').read_bytes()
-    scpu = (ROOT / 'sw/scpu/cache.bin').read_bytes()
+    scpu = (Path(a.scpu) if a.scpu else ROOT / 'sw/scpu/cache.bin').read_bytes()
     # the boot ROM slot (ID 12, nds_boot.bin as tools/ds/package.py: the boot ROM, then SERV's firmware)
-    write_hex(out / 'boot.hex', boot + bytes(8192 - len(boot)) + scpu + bytes(8192 - len(scpu)))
+    ssp = (Path(a.ss_prog) if a.ss_prog else ROOT / 'sw/savestate/ss.bin').read_bytes()
+    write_hex(out / 'boot.hex', boot.ljust(8192, b'\0') + scpu.ljust(24576, b'\0') + ssp.ljust(16384, b'\0'))
     plus = [f'+rom={out / "rom.hex"}', f'+romsize={len(rom)}', f'+bios9={out / "bios9.hex"}',
             f'+bios7={out / "bios7.hex"}', f'+fw={out / "firmware.hex"}', f'+boot={out / "boot.hex"}',
             f'+fwsize={(rd / "firmware.bin").stat().st_size}', f'+frames={a.frames}']
+    if a.gba:
+        write_hex(out / 'gba.hex', Path(a.gba).read_bytes())
+        plus += [f'+gba={out / "gba.hex"}', f'+gbasize={Path(a.gba).stat().st_size}']
+    if a.cheats:
+        d = Path(a.cheats).read_bytes(); d += b'\0' * (-len(d) % 4)
+        write_hex(out / 'cheatf.hex', d); plus += [f'+cheatf={out / "cheatf.hex"}', f'+cheatfsize={len(d)}']
+    if a.cheats or a.cheat_prog:
+        write_hex(out / 'cheatp.hex', Path(a.cheat_prog or ROOT / 'sw/cheats/nds_cheat.bin').read_bytes()); plus.append(f'+cheatp={out / "cheatp.hex"}')
+    if a.slot2 is not None:
+        plus += [f'+slot2={a.slot2}']
     if a.sav:
         write_hex(out / 'sav.hex', Path(a.sav).read_bytes())
         plus += [f'+sav={out / "sav.hex"}', f'+savsize={Path(a.sav).stat().st_size}']
@@ -216,7 +247,7 @@ def main():
         shots.mkdir(parents=True, exist_ok=True)
         plus.append(f'+shots={shots}')
     # the output passes through as it comes; a FAIL verdict line (the ROM's result block) fails the run
-    p = subprocess.Popen([str(obj / 'Vtb_ds_pocket'), *plus], cwd=out, text=True, stdout=subprocess.PIPE)
+    p = subprocess.Popen(['stdbuf', '-oL', str(obj / 'Vtb_ds_pocket'), *plus], cwd=out, text=True, stdout=subprocess.PIPE)
     verdict = None
     for line in p.stdout:
         sys.stdout.write(line); sys.stdout.flush()

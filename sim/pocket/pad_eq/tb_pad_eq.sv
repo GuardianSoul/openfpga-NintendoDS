@@ -11,7 +11,7 @@ module tb_pad_eq;
     wire tick = &div;
     always @(posedge clk) div <= div + 1'b1;
     wire [15:0] b_n, b_r; wire [5:0] c_n, c_r;
-    psx_pocket_pad u_new (.clk1x(clk), .reset_n, .apf_keys(keys), .tick, .combo_enable(6'h3F), .dpad_combo_enable(1'b0),
+    psx_pocket_pad u_new (.clk1x(clk), .reset_n, .apf_keys(keys), .tick, .combo_enable(6'h3F), .dpad_combo_enable(1'b0), .dpad_pass(1'b0),
         .buttons(b_n), .combos(c_n), .dpad_combos(), .docked());
     psx_pocket_pad_ref #(.HOLD_BITS(6 + K), .TAP_BITS(3 + K), .BRUSH_BITS(1 + K)) u_ref (.clk1x(clk), .reset_n, .apf_keys(keys),
         .combo_enable(6'h3F), .dpad_combo_enable(1'b0), .buttons(b_r), .combos(c_r), .dpad_combos(), .docked());

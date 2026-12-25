@@ -212,10 +212,31 @@ module gpu3d_gxfu
                                         // divider and a third own one never work at once (the microcode waits at jc FRUN)
     parameter bit XY1 = 1'b0,           // (ZSH) X and Y on one own divider, Y after X (its product held): one divider less
     parameter bit BG = 1'b0,            // phase 1 in the background (above)
-    parameter bit BG8 = 1'b0            // (BG) the store and the background lists over groups 0-7 (the split's two slot sets)
+    parameter bit BG8 = 1'b0,           // (BG) the store and the background lists over groups 0-7 (the split's two slot sets)
+    // EP (BG8, not ZSH or SHDIV): phase 0 early, per vertex. As the front writes a vertex's last word (ev, its slot group
+    // evg 0-7) the group joins a queue (eq, 8 deep; epn: waiting). An early run (em) starts when no phase 0 is asked for
+    // (run, pend) and the head's group is in no running phase 1's list, and goes on through the queue (echain) entry after
+    // entry as phase 0 pipelines a list's new entries: no bounds, no key, its products on the unit's own multiplier and Z
+    // on its own divider (gpu3d_gxeng EPV), its words (W, W1-W3, FX, FY, FZ) on whichever write port is free (w2sel). A
+    // group is in flight (efr) from its start to its last word (FY, or FZ when written) and then done (edn) if none of its
+    // vertex words (0-6, 8, 9) was written meanwhile (efl); a vertex word, a viewport word or FATTR clears done. A polygon's
+    // phase 0 takes a done entry as a reused one (W, FX; FY: its bound) while no new entry came before it; a phase 0 asked
+    // for during an early run waits for it, a phase 1 starts beside it when its list holds none of the run's groups. The
+    // run reads the vertex words from its own copy (u_vsa, u_vsb: the second write port's, which carries the front's
+    // vertex words; a group with a vertex word on the first port (ep1) skips its next early run), one pair a clock, so
+    // it needs neither register-file read port. kill drops only a foreground phase 0 (no early start beside it)
+    parameter bit EP = 1'b0,
+    // FBS (BG, BG8: the beat store in one M10K): the unit's words (W, W1-W3, FX, FY, FZ) go to its beat store alone, on the
+    // store's own write port, a word a clock, and not to the register file; only the key does. A reused (or done) entry's
+    // W, FX and FY come from the store. The two places the microcode read those words are gone (ucode.py FBS, its own
+    // image): the zero-dot rule is the unit's (key bit 31: every entry at the first one's position with W beyond zdl), and
+    // a clipped strip polygon's list keeps the reused pair's slot groups here (LA words with bit 12, the microcode's copies
+    // for the clip, are not taken: the copies hold no finished words)
+    parameter bit FBS = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
+    input  logic [23:0]  zdl,               // FBS: DISP_1DOT_DEPTH's limit
     input  logic         we,                // every register-file write (the snoops)
     input  logic [10:0]  wa,
     input  logic [31:0]  wd,
@@ -226,6 +247,13 @@ module gpu3d_gxfu
     output logic [3:0]   l_ln,
     output logic [1:0]   l_cs,
     input  logic         kill,              // phase 0 is dropped (the polygon is rejected or clipped; ucode.py EFIN)
+    // EP: a vertex's last word is written this clock (its group); the second write port
+    input  logic         ev,
+    input  logic [2:0]   evg,
+    input  logic         we2,
+    input  logic [10:0]  wa2,
+    input  logic [31:0]  wd2,
+    input  logic         w2sel,             // EP: the unit's write, if any, goes to the second write port this clock
     input  logic         can,               // no engine write in flight (we_o, we_m): a phase may start
     output logic         cond,              // the jc's condition: the phase is not done
     output logic         busy,
@@ -265,7 +293,20 @@ module gpu3d_gxfu
 );
     localparam bit BSM = BG && BG8;      // the beat store in one M10K (below)
     // ---------------- snooped words
-    logic [4:0]  la [10];               // the list's groups (LA + k: 0x200 + 16 g)
+    logic [4:0]  la [4];                // the list's first four groups (LA + k: 0x200 + 16 g), read together
+    logic [4:0]  la_q;                  // ... any of the ten, read one at a time (an MLAB)
+    wire  [10:0] la_w = wa - A_LA;
+`ifdef GXFU_FBSLA_MUT
+    wire         la_ok = 1'b1;                                            // (mutant: the copies' groups taken)
+`else
+    wire         la_ok = !(FBS && wd[12]);                                // (ucode.py marks the copies' groups)
+`endif
+    wire  [3:0]  list_index;
+`ifdef GXFU_LAM_MUT
+    gpu3d_lram #(.W(5), .AW(4)) u_la (.clk, .we(we && la_ok && la_w < 11'd9), .waddr(la_w[3:0]), .wdata(wd[8:4]), .raddr(list_index), .rdata(la_q));   // (mutant: the tenth entry not kept)
+`else
+    gpu3d_lram #(.W(5), .AW(4)) u_la (.clk, .we(we && la_ok && la_w < 11'd10), .waddr(la_w[3:0]), .wdata(wd[8:4]), .raddr(list_index), .rdata(la_q));
+`endif
     logic [3:0]  ln;
     logic [1:0]  cs;
     logic        wbuf, facing, trt, tra;
@@ -273,7 +314,7 @@ module gpu3d_gxfu
     logic [8:0]  vp4;
     logic [12:0] texpal;
     always_ff @(posedge clk) if (we) begin
-        for (int k = 0; k < 10; k++) if (wa == A_LA + 11'(k)) la[k] <= wd[8:4];
+        for (int k = 0; k < 4; k++) if (wa == A_LA + 11'(k) && la_ok) la[k] <= wd[8:4];
         if (wa == A_LN) ln <= wd[3:0];
         if (wa == A_CS) cs <= wd[1:0];
         if (wa == A_FATTR) wbuf <= wd[1];
@@ -302,6 +343,19 @@ module gpu3d_gxfu
 
     // ---------------- phases
     logic p0, p1, fin;
+    logic em;                           // EP: the phase 0 running is an early one (group eg)
+    logic [2:0] eg;
+    logic p1em;                         // EP: a phase 1 asked for may start beside the early run
+    always_comb begin
+        p1em = EP && em && gx && ln <= 4'd4;
+`ifdef GXFU_EPP1_MUT
+        for (int k = 0; k < 4; k++) if (4'(k) < ln && la[k] == {2'd0, eg}) p1em = 1'b0;   // (mutant: only the group reading)
+`else
+        for (int k = 0; k < 4; k++) if (4'(k) < ln && la[k][4:3] == 2'd0 && (efr[la[k][2:0]] || la[k][2:0] == eg)) p1em = 1'b0;
+`endif
+    end
+    logic eabort;                       // EP: an early run dropped: a phase 0 is asked for whose list holds none of its groups
+    wire  pdrop  = kill && !em || eabort;   // phase 0's state cleared
     wire  gx = run && xarg;             // the phase a go starts (a kept request is phase 0's)
     logic kdone;                        // phase 0: the key is queued (the phase ends once it is written)
 `ifdef GXFU_BG_ORD_MUT
@@ -315,7 +369,9 @@ module gpu3d_gxfu
     wire  go = (run || pend) && !p0 && !p1 && !fin;                 // (mutant: beside a write in flight, CS's)
 `else
     // (ZSH: and the engine's divider idle: a dropped phase 0 leaves its Z running there)
-    wire  go = (run || pend) && !p0 && !p1 && !fin && can && !(ZSH && dbusy);
+    // (EP: phase 1 starts beside an early run whose group is not in its list: the run reads its own store and
+    //  writes its own group, phase 1 reads the list's groups)
+    wire  go = (run || pend) && (!p0 || p1em) && !p1 && !fin && can && !(ZSH && dbusy);
 `endif
 `endif
     assign cond = !fin;
@@ -333,7 +389,42 @@ module gpu3d_gxfu
     logic        a_on;                  // entries left to read
     logic        a_hand;                // a new entry's data are not yet with stage B
     logic        a_rdy;                 // ... and its position words are in (B may take them)
-    wire         anew = ai >= {2'd0, cs};
+    logic [7:0]  edn;                   // EP: groups whose phase 0 words are written for their present vertex
+    // ---------------- EP: the vertices waiting for an early run (their groups in order; epn: still waiting, its words
+    // unchanged since), the run's start (ego), its end (eend), a group's words written meanwhile (edirty)
+    function automatic logic vword(input [3:0] w);          // a vertex word: position 0-3, colour 4-6, texture 8-9
+        return w <= 4'd6 || w == 4'd8 || w == 4'd9;
+    endfunction
+    logic [7:0]  epn;
+    logic [2:0]  eq [8];
+    logic [2:0]  eq_r, eq_w;
+    logic [3:0]  eq_n;
+    logic [7:0]  efr;                   // EP: groups of the early run in flight (read, their last word not yet written)
+    logic [7:0]  efl;                   // ... whose vertex words are unchanged since their run read them
+    logic [7:0]  ep1;                   // EP: groups with a vertex word written on the first write port since their last
+                                        // vertex end (the store copies the second's): their next vertex is not run early
+    logic        echain;                // EP: the early run goes on with the next waiting group (its entries chained)
+    logic        t1e;                   // EP: t1 is an early entry's (group t1g)
+    logic [2:0]  t1g;
+    logic [31:0] eqa_n, eqb_n, eqa, eqb;   // the early entry's words a clock after the issue, then as qa and qb carry them
+    wire  [2:0]  eq_h = eq[eq_r];
+    wire         ec1  = we  && wa[10:7]  == 4'b0100 && vword(wa[3:0]);
+    wire         ec2  = we2 && wa2[10:7] == 4'b0100 && vword(wa2[3:0]);
+`ifdef GXFU_EPP_MUT
+    wire         ecp  = we && wa == A_FATTR;                                                 // (mutant: a viewport write keeps the done groups)
+`else
+    wire         ecp  = we && (wa == A_FATTR || wa >= A_VP && wa <= A_VP + 11'd3);
+`endif
+    wire         ego, eend;
+    wire         eskip = EP && eq_n != 4'd0 && !epn[eq_h];
+    logic        nw_seen;               // EP: a new entry of this phase 0 issued (a done entry after it is taken as new)
+    wire  [4:0]  read_group;
+`ifdef GXFU_EPD_MUT
+    wire         edone = EP && !em && read_group[4:3] == 2'd0 && edn[read_group[2:0]];                 // (mutant: after a new entry too)
+`else
+    wire         edone = EP && !em && read_group[4:3] == 2'd0 && edn[read_group[2:0]] && !nw_seen;
+`endif
+    wire         anew = em || ai >= {2'd0, cs} && !edone;
     // the finished words still to write: A's W, W1, W2, W3 (each with its group), B's FX, FY, FZ, the key
     logic        pw, pw1, pw2, pw3, pfx, pfy, pfz, pk;
     logic [4:0]  gw, gw1, gw3, gb;      // (W2 is written with gw1: W2's read waits for !pw1 && !pw2 and comes after W1's)
@@ -376,11 +467,11 @@ module gpu3d_gxfu
 
     // Phase 0 tags an issued read. Phase 1 reads the current beat in steps 0–4
     // and prefetches the next beat in steps 6–7. The phases never overlap.
-    wire [3:0] list_index = p1 ? ((&s[2:1]) ? r : r - 4'd1) : ai;
+    assign list_index = p1 ? ((&s[2:1]) ? r : r - 4'd1) : ai;
 `ifdef GXFU_BG_IDX_MUT
-    wire [4:0] read_group = la[list_index];                                       // (mutant: the live list in the background)
+    assign read_group = em ? {2'd0, eg} : la_q;                         // (mutant: the live list in the background)
 `else
-    wire [4:0] read_group = (BG && bgm && p1) ? {2'd0, sla[list_index[1:0]]} : la[list_index];
+    assign read_group = (BG && bgm && p1) ? {2'd0, sla[list_index[1:0]]} : (em && !p1) ? {2'd0, eg} : la_q;
 `endif
 
     // the read addresses (registered: rd, ra, rb). A group's word (the header's CATTR and TEXP aside), the word from
@@ -403,7 +494,7 @@ module gpu3d_gxfu
         endcase else begin
             wra = ak == 3'd0 ? 4'(G_W) : 4'(G_FY); wrb = 4'(G_FX);
         end
-        rd_n = a_iss;
+        rd_n = a_iss && !em && (anew || !FBS);     // (FBS: a reused entry reads the beat store, at ra)
         if (p1) begin
             // BG: a background phase 1 uses the ports only for its header's CATTR and TEXP (the microcode waits then)
             rd_n = !(BG && bgm) || hdr && (s == 3'd1 || s == 3'd2);
@@ -446,6 +537,11 @@ module gpu3d_gxfu
     // write (pw), and the next new entry's word 0 waits for both; phase 1 never runs with phase 0 (go needs !p0, a
     // phase 0 ends with B and every write done), and its beats take their W at step 2 and read it at steps 3-4
     wire  [23:0] rw = aw;
+    // EP: phase 1's beat W and FX in registers of their own (an early phase 0 may run beside a background phase 1)
+    logic [23:0] p1w;
+    logic [8:0]  p1fx;
+    wire  [23:0] prw  = EP ? p1w : aw;
+    wire  [8:0]  prfx = EP ? p1fx : ts[8:0];
     // ... and its FX: ts's low bits, the same way (a new entry's ts lives from its word 3 to its write, pw2)
     wire  [8:0]  rfx = ts[8:0];
     // stage B: the products (the engine's MAC), the divisions
@@ -512,11 +608,11 @@ module gpu3d_gxfu
         end else begin : g_xy2
             // the retry test of both (a quotient past 10 bits), on the product as each starts: X at bc 2, Y at bc 3
             wire xy_ovf = {3'b0, pr[31:11]} >= bden[24:1];
-            gpu3d_gxdiv_xy u_dx (.clk, .rst(rst || kill), .start(dsx), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dbx), .q(dqx));
+            gpu3d_gxdiv_xy u_dx (.clk, .rst(rst || pdrop), .start(dsx), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dbx), .q(dqx));
 `ifdef GXFU_XYOVF_MUT
-            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || kill), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(1'b0), .busy(dby), .q(dqy));   // (mutant: Y never retries)
+            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || pdrop), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(1'b0), .busy(dby), .q(dqy));   // (mutant: Y never retries)
 `else
-            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || kill), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dby), .q(dqy));
+            gpu3d_gxdiv_xy u_dy (.clk, .rst(rst || pdrop), .start(dsy), .num(pr[31:1]), .den(bden[24:1]), .ovf(xy_ovf), .busy(dby), .q(dqy));
 `endif
         end
         if (ZSH) begin : g_zsh
@@ -555,7 +651,7 @@ module gpu3d_gxfu
             // synthesis translate_on
 `endif
         end else begin : g_zown
-            gpu3d_gxdiv #(.SMALL(1'b1), .R4(1'b1), .P2X(1'b0)) u_dz (.clk, .clk2(1'b0), .rst, .start(dsz), .qb(2'd1),
+            gpu3d_gxdiv #(.SMALL(1'b1), .R4(1'b1), .P2X(1'b0)) u_dz (.clk, .clk2(1'b0), .rst(rst || pdrop), .start(dsz), .qb(2'd1),
                                                                    .num({18'd0, anz}), .den({8'd0, aw}), .busy(dbz), .q(dqz));
             assign ds = 1'b0; assign dqb = '0; assign dnum = '0; assign dden = '0;
         end
@@ -621,11 +717,31 @@ module gpu3d_gxfu
     wire       reuse_bound = t2.v && !t2.nw && t2.k != 3'd0;
     wire [8:0] next_fx = bwz ? 9'd0 : 9'(dqx + {24'd0, vp0});
     wire [7:0] next_fy = bwz ? 8'd0 : 8'(dqy + {24'd0, vp3});
-    wire [7:0] bound_y = b_fin ? next_fy : qa[7:0];
+    logic [39:0] bm_q;                   // BSM: the store's line
+    wire [7:0] bound_y = b_fin ? next_fy : FBS ? bm_q[7:0] : qa[7:0];
     wire [8:0] bound_x = b_fin ? next_fx : rfx;
     wire [3:0] bound_index = b_fin ? bi : t2.i;
     wire [23:0] bound_width = b_fin ? bw : rw;
 
+    // ---------------- FBS: the zero-dot rule over the entries' bounds: every one at the first one's position (the highest
+    // {y, x} so far is then its position) and beyond the limit
+    logic        zfst, zsm;
+`ifdef GXFU_ZDP_MUT
+    wire         zeq = zfst || bound_y == kb[20:13];                              // (mutant: Y alone)
+`else
+    wire         zeq = zfst || {bound_y, bound_x} == kb[20:4];
+`endif
+    always_ff @(posedge clk) begin
+        if (kclr) begin zfst <= 1'b1; zsm <= 1'b1; end
+        else if (FBS && !em && (reuse_bound || b_fin)) begin
+            zfst <= 1'b0;
+            zsm <= zsm && zeq && bound_width > zdl;
+        end
+    end
+    wire [31:0]  kword = {FBS && zsm, 14'd0, trt | tra, kb[20:13], kt[11:4]};
+    logic [10:0] swa;                   // the unit's own word (FBS: the store's)
+    logic [31:0] swd;
+    wire         sw = pw || pw1 || pw2 || pw3 || pfx || pfy || pfz;
     // ---------------- the write port: the lowest pending word
     always_comb begin
         cw = 1'b1; cwa = '0; cwd = '0;
@@ -640,10 +756,13 @@ module gpu3d_gxfu
         else if (pfx) begin cwa = ga(gb, G_FX);      cwd = {23'd0, ofx}; end
         else if (pfy) begin cwa = ga(gb, G_FY);      cwd = {24'd0, ofy}; end
         else if (pfz) begin cwa = ga(gb, G_FZ);      cwd = {8'd0, ofz}; end
-        else if (pk)  begin cwa = A_KEY;             cwd = {15'd0, trt | tra, kb[20:13], kt[11:4]}; end
+        else if (pk)  begin cwa = A_KEY;             cwd = kword; end
         else cw = 1'b0;
+        // FBS: the store takes the words above (sw, bwa, bwd); the register file the key alone
+        swa = cwa; swd = cwd;
+        if (FBS) begin cw = pk && !sw; cwa = A_KEY; cwd = kword; end
     end
-    wire wt = cw && wfree;
+    wire wt = FBS && sw || cw && wfree;
     // the word a record word goes to: steps 3..6 write words 0..3, registered, so in the clock ow is high s is 4..7
     // (s steps by one through them; only step 7 and a refused step 3, which writes nothing, move it otherwise): no
     // register of its own (the engine reads owk only with ow)
@@ -662,32 +781,35 @@ module gpu3d_gxfu
         assign bound_nibbles[weight_index] = |bound_width[4 * weight_index +: 4];
     end endgenerate
     wire [15:0] finw =
-        ({16{weight_nibbles[5]}}                           & rw[23:8])           |
-        ({16{!weight_nibbles[5] && weight_nibbles[4]}}      & rw[19:4])           |
-        ({16{!(|weight_nibbles[5:4]) && weight_nibbles[3]}} & rw[15:0])           |
-        ({16{!(|weight_nibbles[5:3]) && weight_nibbles[2]}} & {rw[11:0], 4'd0})  |
-        ({16{!(|weight_nibbles[5:2]) && weight_nibbles[1]}} & {rw[7:0], 8'd0})   |
-        ({16{!(|weight_nibbles[5:1]) && weight_nibbles[0]}} & {rw[3:0], 12'd0});
+        ({16{weight_nibbles[5]}}                           & prw[23:8])           |
+        ({16{!weight_nibbles[5] && weight_nibbles[4]}}      & prw[19:4])           |
+        ({16{!(|weight_nibbles[5:4]) && weight_nibbles[3]}} & prw[15:0])           |
+        ({16{!(|weight_nibbles[5:3]) && weight_nibbles[2]}} & {prw[11:0], 4'd0})  |
+        ({16{!(|weight_nibbles[5:2]) && weight_nibbles[1]}} & {prw[7:0], 8'd0})   |
+        ({16{!(|weight_nibbles[5:1]) && weight_nibbles[0]}} & {prw[3:0], 12'd0});
     // stage A's one adder on qb: posX = qb + W at a new entry's word 0 (t2.k 0), |z| = (qb ^ s) + s with s = qb[31] at
     // its word 1 (t2.k 1), the conditional negation in the adder's operand (no mux after it); t2.k[0] tells the two
     // apart (the other words take neither)
 `ifdef GXFU_ABS_MUT
+    wire [31:0] qa_a = (EP && em) ? eqa : qa;
+    wire [31:0] qb_a = (EP && em) ? eqb : qb;
     wire        a_zs  = t2.k[0];                                   // (mutant: z negated whatever its sign)
 `else
-    wire        a_zs  = t2.k[0] && qb[31];
+    wire [31:0] qa_a = (EP && em) ? eqa : qa;   // stage A's data: the ports, or an early run's words
+    wire [31:0] qb_a = (EP && em) ? eqb : qb;
+    wire        a_zs  = t2.k[0] && qb_a[31];
 `endif
-    wire [31:0] a_qs  = (qb ^ {32{a_zs}}) + {8'd0, qa[23:0] & {24{!t2.k[0]}}} + {31'd0, a_zs};
+    wire [31:0] a_qs  = (qb_a ^ {32{a_zs}}) + {8'd0, qa_a[23:0] & {24{!t2.k[0]}}} + {31'd0, a_zs};
     // phase 1's read data: the ports, or (BG, a background beat) the beat store
     logic [31:0] p1a, p1b;
-    logic [39:0] bm_q;                   // BSM: the store's line
     // the beat's fields (BSM: from the store's line, which every non-header beat reads; else p1a / p1b)
     wire [23:0] bt_w   = BSM ? bm_q[39:16] : p1a[23:0];                               // step 2: W
     wire [8:0]  bt_fx  = BSM ? bm_q[8:0]   : p1b[8:0];                                // step 2: FX
     wire [7:0]  bt_fy  = BSM ? bm_q[7:0]   : p1a[7:0];                                // step 3: FY
     wire [23:0] bt_fz  = BSM ? bm_q[39:16] : p1b[23:0];                               // step 3: FZ
     wire [31:0] bt_wk  = BSM ? {bm_q[9:8], bm_q[15:10], bm_q[39:16]} : p1a;           // steps 4-6: W1..W3
-    wire [23:0] zb = wbx ? {rw[23:8], rw[7:4] & {4{!weight_nibbles[5]}},
-                            rw[3:0] & {4{!(|weight_nibbles[5:4])}}} : bt_fz;
+    wire [23:0] zb = wbx ? {prw[23:8], prw[7:4] & {4{!weight_nibbles[5]}},
+                            prw[3:0] & {4{!(|weight_nibbles[5:4])}}} : bt_fz;
     logic [8:0]  zhi;
     wire  [7:0]  ybot = kb[20:13], ytop = kt[11:4];
     wire         deg2 = deg || ybot >= 8'd193;
@@ -721,22 +843,27 @@ module gpu3d_gxfu
     function automatic [SGB+2:0] bsi(input [10:0] a);             // a beat word's index: group, word 7 -> 1, 10..15 -> 2..7
         return {a[SGB+3:4], a[3] ? a[2:0] : 3'd1};
     endfunction
+    // EP: the unit's own words on the second write port go to the store as well (no beat word is on the first then)
+    // FBS: nothing else is written there (the register file's groups hold no finished words)
+    wire        bwe = FBS ? sw : we || EP && w2sel && cw;
+    wire [10:0] bwa = FBS ? swa : (EP && w2sel) ? cwa : wa;
+    wire [31:0] bwd = FBS ? swd : (EP && w2sel) ? cwd : wd;
     generate if (BSM) begin : g_bsm
-        assign bs_we = we && wa[10:9] == 2'b01 && (wa[8:4] >> SGB) == 5'd0 && (wa[3:0] == 4'(G_W) || wa[3:0] >= 4'(G_FX));
-        assign bs_wa = bsi(wa);                                  // (the simulation's bs_sim; the RAM's index is bm_wa)
+        assign bs_we = bwe && bwa[10:9] == 2'b01 && (bwa[8:4] >> SGB) == 5'd0 && (bwa[3:0] == 4'(G_W) || bwa[3:0] >= 4'(G_FX));
+        assign bs_wa = bsi(bwa);                                  // (the simulation's bs_sim; the RAM's index is bm_wa)
         always_ff @(posedge clk) sa2 <= bsi(ra);                 // (simulation and the checks only: the block registers bsi(ra))
-        wire        w13   = wa[3:0] >= 4'(G_W1) && wa[3:0] <= 4'(G_W1 + 2);
-        wire        bm_lo = wa[3:0] == 4'(G_FX) || wa[3:0] == 4'(G_FY) || w13;          // bits 9:0
+        wire        w13   = bwa[3:0] >= 4'(G_W1) && bwa[3:0] <= 4'(G_W1 + 2);
+        wire        bm_lo = bwa[3:0] == 4'(G_FX) || bwa[3:0] == 4'(G_FY) || w13;          // bits 9:0
 `ifdef GXFU_BSM_MUT
-        wire        bm_hi = wa[3:0] == 4'(G_W) || wa[3:0] == 4'(G_FZ) || w13 || wa[3:0] == 4'(G_FX);   // (mutant: FX's write over W's bits)
+        wire        bm_hi = bwa[3:0] == 4'(G_W) || bwa[3:0] == 4'(G_FZ) || w13 || bwa[3:0] == 4'(G_FX);   // (mutant: FX's write over W's bits)
 `else
-        wire        bm_hi = wa[3:0] == 4'(G_W) || wa[3:0] == 4'(G_FZ) || w13;           // bits 39:10
+        wire        bm_hi = bwa[3:0] == 4'(G_W) || bwa[3:0] == 4'(G_FZ) || w13;           // bits 39:10
 `endif
         // the line: W's for FX, FY's for FZ, else the word's own (bsi)
-        wire [SGB+2:0] bm_i = bsi(wa);
-        wire [2:0]  bm_w  = wa[3:0] == 4'(G_FX) ? 3'd1 : wa[3:0] == 4'(G_FZ) ? 3'd3 : bm_i[2:0];
-        wire [SGB+2:0] bm_wa = {wa[SGB+3:4], bm_w};
-        wire [39:0] bm_wd = {wd[23:0], wd[29:24], w13 ? wd[31:30] : wd[9:8], wd[7:0]};
+        wire [SGB+2:0] bm_i = bsi(bwa);
+        wire [2:0]  bm_w  = bwa[3:0] == 4'(G_FX) ? 3'd1 : bwa[3:0] == 4'(G_FZ) ? 3'd3 : bm_i[2:0];
+        wire [SGB+2:0] bm_wa = {bwa[SGB+3:4], bm_w};
+        wire [39:0] bm_wd = {bwd[23:0], bwd[29:24], w13 ? bwd[31:30] : bwd[9:8], bwd[7:0]};
         gpu3d_ram_be40 #(.AW(SGB + 3)) u_bsm (.clk, .we(bs_we), .be({bm_hi, bm_hi, bm_hi, bm_lo}), .waddr(bm_wa),
                                              .wdata(bm_wd), .raddr(bsi(ra)), .rdata(bm_q));
         // (the beat's fields as A and B gave them, for the range checks; the datapath takes them from bm_q below)
@@ -775,6 +902,178 @@ module gpu3d_gxfu
         assign bm_q = '0;
     end endgenerate
 
+    // the waiting group may run beside the phase 1 running: not in its list (the background's sla, the foreground's LA,
+    // which then has at most four entries)
+    logic ebl;
+    always_comb begin
+        ebl = 1'b0;
+        if (p1 && BG && bgm) begin
+`ifndef GXFU_EPBL_MUT
+            for (int k = 0; k < 4; k++) if (3'(k) < sln && sla[k] == eq_h) ebl = 1'b1;   // (mutant: a group the background phase 1 reads)
+`endif
+        end else if (p1) begin
+            if (ln > 4'd4) ebl = 1'b1;
+            for (int k = 0; k < 4; k++) if (4'(k) < ln && la[k] == {2'd0, eq_h}) ebl = 1'b1;
+        end
+    end
+    // (not as a phase starts, nor while a phase 0 is asked for or a phase 1 that cannot start beside the run; the
+    //  microcode's jc FRUN for the phase 1 running is not a request)
+    wire  ereq  = pend || run && !xarg || run && xarg && !p1 && !p1em;
+    // EP: a phase 0 asked for (now or kept) while an early run is in flight waits for it if its list (at most four
+    // entries, LA's registers) holds a group the run has in flight; otherwise the run is dropped (its groups are not done,
+    // their words are rewritten by any phase 0 that takes them) and the phase starts the next clock
+    always_comb begin
+`ifdef GXFU_EP_DROP
+        eabort = EP && em && (run && !xarg || pend) && !kill && !rst;
+        if (ln > 4'd4) eabort = 1'b0;
+        for (int k = 0; k < 4; k++) if (4'(k) < ln && la[k][4:3] == 2'd0 && efr[la[k][2:0]]) eabort = 1'b0;
+`else
+        eabort = 1'b0;
+`endif
+    end
+`ifdef GXFU_EPK_MUT
+    wire  eok   = EP && eq_n != 4'd0 && epn[eq_h] && !efr[eq_h] && !ebl && !ereq && !go && !rst;   // (mutant: beside a kill)
+`else
+    // (a group in flight waits; nor beside a kill, whose clear of phase 0 would drop the start)
+`ifdef GXFU_EP_OFF
+    wire  eok   = 1'b0;                                                    // (sim: no early runs, the rest of EP as built)
+`else
+    wire  eok   = EP && eq_n != 4'd0 && epn[eq_h] && !efr[eq_h] && !ebl && !ereq && !go && !kill && !rst;
+`endif
+`endif
+    assign ego  = eok && !p0;
+    assign echain = eok && em && a_iss && a_last;
+    assign eend = EP && p0 && em && !a_on && !a_hand && !t1.v && !t2.v && !b_on && !pw && !pw1 && !pw2 && !pw3 &&
+                  !pfx && !pfy && !pfz && !eabort;
+    generate if (EP) begin : g_ep
+`ifdef GXFU_EPP1W_MUT
+        wire push = ev && eq_n != 4'd8;                     // (mutant: after a word on the first write port too)
+`else
+        wire push = ev && eq_n != 4'd8 && !ep1[evg] && !(ec1 && wa[6:4] == evg);
+`endif
+        wire pop  = ego || echain || eskip;
+        // a group's last finished word (FY's, or FZ's when it is written) as it is written: the run is done with it
+        wire blast = wt && !pw && !pw1 && !pw2 && !pw3 && !pfx && (pfy && !pfz || !pfy && pfz) && gb[4:3] == 2'd0;
+        // the vertex words of groups 0-7 as the second write port wrote them, in two stores (an MLAB copy each) so that
+        // an entry's pair k (stage A's ports A and B) reads in one clock: store A's word k of a group is the pair's
+        // port-A word (P+3, P+1, C, C+2, T+1), store B's its port-B word (P, P+2, C+1, T; k 4's T is k 3's)
+        function automatic [3:0] eslot(input [3:0] w);     // a vertex word's slot in its store ({b, slot})
+            case (w)
+                4'(G_P + 3): return 4'h0;   4'(G_P + 1): return 4'h1;   4'(G_C):     return 4'h2;
+                4'(G_C + 2): return 4'h3;   4'(G_T + 1): return 4'h4;
+                4'(G_P):     return 4'h8;   4'(G_P + 2): return 4'h9;   4'(G_C + 1): return 4'hA;
+                default:     return 4'hB;   // G_T
+            endcase
+        endfunction
+        wire [31:0] vsa_q, vsb_q;
+        wire        vs_we = we2 && wa2[10:7] == 4'b0100 && vword(wa2[3:0]);
+        wire [3:0]  vs_sl = eslot(wa2[3:0]);
+        wire [2:0]  kb_   = ak == 3'd4 ? 3'd3 : ak;
+`ifdef GXFU_EPVS_MUT
+        gpu3d_lram #(.W(32), .AW(6)) u_vsa (.clk, .we(vs_we && !vs_sl[3]), .waddr({wa2[6:4], vs_sl[2:0]}), .wdata(wd2),
+                                            .raddr({eg, kb_}), .rdata(vsa_q));   // (mutant: k 4 reads C+2, not T+1)
+`else
+        gpu3d_lram #(.W(32), .AW(6)) u_vsa (.clk, .we(vs_we && !vs_sl[3]), .waddr({wa2[6:4], vs_sl[2:0]}), .wdata(wd2),
+                                            .raddr({eg, ak}), .rdata(vsa_q));
+`endif
+        gpu3d_lram #(.W(32), .AW(6)) u_vsb (.clk, .we(vs_we && vs_sl[3]), .waddr({wa2[6:4], vs_sl[2:0]}), .wdata(wd2),
+                                            .raddr({eg, kb_}), .rdata(vsb_q));
+        always_ff @(posedge clk) begin
+            if (a_iss && em) begin eqa_n <= vsa_q; eqb_n <= vsb_q; end
+            eqa <= eqa_n; eqb <= eqb_n;
+        end
+        always_ff @(posedge clk) begin
+            if (rst) begin
+                epn <= '0; edn <= '0; eq_n <= 4'd0; eq_r <= 3'd0; eq_w <= 3'd0; efr <= '0; efl <= '0; ep1 <= '0;
+            end else begin
+                // a group taken by the run: in flight, its words as read
+                if (ego || echain) begin epn[eq_h] <= 1'b0; efr[eq_h] <= 1'b1; efl[eq_h] <= 1'b1; end
+                // its last word written: done, unless its vertex words changed meanwhile (the clears below win)
+                if (em && blast) begin
+                    efr[gb[2:0]] <= 1'b0;
+`ifndef GXFU_EPDIRTY_MUT
+                    if (efl[gb[2:0]])
+`endif
+                        edn[gb[2:0]] <= 1'b1;
+                end
+                // a vertex word written: the group is neither waiting nor done (its last word, ev, waits again)
+                if (ev) ep1[evg] <= 1'b0;
+                if (ec1) begin epn[wa[6:4]] <= 1'b0; edn[wa[6:4]] <= 1'b0; efl[wa[6:4]] <= 1'b0; ep1[wa[6:4]] <= 1'b1; end
+                if (ec2) begin epn[wa2[6:4]] <= 1'b0; edn[wa2[6:4]] <= 1'b0; efl[wa2[6:4]] <= 1'b0; end
+                if (ecp) begin edn <= '0; efl <= '0; end
+                if (push) begin epn[evg] <= 1'b1; eq[eq_w] <= evg; eq_w <= eq_w + 3'd1; end
+                if (pop) eq_r <= eq_r + 3'd1;
+                eq_n <= eq_n + 4'(push) - 4'(pop);
+                // a foreground phase 0 takes a waiting group as a new entry: no early run for it
+                if (p0 && !em && a_iss && anew && ak == 3'd0 && read_group[4:3] == 2'd0) epn[read_group[2:0]] <= 1'b0;
+                if (eend || eabort) efr <= '0;
+            end
+        end
+`ifndef SYNTHESIS
+        // synthesis translate_off
+        longint eck = 0;
+        always_ff @(posedge clk) eck <= eck + 1;
+        logic [8:0] wm [8];                // (the group's words the second write port wrote since the first one's last)
+        logic p1_d;
+        always_ff @(posedge clk) p1_d <= p1;
+        always_ff @(posedge clk) if (!rst) begin
+            // (a write to the group as its run ends is fine: the clear below the set wins, the group is not done)
+            if (em && blast && (pw || pw1 || pw2 || pw3) && (gw == gb || gw1 == gb || gw3 == gb))
+                $error("gpu3d_gxfu EP: group %0d's last word before its A words", gb);
+            if (em && blast && !efr[gb[2:0]]) $error("gpu3d_gxfu EP: group %0d finished, not in flight", gb);
+            if (eend && efr != '0) $error("gpu3d_gxfu EP: the run ends with groups in flight (%02x) at clock %0d", efr, eck);
+            if (em && (ZSH || SHDIV)) $error("gpu3d_gxfu EP: an early run with Z on the engine's divider");
+            // (a foreground phase 1's last step leaves rd for the clock after it)
+            if (em && !p1 && rd && !p1_d) $error("gpu3d_gxfu EP: an early run on the read ports");
+            // (a vertex word on the first write port: the store misses it, ep1 keeps its group's next vertex from an early run)
+            // The three rules whose planted bugs no stream shows (GXFU_EPP1_MUT, EPP1W_MUT, FBSLA_MUT), each as the condition it needs:
+            // a phase 1 asked for while a group of its list is in the early run; a queued vertex the store has not all nine words of;
+            // a marked list word (chk_la: only without the clip unit)
+            for (int k = 0; k < 4; k++) if (em && gx && !p1 && !fin && 4'(k) < ln && ln <= 4'd4 && la[k][4:3] == 2'd0 && (efr[la[k][2:0]] || la[k][2:0] == eg))
+                $error("gpu3d_gxfu EP: a phase 1 whose group %0d is in the early run (reading %0d, in flight %02x)", la[k], eg, efr);
+            if (ec1) wm[wa[6:4]] <= 9'd0;
+            if (ec2) wm[wa2[6:4]][wa2[3:0] >= 4'd8 ? 4'd7 + 4'(wa2[0]) : wa2[3:0]] <= 1'b1;
+            if (ev && ep1[evg] && ~(wm[evg] | (ec2 && wa2[6:4] == evg ? 9'd1 << (wa2[3:0] >= 4'd8 ? 4'd7 + 4'(wa2[0]) : wa2[3:0]) : 9'd0)) != 9'd0)
+                $error("gpu3d_gxfu EP: group %0d queued with words of the first write port (%03x)", evg, wm[evg]);
+        end
+`ifdef GXFU_EP_TRC
+        longint tc = 0;
+        always_ff @(posedge clk) begin
+            tc <= tc + 1;
+            if (tc >= `GXFU_EP_TRC && tc < `GXFU_EP_TRC + 200)
+                $display("EPT %0d p0 %0d em %0d eg %0d p1 %0d bgm %0d s %0d | aon %0d ai %0d ak %0d es %0d hand %0d rdy %0d | bon %0d bc %0d dx %0d dy %0d dz %0d | w %0d%0d%0d%0d %0d%0d%0d k %0d cw %0d wf %0d | run %0d pend %0d fin %0d eqn %0d | efr %02x gb %0d bl %0d go %0d ch %0d eqh %0d epn %02x gw %0d",
+                    tc, p0, em, eg, p1, bgm, s, a_on, ai, ak, 1'b0, a_hand, a_rdy, b_on, bc, dbx, dby, dbz, pw, pw1, pw2, pw3, pfx, pfy, pfz, pk, cw, wfree, run, pend, fin, eq_n,
+                    efr, gb, blast, ego, echain, eq_h, epn, gw);
+        end
+`endif
+`ifdef GXFU_EP_PROF
+        longint n_ev = 0, n_go = 0, n_end = 0, n_ab = 0, n_skip = 0, n_hit = 0, n_new = 0, n_full = 0, n_clk = 0, n_em = 0;
+        always_ff @(posedge clk) if (!rst) begin
+            n_clk <= n_clk + 1;
+            if (ev) n_ev <= n_ev + 1;
+            if (ev && eq_n == 4'd8) n_full <= n_full + 1;
+            if (ego) n_go <= n_go + 1;
+            if (eend) n_end <= n_end + 1;
+            if (eabort) n_ab <= n_ab + 1;
+            if (eskip) n_skip <= n_skip + 1;
+            if (em) n_em <= n_em + 1;
+            if (p0 && !em && a_iss && ak == 3'd0 && edone) n_hit <= n_hit + 1;
+            if (p0 && !em && a_iss && ak == 3'd0 && anew) n_new <= n_new + 1;
+            if (n_clk[11:0] == 12'hFFF)
+                $display("EPPROF ev %0d full %0d go %0d end %0d abort %0d skip %0d em-clk %0d | fg entries: done %0d new %0d", n_ev, n_full, n_go, n_end, n_ab, n_skip, n_em, n_hit, n_new);
+        end
+`endif
+        // synthesis translate_on
+`endif
+    end else begin : g_noep
+        assign epn = '0; assign edn = '0; assign eq_n = '0; assign eq_r = '0; assign eq_w = '0; assign efr = '0; assign efl = '0; assign ep1 = '0;
+        assign eqa_n = '0; assign eqb_n = '0; assign eqa = '0; assign eqb = '0;
+        genvar eqk;
+        for (eqk = 0; eqk < 8; eqk++) begin : g_eq0
+            assign eq[eqk] = '0;
+        end
+    end endgenerate
+
     always_ff @(posedge clk) begin
         // the bounds start a clock after phase 0's go (kclr): go comes from the control store's word (run), and no
         // bound updates in the clock after it (the first read's data are 3 clocks on; a check below), so an update
@@ -786,21 +1085,21 @@ module gpu3d_gxfu
             kb <= 21'd15;             // (mutant: kb not reset)
 `endif
             weight_nibbles <= '0; deg <= 1'b0;
-        end else if (reuse_bound || b_fin) begin
+        end else if (!em && (reuse_bound || b_fin)) begin
             if ({bound_y, bound_index} < kt) kt <= {bound_y, bound_index};
             if ({bound_y, bound_x, ~bound_index} > kb) kb <= {bound_y, bound_x, ~bound_index};
             weight_nibbles <= weight_nibbles | bound_nibbles;
             deg <= deg | (bound_nibbles == 6'd0);
         end
         kclr <= go && !gx && !rst;
-        pend <= !rst && !go && !kill && (pend || run && !xarg && !p0 && !fin);
+        pend <= !rst && !go && !kill && (pend || run && !xarg && !(p0 && !em) && !fin);
         // the read tags and addresses
         rd <= rd_n; ra <= ra_n; rb <= rb_n[9:0];
-        t1.v <= a_iss; t1.nw <= anew; t1.k <= ak; t1.i <= ai;
+        t1.v <= a_iss; t1.nw <= anew; t1.k <= ak; t1.i <= ai; t1e <= em; t1g <= eg;
 `ifdef GXFU_T1G_MUT
         t2 <= {t1, ra[7:3]};                         // (mutant: the group one bit low)
 `else
-        t2 <= {t1, ra[8:4]};
+        t2 <= {t1, t1e ? {2'd0, t1g} : ra[8:4]};   // (EP: an early entry's group; ra may be a phase 1's)
 `endif
         mo <= 1'b0; ow <= 1'b0; opush <= 1'b0;
         if (wt) begin
@@ -808,11 +1107,13 @@ module gpu3d_gxfu
             else if (pfx) pfx <= 1'b0; else if (pfy) pfy <= 1'b0; else if (pfz) pfz <= 1'b0; else pk <= 1'b0;
         end
         // ---- starts
-        if (run && fin && !p0 && (!p1 || BG && bgm)) fin <= 1'b0;   // the jc falls through
+        if (run && fin && !(p0 && !em) && (!p1 || BG && bgm)) fin <= 1'b0;   // the jc falls through
         if (go && !gx) begin
-            p0 <= 1'b1; ai <= 4'd0; ak <= 3'd0; a_on <= ln != 4'd0;
+            p0 <= 1'b1; ai <= 4'd0; ak <= 3'd0; a_on <= ln != 4'd0; nw_seen <= 1'b0;
         end
         if (go && gx) begin p1 <= 1'b1; r <= 4'd0; s <= 3'd0; end
+        if (ego) begin p0 <= 1'b1; em <= 1'b1; eg <= eq_h; ai <= 4'd0; ak <= 3'd0; a_on <= 1'b1; nw_seen <= 1'b0; end
+        if (eend) begin p0 <= 1'b0; em <= 1'b0; end
         // BG: a list all in groups 0-3 goes to the background (phase 0 wrote their rows: a reused entry's group was a new
         // entry of the polygon before it); its list, LN and W-buffer bit taken
         if (BG && go && gx) begin
@@ -830,10 +1131,11 @@ module gpu3d_gxfu
         end
         // ---- stage A: the issue
         if (a_iss) begin
-            if (anew && ak == 3'd0) a_hand <= 1'b1;
+            if (anew && ak == 3'd0) begin a_hand <= 1'b1; nw_seen <= 1'b1; end
             if (a_last) begin
-                ak <= 3'd0; ai <= ai + 4'd1;
-                if (ai + 4'd1 == ln) a_on <= 1'b0;
+                ak <= 3'd0; ai <= em ? 4'd0 : ai + 4'd1;
+                if (em ? !echain : ai + 4'd1 == ln) a_on <= 1'b0;
+                if (echain) eg <= eq_h;
             end else ak <= ak + 3'd1;
         end
         // ---- stage A: the data
@@ -846,13 +1148,15 @@ module gpu3d_gxfu
                 if (t2.k == 3'd0) aw <= qa[23:0];
                 if (t2.k == 3'd1) ts[8:0] <= qb[8:0];             // (mutant: a reused entry's FX a word late)
 `else
-                if (t2.k == 3'd0) begin aw <= qa[23:0]; ts[8:0] <= qb[8:0]; end
+                if (t2.k == 3'd0) begin
+                    aw <= FBS ? bm_q[39:16] : qa[23:0]; ts[8:0] <= FBS ? bm_q[8:0] : qb[8:0];
+                end
 `endif
             end else case (t2.k)
                 3'd0: begin
                     logic [23:0] w_;
                     logic        big;
-                    w_ = qa[23:0];
+                    w_ = qa_a[23:0];
                     big = w_ >= 24'h10000;
                     aw <= w_; awb <= big;
                     apx <= big ? a_qs >> 1 : a_qs;          // (posX: qb + W)
@@ -860,15 +1164,15 @@ module gpu3d_gxfu
                 end
                 3'd1: begin
                     logic [31:0] py;
-                    py = {8'd0, aw} - qa;
+                    py = {8'd0, aw} - qa_a;
                     apy <= awb ? py >> 1 : py;
-                    azn <= qb[31];
+                    azn <= qb_a[31];
                     anz <= {a_qs, 14'd0};                     // (|z|)
                     a_rdy <= 1'b1; a_i <= t2.i;
                 end
-                3'd2: begin fr <= fcol(qa); fg <= fcol(qb); pw1 <= 1'b1; gw1 <= t2.g; end
-                3'd3: begin fb <= fcol(qa); ts <= qb[15:0]; pw2 <= 1'b1; end
-                default: begin tt <= qa[15:0]; pw3 <= 1'b1; gw3 <= t2.g; end
+                3'd2: begin fr <= fcol(qa_a); fg <= fcol(qb_a); pw1 <= 1'b1; gw1 <= t2.g; end
+                3'd3: begin fb <= fcol(qa_a); ts <= qb_a[15:0]; pw2 <= 1'b1; end
+                default: begin tt <= qa_a[15:0]; pw3 <= 1'b1; gw3 <= t2.g; end
             endcase
         end
         // ---- stage B
@@ -898,7 +1202,7 @@ module gpu3d_gxfu
         end
         // ---- phase 0's end: everything read and finished: the key is queued behind B's last words; the phase ends as
         // the key is written
-        if (p0 && !a_on && !a_hand && !t1.v && !t2.v && !b_on && !pw && !pw1 && !pw2 && !pw3 && !kdone) begin
+        if (p0 && !em && !a_on && !a_hand && !t1.v && !t2.v && !b_on && !pw && !pw1 && !pw2 && !pw3 && !kdone) begin
             pk <= 1'b1; kdone <= 1'b1;
         end
         if (pk && wt && !(pw || pw1 || pw2 || pw3 || pfx || pfy || pfz)) begin p0 <= 1'b0; fin <= 1'b1; kdone <= 1'b0; end
@@ -907,7 +1211,10 @@ module gpu3d_gxfu
             s <= s + 3'd1;
             case (s)
                 3'd2: begin
-                    if (!hdr) begin aw <= bt_w; ts[8:0] <= bt_fx; end
+                    if (!hdr) begin
+                        if (EP) begin p1w <= bt_w; p1fx <= bt_fx; end
+                        else begin aw <= bt_w; ts[8:0] <= bt_fx; end
+                    end
                     // BG: TEXP's read is the header's last on the ports (they serve it at step 3): the jc falls through
                     // at step 3 and the microcode reads from step 4. With no record held now, step 3 writes the
                     // header's first word (only a push makes po_valid, and this phase has made none), so no restart
@@ -924,7 +1231,7 @@ module gpu3d_gxfu
 `ifndef GXFU_BG_FIN_MUT
                           if (BG && bgm && hdr && !fin) fin <= 1'b1;
 `endif
-                          owd <= hdr ? qa : {zb[14:0], bt_fy, rfx};
+                          owd <= hdr ? qa : {zb[14:0], bt_fy, prfx};
                           zhi <= zb[23:15];
                       end
                 3'd4: begin ow <= 1'b1; owd <= hdr ? qa : {7'd0, finw, zhi} | bt_wk; end
@@ -941,9 +1248,11 @@ module gpu3d_gxfu
 `ifdef GXFU_KILL_MUT
         if (rst) begin                              // (mutant: a dropped phase 0 runs on)
 `else
-        if (rst || kill) begin
+        if (rst || pdrop) begin
+            em <= 1'b0;
 `endif
-            p0 <= 1'b0; fin <= 1'b0; a_on <= 1'b0; a_hand <= 1'b0; a_rdy <= 1'b0; b_on <= 1'b0;
+            if (!(EP && em)) fin <= 1'b0;           // (an early run's drop keeps a foreground phase 1's fin)
+            p0 <= 1'b0; a_on <= 1'b0; a_hand <= 1'b0; a_rdy <= 1'b0; b_on <= 1'b0;
             pw <= 1'b0; pw1 <= 1'b0; pw2 <= 1'b0; pw3 <= 1'b0; pfx <= 1'b0; pfy <= 1'b0; pfz <= 1'b0; pk <= 1'b0;
             kdone <= 1'b0; t1.v <= 1'b0; t2.v <= 1'b0; mo <= 1'b0;
             if (!p1 || rst) rd <= 1'b0;
@@ -953,46 +1262,51 @@ module gpu3d_gxfu
 `ifndef SYNTHESIS
     // synthesis translate_off
     always_ff @(posedge clk) if (!rst) begin
-        if (p0 && p1) $error("gpu3d_gxfu: overlapping finish phases");
+        if (p0 && p1 && !em) $error("gpu3d_gxfu: overlapping finish phases");
         if (go && !gx && (ln > 4'd10 || !(cs == 2'd0 || cs == 2'd2)))
             $error("gpu3d_gxfu: phase 0 with LN %0d CS %0d", ln, cs);
-        if (wt && wa[10:9] == 2'b01 && wa[3:0] == 4'(G_FX) && wd > 32'h1FF) $error("gpu3d_gxfu: FX word %08x", wd);
-        if (wt && wa[10:9] == 2'b01 && wa[3:0] == 4'(G_FY) && wd > 32'hFF) $error("gpu3d_gxfu: FY word %08x", wd);
-        if (we && wa[10:9] == 2'b01 && wa[3:0] == 4'(G_FZ) && wd > 32'hFFFFFF && wt) $error("gpu3d_gxfu: FZ word %08x", wd);
+        if (wt && bwa[10:9] == 2'b01 && bwa[3:0] == 4'(G_FX) && bwd > 32'h1FF) $error("gpu3d_gxfu: FX word %08x", bwd);
+        if (wt && bwa[10:9] == 2'b01 && bwa[3:0] == 4'(G_FY) && bwd > 32'hFF) $error("gpu3d_gxfu: FY word %08x", bwd);
+        if (bwe && bwa[10:9] == 2'b01 && bwa[3:0] == 4'(G_FZ) && bwd > 32'hFFFFFF && wt) $error("gpu3d_gxfu: FZ word %08x", bwd);
         if (we && (wa == A_FACING || wa == A_TRT || wa == A_TRA) && wd > 32'd1) $error("gpu3d_gxfu: flag word %08x at %03x", wd, wa);
         if (we && wa == A_TEXPAL && wd > 32'h1FFF) $error("gpu3d_gxfu: TEXPAL %08x", wd);
         // phase 1 reads FX, FY and FZ as their bit fields: the words a beat takes must be in range
         if (p1 && s == 3'd2 && !hdr && (p1b > 32'h1FF || p1a > 32'hFFFFFF)) $error("gpu3d_gxfu: beat W %08x FX %08x", p1a, p1b);
         if (p1 && s == 3'd3 && !hdr && ofree && (p1a > 32'hFF || !wbx && p1b > 32'hFFFFFF)) $error("gpu3d_gxfu: beat FY %08x FZ %08x", p1a, p1b);
-        if (we && !wt && (p0 || p1 && !(BG && bgm)) && wa[10:9] == 2'b01 && (!BG8 || inlist(wa[8:4])))
+        if (we && (FBS || !(wt && !(EP && w2sel))) && (p0 || p1 && !(BG && bgm)) && wa[10:9] == 2'b01 && (em ? 1'b0 : !BG8 || inlist(wa[8:4])))   // (EP: a vertex word to a group in flight: not done, efl)
             $error("gpu3d_gxfu: a group write %03x by the engine while the unit runs", wa);
         // BG: only phase 0 writes the beat words of groups 0-3 (the store is their copy); a background phase 1 reads
         // rows phase 0 wrote; the header's palette and facing do not change before it reads them
         // (BG8, the split: a write to a row the phase reads; others' rows change beside it: COPYV's 4-5, BOX_TEST's
         // 6-7 when the phase's list has none of them)
-        if (BG && bs_we && p1 && bgm && (!BG8 || slist(wa[8:4])))
-            $error("gpu3d_gxfu BG: a write %03x to a beat word while a background phase 1 reads the store", wa);
+        if (BG && bs_we && p1 && bgm && (!BG8 || slist(bwa[8:4])))
+            $error("gpu3d_gxfu BG: a write %03x to a beat word while a background phase 1 reads the store", bwa);
         if (BG && p1 && bgm && rd && !hdr) $error("gpu3d_gxfu BG: a background beat on the ports");
         if (BG && p1 && bgm && hdr && we && (wa == A_TEXPAL || wa == A_FACING))
             $error("gpu3d_gxfu BG: a write to %03x before the background header read it", wa);
         if (BG && go && gx) for (int k = 0; k < 4; k++)
             if (4'(k) < ln && la[k][4:BGG] == '0 && !bs_sim[la[k][2:0]]) $error("gpu3d_gxfu BG: group %0d's rows not written", la[k]);
         if (reuse_bound && b_fin) $error("gpu3d_gxfu: two bounds updates in one clock");
-        if (p0 && we && wa == A_CS && wd[1:0] != cs)
+        if (FBS && !BSM) $error("gpu3d_gxfu: FBS without the beat store");
+        if (FBS && p0 && !em && a_iss && !anew && read_group < 5'd8 && !bs_sim[read_group[2:0]]) $error("gpu3d_gxfu FBS: a reused entry's group %0d never finished", read_group);
+        if (p0 && !em && we && wa == A_CS && wd[1:0] != cs)
             $error("gpu3d_gxfu: retained-entry count changed during finish");
         if (ZSH && !SHDIV && b_on && we && wa == A_FATTR && wd[1] != wbuf)
             $error("gpu3d_gxfu: W-buffer mode changed while holding a finish result");
         if (!SHDIV && !XY1 && (dsx || dsy) && (bden[0] || bden == '0))
             $error("gpu3d_gxfu: invalid X/Y divisor");
         if (dsx && dbx || dsy && dby || dsz && dbz) $error("gpu3d_gxfu: a division started on a busy divider");
-        if ((go || kclr) && (t2.v || b_fin)) $error("gpu3d_gxfu: a bound update at phase 0's start");
+        if ((go || kclr) && (t2.v || b_fin) && !em) $error("gpu3d_gxfu: a bound update at phase 0's start");
         if (kclr && (pk || p1)) $error("gpu3d_gxfu: the bounds read as they restart");
     end
     logic [7:0] bs_sim = 8'd0;          // BG (simulation): groups whose rows phase 0 (BG8: or COPYV) wrote since the reset
-    always_ff @(posedge clk) if (rst) bs_sim <= 8'd0; else if (BG && (wt || BG8) && bs_we && bs_wa[2:0] == 3'd3 && wa[8:BGG+4] == '0) bs_sim[wa[BGG+3:4]] <= 1'b1;   // (FY's word; BG8: COPYV's too)
+    always_ff @(posedge clk) if (rst) bs_sim <= 8'd0; else if (BG && (wt || BG8) && bs_we && bs_wa[2:0] == 3'd3 && bwa[8:BGG+4] == '0) bs_sim[bwa[BGG+3:4]] <= 1'b1;   // (FY's word; BG8: COPYV's too)
+    logic [4:0] la_sim [10];
+    always_ff @(posedge clk) for (int k = 0; k < 10; k++) if (we && la_ok && wa == A_LA + 11'(k)) la_sim[k] <= wd[8:4];
+    always_ff @(posedge clk) if (!rst && rd && p0 && list_index < 4'd10 && la_q != la_sim[list_index]) $error("gpu3d_gxfu: list entry %0d reads %0d, not %0d", list_index, la_q, la_sim[list_index]);
     function automatic logic inlist(input [4:0] g);   // (BG8: the split's front writes the other set's groups meanwhile)
         inlist = 1'b0;
-        for (int k = 0; k < 10; k++) if (4'(k) < ln && la[k] == g) inlist = 1'b1;
+        for (int k = 0; k < 10; k++) if (4'(k) < ln && la_sim[k] == g) inlist = 1'b1;
     endfunction
     function automatic logic slist(input [4:0] g);    // a group in the background phase 1's list (sla, sln)
         slist = 1'b0;

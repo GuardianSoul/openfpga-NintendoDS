@@ -18,7 +18,7 @@ fi
 rc=0
 for cfg in 0:4 1:4 0:6 1:6; do      # B8:chip 1's burst latency (6: its data phase 2 clocks after chip 0's)
     b8=${cfg%:*} l1=${cfg#*:}
-    verilator --binary --timing -O2 -j 4 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+    tools/verilator-locked --binary --timing -O2 -j 4 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
         --top-module tb_b8_eq -GB8=$b8 -GSTREAM=$b8 -GSTRICT=1 -GL1=$l1 --Mdir "$out/obj$b8" rtl/mem/psx_pq_psram.sv "$out/old.sv" "$out/new.sv" \
         sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_b8_eq.sv > "$out/build$b8.log" 2>&1 \
         || { grep -E "%Error" "$out/build$b8.log" | head >&2; exit 2; }

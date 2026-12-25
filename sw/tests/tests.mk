@@ -5,7 +5,7 @@
 
 DT        := build/ds-tests
 DT_SRC    := sw/tests
-DT_ROMS   := hello irq sys cart g3d plane cputime latch win dmacpu g3dtex affdma dmau unitmem unitgx unita7 unitcpu mathprobe rtcprobe
+DT_ROMS   := hello irq sys cart g3d plane cputime latch win dmacpu g3dtex affdma dmau unitmem unitio unitph unitvr unitgx unita7 unitcpu mathprobe rtcprobe gbaslot gbasave ssdma ssgx capstale pwroff wifiram
 DT_A7_w   := 0x037F8000
 DT_A7_m   := 0x02380000
 DT_CODE_hello := TSHE
@@ -22,12 +22,27 @@ DT_CODE_win   := TSWN
 DT_CODE_affdma := TSAD
 DT_CODE_dmau  := TSDU
 DT_CODE_unitmem := TSUM
+DT_CODE_unitio := TSUI
+DT_CODE_unitph := TSUP
+DT_CODE_unitvr := TSUV
 DT_CODE_unitgx := TSUG
 DT_CODE_unita7 := TSU7
 DT_CODE_unitcpu := TSUC
 DT_CODE_mathprobe := TSMP
 DT_CODE_rtcprobe := TSRT
+DT_CODE_gbaslot := TSGB
+DT_CODE_gbasave := TSGS
+DT_CODE_ssdma := TSSD
+DT_CODE_ssgx := TSSG
+DT_CODE_capstale := TSCS
+DT_CODE_cheat := TSCH
+DT_CODE_cheatoff := TSCH
+DT_CODE_wifiram := TSWR
+DT_CODE_mainfill := TSMF
+DT_CODE_sndload := TSSL
 DT_PAT_cart   := --pattern 0x20000:0x10000
+DT_CODE_pwroff := TSPO
+DT_PAT_pwroff := --pattern 0x20000:0x10000
 
 DT_CF     := -O2 -marm -ffreestanding -fno-builtin -nostdlib -fno-pic -mfloat-abi=soft \
              -fno-unwind-tables -fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter
@@ -69,6 +84,9 @@ $(DT)/$(3).nds: $(DT)/$(3)/arm9.elf $(DT)/$(3)/arm7.elf tools/ds-tests/mknds.py
 endef
 $(foreach r,$(DT_ROMS),$(eval $(call DT_ROM,$(r),w,$(r))))
 $(foreach r,$(DT_ROMS),$(eval $(call DT_ROM,$(r),m,$(r)_m7)))
+# cheat: needs its cheat file and the core's CHEATS (docs/results/cheats-20261222), so not among ds-tests' ROMs
+$(eval $(call DT_ROM,cheat,w,cheat))
+$(eval $(call DT_ROM,cheatoff,w,cheatoff))
 
 # Golden check in melonDS (census runner, tools/melonds-census/README.md):
 # 120 frames per ROM, a screenshot every 30 frames, a savestate at frame 119
@@ -76,7 +94,7 @@ $(foreach r,$(DT_ROMS),$(eval $(call DT_ROM,$(r),m,$(r)_m7)))
 CENSUS   ?= $(HOME)/Git/NDS_Pocket/build/census-melonds/build/census
 DS_BIOS  ?= $(HOME)/Git/NDS_Pocket/roms
 ds-tests-melonds: ds-tests
-	@for r in $(DT_ROMS); do for v in "" _m7; do \
+	@for r in $(filter-out pwroff,$(DT_ROMS)); do for v in "" _m7; do \
 	    $(PYTHON) tools/ds-tests/check.py --census $(CENSUS) --bios $(DS_BIOS) \
 	        --rom $(DT)/$$r$$v.nds --out $(DT)/melonds/$$r$$v || exit 1; \
 	done; done

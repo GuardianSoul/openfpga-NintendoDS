@@ -53,7 +53,7 @@ FILES = ['rtl/arm/arm_pkg.sv','rtl/gpu2d/gpu2d_pkg.sv','rtl/gpu2d/gpu2d_ram.sv',
  'rtl/ds/nds_ram.sv','rtl/sys/sys_ram.sv','rtl/ds/nds_lcache.sv','rtl/arm/arm_thumb.sv','rtl/arm/arm_mul.sv','rtl/arm/arm7_ds.sv',
  'rtl/ds/nds_arm7_port.sv','rtl/ds/nds_fabric.sv','rtl/ds/nds_vram.sv','rtl/pocket/nds_x2b.sv','rtl/pocket/nds_cdc.sv',
  'rtl/pocket/nds_sdram_bus.sv','rtl/pocket/nds_sdram_mc.sv','rtl/pocket/nds_psram.sv','rtl/mem/psx_pq_psram.sv',
- 'rtl/ds/nds_io.sv','rtl/sys/nds_sys.sv','rtl/sys/sys_timers.sv','rtl/sys/sys_math.sv','rtl/sys/sys_irq.sv','rtl/sys/sys_ipc.sv','rtl/sys/sys_dma.sv','rtl/ds/nds_dsp_add.sv',
+ 'rtl/ds/nds_io.sv','rtl/sys/nds_sys.sv','rtl/sys/sys_timers.sv','rtl/sys/sys_math.sv','rtl/sys/sys_irq.sv','rtl/sys/sys_ipc.sv','rtl/sys/sys_dma.sv','rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv',
  'sim/phase1/sim_prims.sv','sim/phase1/sdram_chip_model.sv','sim/ds/a7_vram_read/cram_model.sv','sim/ds/a7_vram_read/pin_memory.sv']
 
 def call(argv, tag, expect_failure=False):

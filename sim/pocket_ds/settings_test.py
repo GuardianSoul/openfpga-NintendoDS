@@ -21,14 +21,14 @@ F = 'rtl/pocket/nds_controls.sv'
 MUTANTS = [
     ('rtl/pocket/nds_controls.sv', "wire c_touch = |combos[5:2];", "wire c_touch = combos[3];"),
     # the two SELECT switches (#746): A/B/X/Y combos always off; L/R never off; A/B/X/Y never off; the switches crossed
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}})",
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
      ".combo_enable({{4{1'b0}}, {2{!combo_sel[0]}}})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{!combo_sel[1] && !top_only}}, 2'b11})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{!top_only}}, {2{!combo_sel[0]}}})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1] && !top_only}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{!combo_sel[0] && !top_only}}, {2{!combo_sel[1]}}})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
+     ".combo_enable({{4{!combo_sel[1]}}, 2'b11})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
+     ".combo_enable({6'b111111} & {{4{1'b1}}, {2{!combo_sel[0]}}})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
+     ".combo_enable({{4{!combo_sel[0]}}, {2{!combo_sel[1]}}})"),
     ('rtl/pocket/nds_controls.sv', "assign pen = touch && (g_vis || |(fb & g_pen)) || pen_ana;",
      "assign pen = touch && g_vis || pen_ana;"),
     # gestures (A/B/X/Y in Touch Mode): Button held back; a circle that doesn't repeat while held; an 80 px
@@ -57,20 +57,20 @@ MUTANTS = [
      "else if (act_p) layout <= layout == 2'd2 ? 2'd0 : layout + 1'b1;"),
     ('sim/pocket_ds/tb_settings.sv', "SET_DPAD_CURSOR_IDX:   set_a[SET_DPAD_CURSOR_BIT +: SET_DPAD_CURSOR_W]",
      "SET_DPAD_CURSOR_IDX:   set_a[SET_SELECT_LR_BIT +: SET_DPAD_CURSOR_W]"),
-    # top only (2026-10-28): touch applied anyway; A/B/X/Y still combos there
+    # top only (2026-10-28): touch applied anyway
     ('rtl/pocket/nds_controls.sv', "assign touch = touch_on && !top_only;", "assign touch = touch_on;"),
-    ('rtl/pocket/nds_controls.sv', "{{4{!combo_sel[1] && !top_only}}", "{{4{!combo_sel[1]}}"),
+    # the Touch Toggle while the bottom screen is hidden (2026-12-17): not shown; not put back; put back over a layout
+    # chosen meanwhile; PiP's small screen not shown, not hidden again
+    (F, "if (two_on) pip_hid <= 0; else layout <= 2'd0;", "if (pip_on) pip_hid <= 0;"),
+    (F, "if (back_top) layout <= 2'd1;", ""),
+    (F, "if (act_n || act_p || act_r || dp_go || st_go || set_new && layout_set != layout_q) begin", "if (0) begin"),
+    (F, "if (two_on) pip_hid <= 0; else layout <= 2'd0;", "if (!two_on) layout <= 2'd0;"),
+    (F, "if (back_hid) pip_hid <= 1;", ""),
     # the sticks: taken from any controller type; no hysteresis; the right stick ignoring the dead zone
     ('rtl/pocket/nds_controls.sv', "ana1 <= apf_type == 4'h3;", "ana1 <= 1'b1;"),
     ('rtl/pocket/nds_controls.sv', "sdir[LEFT]  <= sdir[LEFT]  ? lx < 5'd11 : lx < 5'd8;", "sdir[LEFT]  <= lx < 5'd8;"),
     ('rtl/pocket/nds_controls.sv', "rate = m > 4'd4 ? m - 4'd4 : 4'd0;", "rate = m;"),
     ('rtl/pocket/nds_controls.sv', "wire pen_ana = ana && !top_only && !setup && buttons[R3];", "wire pen_ana = ana && !setup && buttons[R3];"),
-    # Screen Toggle L3 (2026-11-27): R3 instead of L3; L3 live in every mode; L3 by level (repeats while held);
-    # L3 going backwards; R3 no pen in L3 mode
-    ('rtl/pocket/nds_controls.sv', "wire l3_up = toggle == 2'd2 && docked[2] && !l3_d;", "wire l3_up = toggle == 2'd2 && docked[3] && !l3_d;"),
-    ('rtl/pocket/nds_controls.sv', "wire l3_up = toggle == 2'd2 && docked[2] && !l3_d;", "wire l3_up = docked[2] && !l3_d;"),
-    ('rtl/pocket/nds_controls.sv', "wire l3_up = toggle == 2'd2 && docked[2] && !l3_d;", "wire l3_up = toggle == 2'd2 && docked[2] && frame;"),
-    ('rtl/pocket/nds_controls.sv', "wire pen_ana = ana && !top_only && !setup && buttons[R3];", "wire pen_ana = ana && !top_only && !setup && buttons[R3] && toggle != 2'd2;"),
     # Screen Rotation and the swipes (2026-11-29): left and right crossed; rotation ignored; circles turned as well
     ('rtl/pocket/nds_controls.sv', "(rotate_right ? 2'd1 : rotate_left ? 2'd3 : 2'd0)", "(rotate_right ? 2'd3 : rotate_left ? 2'd1 : 2'd0)"),
     ('rtl/pocket/nds_controls.sv', "(rotate_right ? 2'd1 : rotate_left ? 2'd3 : 2'd0)", "2'd0"),
@@ -100,31 +100,38 @@ MUTANTS = [
     (F, "else if (io_we1 && io_wd[15] || act_n || act_p || act_r) setup <= 0;", "else if (act_n || act_p || act_r) setup <= 0;"),
     (F, "else if (io_we1 && io_wd[15] || act_n || act_p || act_r) setup <= 0;", "else if (io_we1 && io_wd[15]) setup <= 0;"),
     (F, "else if (io_we1 && io_wd[15] || act_n || act_p || act_r) setup <= 0;", "else if (io_we1 && io_wd[15] || act_n || act_p || act_r) begin setup <= 0; touch_on <= 0; end"),
-    (F, "begin touch_on <= !touch_on; setup <= 0; end", "touch_on <= !touch_on;"),
+    (F, "touch_on <= !touch_on || top_only; setup <= 0;", "touch_on <= !touch_on || top_only;"),
     (F, "keys & ~{setup, 7'd0,", "keys & ~{8'd0,"),
     (F, "dpad == 2'd0 && !setup ? 4'h0", "dpad == 2'd0 ? 4'h0"),
     (F, "!top_only && !setup && buttons[R3]", "!top_only && buttons[R3]"),
     (F, "rotation == 2'd2 && !setup;", "rotation == 2'd2;"),
     (F, "wire top_only = !setup && (", "wire top_only = ("),
-    # the shoulders: L and R acting while held; the pair read as a step; the ring and the hide toggle
-    (F, "wire act_p = !sh_held && sh == 2'b01;", "wire act_p = sh == 2'b01;"),
-    (F, "wire act_r = !sh_held && sh == 2'b11;", "wire act_r = 1'b0;"),
+    # the shoulders: L and R acting while held; the pair read as a step
+    (F, "wire act_p = sh_go && sh == 2'b01;", "wire act_p = sh == 2'b01;"),
+    (F, "wire act_r = sh_go && sh == 2'b11;", "wire act_r = 1'b0;"),
     (F, "sh <= reset || !sh_held ? 2'd0 : sh | combos[1:0];", "sh <= reset || !sh_held ? 2'd0 : combos[1:0];"),
-    (F, "pip_hid <= 0; corner <= act_n ?", "corner <= act_n ?"),
-    (F, "corner <= act_n ? corner + 2'd1 : corner - 2'd1;", "corner <= act_n ? corner - 2'd1 : corner + 2'd1;"),
-    (F, "if (act_r) pip_hid <= !pip_hid;", "if (act_r) begin pip_hid <= !pip_hid; corner <= 0; end"),
+    # Picture in Picture (the buttons in full: pip_ctl_test.py): no swap; no hide; Left and Right crossed; the transparency
+    # wrapping; steps while hidden; a step in Focused Screen
+    (F, "if (act_r) pip_hid <= !pip_hid;\n                else if (act_n || act_p) focus_bot <= !focus_bot;", "if (act_r) pip_hid <= !pip_hid;"),
+    (F, "if (act_r) pip_hid <= !pip_hid;\n                else if", "if"),
+    (F, "7'b1000_010: pip_move = 3'd1", "7'b1000_010: pip_move = 3'd0"),
+    (F, "pip_alpha[2] ? 3'd0", "pip_alpha[2] ? 3'd4"),
+    (F, ".dpad_combo_enable(pip_on && !pip_hid && !combo_sel[0])", ".dpad_combo_enable(pip_on && !combo_sel[0])"),
+    (F, "wire two_on = pip_on || focus_on;", "wire two_on = pip_on;"),
     # Ignore Screen Rotation for the D-pad or the right stick.
     ('rtl/pocket/nds_controls.sv', "wire rotate_left = rotation == 2'd1 && !setup, rotate_right = rotation == 2'd2 && !setup;",
      "wire rotate_left = 1'b0, rotate_right = 1'b0;"),
     ('rtl/pocket/nds_controls.sv', "|apf_joy[2:0], cursor_stick, apf_joy[15:11]",
      "|apf_joy[2:0], {ry_in, rx_in}, apf_joy[15:11]"),
+    # Close Lid written into Mark Points' bit
+    ('sim/pocket_ds/tb_settings.sv', "set_a[SET_CLOSE_LID_BIT +: SET_CLOSE_LID_W]", "set_a[SET_SETUP_POINTS_BIT +: SET_CLOSE_LID_W]"),
 ]
 
 
 def run(d):
     obj = d / 'obj'
-    cmd = [str(TOOLS / 'verilator'), '--binary', '--timing', '-Wno-fatal', '-Wno-WIDTHEXPAND', '-Wno-WIDTHTRUNC',
-           '--top-module', 'tb_settings', '-I' + str(ROOT / 'rtl/pocket'), '--Mdir', str(obj),
+    cmd = [str(TOOLS / 'verilator'), '--binary', '--timing', '-j', '6', '-Wno-fatal', '-Wno-WIDTHEXPAND', '-Wno-WIDTHTRUNC',
+           '--top-module', 'tb_settings', *os.environ.get('DEFS', '').split(), '-I' + str(ROOT / 'rtl/pocket'), '--Mdir', str(obj),
            *[str(d / s) for s in SRCS]]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
@@ -149,10 +156,14 @@ def main():
         sys.exit(1)
     res = run(tree('ref'))
     print('reference:', res)
-    if res != 'PASS':
-        sys.exit(1)
+    if res != 'PASS' or os.environ.get('REF_ONLY'):     # (REF_ONLY=1: no planted bugs; DEFS: more Verilator arguments)
+        sys.exit(res != 'PASS')
     missed = 0
+    for f, old, new in MUTANTS:                     # (before the long part: each still names one place)
+        assert (ROOT / f).read_text().count(old) == 1, old
+    first = int(sys.argv[1]) if len(sys.argv) > 1 else 0    # (settings_test.py N: from planted bug N on)
     for i, (f, old, new) in enumerate(MUTANTS):
+        if i < first: continue
         d = tree(f'mut{i}')
         s = (d / f).read_text()
         assert s.count(old) == 1, old
@@ -161,8 +172,8 @@ def main():
         shutil.rmtree(d, ignore_errors=True)        # (200 MB each)
         caught = res.startswith('FAIL')
         missed += not caught
-        print(f'{i} {"caught" if caught else "MISSED"} [{new[:60]}] {res[:80]}')
-    print(f'{len(MUTANTS) - missed} of {len(MUTANTS)} caught')
+        print(f'{i} {"caught" if caught else "MISSED"} [{new[:60]}] {res[:80]}', flush=True)
+    print(f'{len(MUTANTS) - first - missed} of {len(MUTANTS) - first} caught')
     sys.exit(1 if missed else 0)
 
 

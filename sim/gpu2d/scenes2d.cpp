@@ -384,9 +384,9 @@ std::vector<Segment> builtin_scenes()
                 else if (kind == 2) b.oam(e, 0, 0, 1, 0);
                 else b.oam(e, 3, 2, 1, 1);
                 b.blend_rand(e);
-                b.w16(e, 0x04C, b.rng.r(256));
+                b.w16(e, 0x04C, b.rng.r(65536));   // BG and OBJ mosaic sizes
             }
-            b.perline = [](u32 y, B& b) { if (y % 40 == 7) b.w16(b.rng.r(2), 0x04C, b.rng.r(256)); };
+            b.perline = [](u32 y, B& b) { if (y % 40 == 7) b.w16(b.rng.r(2), 0x04C, b.rng.r(65536)); };
             add(b);
         }
     // VRAM, ext palettes, palette and OAM rewritten between lines: a cache or
@@ -549,6 +549,86 @@ std::vector<Segment> builtin_scenes()
         Segment s2 = b.build();
         s1.steps.insert(s1.steps.end(), s2.steps.begin(), s2.steps.end());
         out.push_back(s1);
+    }
+    // ext palettes (gpu2d_bg EHASH): four 8bpp text layers a side with their palettes in slots 0-3. ext-twin: slot 2
+    // palette 14 and slot 3 palette 15 alone (the same places under HASH 2). ext-all: every palette. Mid-frame: the
+    // palettes rewritten through the LCDC view (line 60: a bank taken away and given back), another bank's palettes by a
+    // VRAMCNT change alone (line 100), BG0 moved to slot 2 (BGCNT bit 13, line 130), a map written in the visible lines (150)
+    for (int v = 0; v < 2; v++)
+    {
+        B b(v ? "ext-all" : "ext-twin", 920 + v);
+        b.memory();
+        for (int e = 0; e < 2; e++)
+        {
+            u8* bg = e ? b.m->bbg : b.m->abg;
+            for (int l = 0; l < 4; l++)
+                for (int i = 0; i < 0x800; i += 2)
+                {
+                    u32 p = v ? b.rng.r(16) : l == 2 ? 14 : 15;
+                    u16 t = b.rng.r(256) | p << 12;
+                    bg[l * 0x800 + i] = t; bg[l * 0x800 + i + 1] = t >> 8;
+                }
+            b.w32(e, 0, disp(0, v ? 15 : 12) | 1u << 30);
+            for (int l = 0; l < 4; l++) { b.w16(e, 0x008 + l * 2, l | 1 << 2 | 1 << 7 | l << 8); b.w16(e, 0x010 + l * 4, l * 3); b.w16(e, 0x012 + l * 4, l * 5); }
+            b.w16(e, 0x050, 0);
+        }
+        b.perline = [](u32 y, B& b) {
+            for (int e = 0; e < 2; e++)
+            {
+                u8* x = e ? b.m->bbgext : b.m->abgext;
+                if (y == 60) b.poke(x, 32768, 4);
+                if (y == 100) b.poke(x, 32768, -2);
+                if (y == 130) b.w16(e, 0x008, 0 | 1 << 2 | 1 << 7 | 1 << 13);
+                if (y == 150) b.poke((e ? b.m->bbg : b.m->abg) + 0x1000, 0x800, e);
+            }
+        };
+        add(b);
+    }
+    // the BG texel cache over a whole turn of its generation counter (1,023 restarts): 8bpp tiles all over the cache on
+    // line 0, then only the backdrop with a VRAM write in each VBlank (a restart), the tiles rewritten meanwhile, then the
+    // tiles again 1,022 / 1,023 / 1,024 restarts on: an entry the scrubber missed would be current again
+    for (u32 turn = 1022; turn <= 1024; turn++)
+    {
+        B b("tile-turn-" + std::to_string(turn), 940);
+        b.memory();
+        for (int e = 0; e < 2; e++)
+        {
+            u8* bg = e ? b.m->bbg : b.m->abg;
+            for (int i = 0; i < 0x2000; i += 2) { u16 t = b.rng.r(256); bg[i] = t; bg[i + 1] = t >> 8; }
+            b.w32(e, 0, disp(0, 15));
+            for (int l = 0; l < 4; l++) { b.w16(e, 0x008 + l * 2, l | (1 + (l & 1)) << 2 | 1 << 7 | l << 8); b.w16(e, 0x010 + l * 4, 0); b.w16(e, 0x012 + l * 4, l * 8); }
+            b.w16(e, 0x050, 0);
+        }
+        b.ylo = b.yhi = 8;                  // (the layers are on from the third line; run as line 0, whose writes are VBlank's)
+        Segment s = b.build();
+        s.steps[0].st.line = 0;
+        Step on = s.steps[0], offs = on;
+        for (int e = 0; e < 2; e++) offs.st.e[e].layer_enable = 0;
+        if (turn == 1022)
+        {
+            // tile-write: the same tiles rewritten while cached: engine A's and B's in VBlank, A's through the LCDC view, B's in the visible lines
+            Segment w = s;
+            w.name = "tile-write";
+            for (int k = 0; k < 5; k++)
+            {
+                Step t = on;
+                if (k >= 3) t.st.line = 1 + (k - 3);
+                b.poke((k == 0 || k == 2 ? b.m->abg : b.m->bbg) + 0x4000, 0xC000, k == 2 ? 4 : k == 0 ? 0 : 1);
+                t.mem = std::move(b.pending); b.pending.clear();
+                w.steps.push_back(t);
+            }
+            out.push_back(w);
+        }
+        for (u32 k = 1; k <= turn; k++)
+        {
+            Step t = k == turn ? on : offs;
+            if (k == 5) { b.poke(b.m->abg + 0x4000, 0xC000, 0); }
+            else if (k == 6) { b.poke(b.m->bbg + 0x4000, 0xC000, 1); }
+            else b.poke(b.m->abg + 0x7F000, 32, 0);
+            t.mem = std::move(b.pending); b.pending.clear();
+            s.steps.push_back(t);
+        }
+        out.push_back(s);
     }
     return out;
 }

@@ -62,7 +62,8 @@ module gpu3d_lram #(
     parameter int W  = 8,
     parameter int AW = 2,
     parameter bit FE = 1'b0,
-    parameter bit SY = 1'b0
+    parameter bit SY = 1'b0,
+    parameter bit Z  = 1'b0                     // (FE) words that are never written read as 0
 ) (
     input  logic          clk,
     input  logic          we,
@@ -81,6 +82,7 @@ module gpu3d_lram #(
 `endif
     end else if (FE) begin : g_fe
         (* ramstyle = "M10K, no_rw_check" *) logic [W-1:0] mem [0:(1<<AW)-1];
+        if (Z) begin : g_z initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0; end
         always_ff @(posedge clk) if (we) mem[waddr] <= wdata;
         always_ff @(negedge clk) rdata <= mem[raddr];
     end else begin : g_ml
@@ -145,6 +147,65 @@ module gpu3d_tdp #(
         if (a_we) begin mem[a_addr] <= a_d; a_q <= a_d; end
         else a_q <= mem[a_addr];
         b_q <= mem[b_addr];
+    end
+`endif
+endmodule
+
+// gpu3d_tdp with a write on port B too (nds_g3d_store FLINK: the slots' chain in u_sh3)
+module gpu3d_tdpw #(
+    parameter int W  = 8,
+    parameter int AW = 8
+) (
+    input  logic          clk,
+    input  logic [AW-1:0] a_addr,
+    input  logic          a_we,
+    input  logic [W-1:0]  a_d,
+    output logic [W-1:0]  a_q,
+    input  logic [AW-1:0] b_addr,
+    input  logic          b_we,
+    input  logic [W-1:0]  b_d,
+    output logic [W-1:0]  b_q
+);
+`ifdef ALTERA_RESERVED_QIS
+    altsyncram #(
+        .operation_mode                     ("BIDIR_DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (W),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (W),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .outdata_reg_a                      ("UNREGISTERED"),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .indata_reg_b                       ("CLOCK0"),
+        .wrcontrol_wraddress_reg_b          ("CLOCK0"),
+        .read_during_write_mode_port_a      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_port_b      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk),
+        .address_a (a_addr),
+        .data_a    (a_d),
+        .wren_a    (a_we),
+        .q_a       (a_q),
+        .address_b (b_addr),
+        .data_b    (b_d),
+        .wren_b    (b_we),
+        .q_b       (b_q)
+    );
+`else
+    logic [W-1:0] mem [0:(1<<AW)-1];
+    always_ff @(posedge clk) begin
+        if (a_we) begin mem[a_addr] <= a_d; a_q <= a_d; end
+        else a_q <= mem[a_addr];
+        if (b_we) begin mem[b_addr] <= b_d; b_q <= b_d; end
+        else b_q <= mem[b_addr];
+        if (a_we && b_we && a_addr == b_addr) $error("gpu3d_tdpw: both ports write %h", a_addr);
     end
 `endif
 endmodule
@@ -630,9 +691,17 @@ endmodule
 module gpu3d_ram_w6line #(
     parameter int N = 2,
     parameter int AW = 10,
-    parameter bit HALF_READ = 0
+    parameter bit HALF_READ = 0,
+    // FIN: a line's beats may arrive in any order (a block read from its needed beat, nds_g3d_cache2 CWF): the high
+    // nibbles of all four are held and written at fin, the line's last beat, each in its own place. Without it the
+    // line ends at its beat 3 (in order)
+    parameter bit FIN = 0,
+    // HB (N 1, HALF_READ): a line is two beats (nds_g3d_cache2 HB), two lines to a high word: each has its own lanes
+    // (the second way's, unused at N 1), written at its second beat
+    parameter bit HB = 0
 ) (
     input  logic clk,
+    input  logic fin,
     input  logic [N-1:0] we,
     input  logic [AW-1:0] waddr,
     input  logic [63:0] wdata,
@@ -643,18 +712,28 @@ module gpu3d_ram_w6line #(
     localparam int SW = AW - 2;
     localparam int GROUPS = (N + 1) / 2;
     logic [1:0] read_beat;
-    logic [2:0][3:0] high_hold;
+    logic [3:0][3:0] high_hold;     // the beats' high nibbles held until the line's last (without FIN: beats 0-2)
     logic [GROUPS-1:0][3:0][9:0] high_q;
     logic [GROUPS-1:0][1:0][9:0] high_half_q;
-    wire final_beat = waddr[1:0] == 2'd3;
+    wire final_beat = FIN ? fin : HB ? waddr[0] : waddr[1:0] == 2'd3;
     wire [3:0] high_bits = HALF_READ ? {wdata[63], wdata[47], wdata[31], wdata[15]} : wdata[63:60];
-    wire [3:0][9:0] high_d = {2{2'b00, high_bits, high_hold[2], 2'b00, high_hold[1], high_hold[0]}};
+    // the line's four nibbles at its last beat: that beat's own, the others held (without FIN the last is beat 3)
+    logic [3:0][3:0] hb;
+`ifdef G3D_W6FIN_MUT
+    always_comb for (int k = 0; k < 4; k++) hb[k] = (k == 3) ? high_bits : high_hold[k];   // (mutant: the last beat taken as beat 3)
+`else
+    always_comb for (int k = 0; k < 4; k++) hb[k] = (waddr[1:0] == 2'(k)) ? high_bits : high_hold[k];
+`endif
+    wire [3:0][9:0] high_d = {2{2'b00, hb[3], hb[2], 2'b00, hb[1], hb[0]}};
     always_ff @(posedge clk) begin
         read_beat <= raddr[1:0];
-        if ((|we) && !final_beat) high_hold[waddr[1:0]] <= high_bits;
+        if ((|we) && (FIN || !final_beat)) high_hold[waddr[1:0]] <= high_bits;
     end
 
     genvar way, group, pair, lane;
+`ifndef ALTERA_RESERVED_QIS
+    initial if (HB && !(N == 1 && HALF_READ && !FIN)) $error("gpu3d_ram_w6line: HB needs N 1, HALF_READ, no FIN");
+`endif
     generate for (way = 0; way < N; way = way + 1) begin : g_words
         wire [15:0] high_line = {high_q[way / 2][2 * (way % 2) + 1][7:0],
                                  high_q[way / 2][2 * (way % 2)][7:0]};
@@ -691,7 +770,7 @@ module gpu3d_ram_w6line #(
                     end
 `endif
                 end
-                wire [7:0] high_byte = high_half_q[way / 2][way % 2][7:0];
+                wire [7:0] high_byte = high_half_q[way / 2][HB ? read_beat[1] : 1'(way % 2)][7:0];
                 assign rdata[way][16*pair+15] = high_byte[{read_beat,1'(pair)}];
             end
         end else begin : g_word
@@ -711,14 +790,18 @@ module gpu3d_ram_w6line #(
         if (HALF_READ) begin : g_half
             // One 10-bit lane per way and in-pair halfword. The read port
             // takes both ways' lanes for just the selected halfword.
-            wire [15:0] line_bits = {high_bits, high_hold};
+            wire [15:0] line_bits = hb;
             wire [1:0][7:0] bytes;
             for (lane = 0; lane < 8; lane++) begin : g_bits
                 assign bytes[0][lane] = line_bits[2*lane];
                 assign bytes[1][lane] = line_bits[2*lane+1];
             end
             wire [3:0][9:0] payload = {{2{2'b00, bytes[1]}}, {2{2'b00, bytes[0]}}};
-            wire [3:0] enables = {2{we1, we0}};
+`ifdef G3D_W6HB_MUT
+            wire [3:0] enables = {2{we1, we0}};                                                   // (mutant: both lines in one lane)
+`else
+            wire [3:0] enables = HB ? {2{we0 && waddr[1], we0 && !waddr[1]}} : {2{we1, we0}};
+`endif
 `ifdef G3D_TC_HIGH_MUT
             wire [SW:0] half_addr = {raddr[AW-1:2], !rhalf};
 `else
@@ -954,6 +1037,56 @@ module gpu3d_lmac #(
 `endif
 endmodule
 
+// gpu3d_lmac for two unsigned words (gpu3d_gxeng M32: the low 27 bits of two 32-bit words, one 27x27 block with its
+// accumulator): the same steps, a load and the 2^63 with it, modulo 2^WR (sim/gpu3d/a123_eq/lmac_vendor.py)
+module gpu3d_lmacu #(
+    parameter int WA = 27,
+    parameter int WB = 27,
+    parameter int WR = 44
+) (
+    input  logic          clk,
+    input  logic [WA-1:0] a,
+    input  logic [WB-1:0] b,
+    input  logic          en,
+    input  logic          ld,
+    output logic [WR-1:0] q
+);
+`ifdef ALTERA_RESERVED_QIS
+    wire [63:0] r;
+    assign q = r[WR-1:0];
+    altera_mult_add #(
+        .selected_device_family("Cyclone V"),
+        .dedicated_multiplier_circuitry("YES"),
+        .number_of_multipliers(1), .width_a(WA), .width_b(WB), .width_result(64),
+        .representation_a("UNSIGNED"), .representation_b("UNSIGNED"),
+        .input_register_a0("CLOCK0"), .input_register_b0("CLOCK0"),
+        .multiplier_register0("UNREGISTERED"),
+        .output_register("CLOCK1"),
+        .accumulator("YES"), .accum_direction("ADD"),
+        .use_sload_accum_port("YES"), .loadconst_value(63)
+    ) u_mac (
+        .dataa(a), .datab(b), .result(r),
+        .clock0(clk), .clock1(clk),
+        .ena0(1'b1), .ena1(en),
+        .aclr0(1'b0), .aclr1(1'b0), .aclr2(1'b0), .aclr3(1'b0),
+        .sclr0(1'b0), .sclr1(1'b0), .sclr2(1'b0), .sclr3(1'b0),
+        .accum_sload(1'b0), .sload_accum(!ld),
+        .signa(1'b0), .signb(1'b0),
+        .addnsub1(1'b1), .addnsub3(1'b1),
+        .zero_loopback(1'b0), .zero_chainout(1'b0), .chainin(1'b0),
+        .negate(1'b0), .rotate(1'b0), .shift_right(1'b0)
+    );
+`else
+    logic [WA-1:0] a_r;
+    logic [WB-1:0] b_r;
+    wire  [63:0]   p = {{(64 - WA){1'b0}}, a_r} * {{(64 - WB){1'b0}}, b_r};
+    always_ff @(posedge clk) begin
+        a_r <= a; b_r <= b;
+        if (en) q <= (ld ? WR'(64'h8000_0000_0000_0000) : q) + p[WR-1:0];
+    end
+`endif
+endmodule
+
 // Two products summed into one DSP block's accumulator (gxeng a4's middle partial sum): a0, b0, a1, b1 are taken into
 // the block's input registers every clock; while en, q becomes (ld ? 0 : q) + a0_r b0_r + a1_r b1_r, modulo 2^WR.
 // As gpu3d_lmac: altera_mult_add in synthesis (the preload constant at bit 63 of a 64-bit result, above the WR bits
@@ -1008,6 +1141,187 @@ module gpu3d_lmac2 #(
 `endif
 endmodule
 
+// One lane of the geometry engine's vector MAC on 32-bit words (gpu3d_gxeng M32), in two DSP blocks: v and w are taken every clock; while en,
+// the lane's sum becomes (ld ? 0 : sum) + v_r w_r (signed), modulo 2^44: m + (x << 27). With v = vh 2^27 + vl and w = wh 2^27 + wl (vl, wl
+// unsigned) the product is vl wl + (vh wl + vl wh) 2^27 + vh wh 2^54: m sums the first in a 27x27 block, x the second modulo 2^17
+// (of wl and vl only the low 17 bits count there) as a sum of two 18x18 (sim/gpu3d/lane32_eq)
+module gpu3d_lane32 (
+    input  logic        clk,
+    input  logic [31:0] v,
+    input  logic [31:0] w,
+    input  logic        en,
+    input  logic        ld,
+    output logic [43:0] m,
+    output logic [16:0] x
+);
+`ifdef LANE32_WH_MUT
+    wire [17:0] wh = {13'd0, w[31:27]};                                     // (mutant: w's high part unsigned)
+`else
+    wire [17:0] wh = {{13{w[31]}}, w[31:27]};
+`endif
+`ifdef LANE32_VH_MUT
+    wire [17:0] vh = {13'd0, v[31:27]};                                     // (mutant: v's high part unsigned)
+`else
+    wire [17:0] vh = {{13{v[31]}}, v[31:27]};
+`endif
+    wire [16:0] xs;
+    gpu3d_lmacu #(.WA(27), .WB(27), .WR(44)) u_m (.clk, .a(v[26:0]), .b(w[26:0]), .en, .ld, .q(m));
+    gpu3d_lmac2 #(.WA(18), .WB(18), .WR(17)) u_x (.clk, .a0(vh), .b0({1'b0, w[16:0]}), .a1({1'b0, v[16:0]}), .b1(wh), .en, .ld, .q(xs));
+`ifdef LANE32_XS_MUT
+    assign x = {1'b0, xs[15:0]};                                            // (mutant: the second sum a bit short)
+`else
+    assign x = xs;
+`endif
+endmodule
+
+// A 27 x 27 multiply-accumulate in one DSP block whose operands come one at a time (gpu3d_gxcull1): a is taken while ea, b while eb; while en, q
+// becomes (ld ? 0 : q) + a_r b_r, or less a_r b_r with neg. 64 bits: a load brings no constant (sim/gpu3d/a123_eq/lmac_vendor.py)
+module gpu3d_lmacn (
+    input  logic               clk,
+    input  logic signed [26:0] a, b,
+    input  logic               ea, eb,
+    input  logic               en, ld, neg,
+    output logic        [63:0] q
+);
+`ifdef ALTERA_RESERVED_QIS
+    cyclonev_mac #(
+        .operation_mode("m27x27"),
+        .ax_width(27), .ay_scan_in_width(27), .result_a_width(64),
+        .signed_max("true"), .signed_may("true"),
+        .ax_clock("0"), .ay_scan_in_clock("1"), .output_clock("2"),
+        .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+    ) u_mac (
+        .clk({3{clk}}), .ena({en, eb, ea}), .aclr(2'b00),
+        .ax(a), .ay(b), .accumulate(!ld), .negate(neg), .loadconst(1'b0), .resulta(q)
+    );
+`else
+    logic signed [26:0] a_r, b_r;
+    wire  signed [63:0] p = a_r * b_r;
+    always_ff @(posedge clk) begin
+        if (ea) a_r <= a;
+        if (eb) b_r <= b;
+        if (en) q <= (ld ? 64'd0 : q) + (neg ? -p : p);
+    end
+`endif
+endmodule
+
+// d (32 bits, signed) times g (32 bits) from their halves, in two DSP blocks: the operands are taken while en, and a clock later the three parts of
+// the product stand in the blocks' output registers, hh = dh gh and ll = dl gl from one block, x = dh gl + dl gh from the other (gpu3d_gxeng NALU)
+module gpu3d_mul32 (
+    input  logic        clk, en,
+    input  logic [31:0] d, g,
+    output logic [31:0] hh, ll,
+    output logic [33:0] x
+);
+`ifdef ALTERA_RESERVED_QIS
+    wire [63:0] r0, r2;
+    wire [36:0] r1;
+    wire [17:0] dh = {{2{d[31]}}, d[31:16]}, dl = {2'b00, d[15:0]}, gh = {2'b00, g[31:16]}, gl = {2'b00, g[15:0]};
+    cyclonev_mac #(
+        .operation_mode("m18x18_full"),
+        .ax_width(18), .ay_scan_in_width(18), .result_a_width(64), .bx_width(18), .by_width(18), .result_b_width(37),
+        .signed_max("true"), .signed_may("true"), .signed_mbx("true"), .signed_mby("true"),
+        .ax_clock("0"), .ay_scan_in_clock("0"), .bx_clock("0"), .by_clock("0"), .output_clock("1")
+    ) u_o (
+        .clk({3{clk}}), .ena({2'b11, en}), .aclr(2'b00), .ax(dh), .ay(gh), .bx(dl), .by(gl), .resulta(r0), .resultb(r1)
+    );
+    cyclonev_mac #(
+        .operation_mode("m18x18_sumof2"),
+        .ax_width(18), .ay_scan_in_width(18), .bx_width(18), .by_width(18), .result_a_width(64),
+        .signed_max("true"), .signed_may("true"), .signed_mbx("true"), .signed_mby("true"),
+        .ax_clock("0"), .ay_scan_in_clock("0"), .bx_clock("0"), .by_clock("0"), .output_clock("1"),
+        .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+    ) u_x (
+        .clk({3{clk}}), .ena({2'b11, en}), .aclr(2'b00), .ax(dh), .ay(gl), .bx(dl), .by(gh), .accumulate(1'b0), .negate(1'b0), .loadconst(1'b0),
+        .resulta(r2)
+    );
+    assign hh = r0[31:0];
+    assign ll = r1[31:0];
+    assign x  = r2[33:0];
+`else
+    logic signed [31:0] d_r;
+    logic        [31:0] g_r;
+    always_ff @(posedge clk) begin
+        if (en) begin d_r <= d; g_r <= g; end
+        hh <= 32'($signed(d_r[31:16]) * $signed({1'b0, g_r[31:16]}));
+        ll <= d_r[15:0] * g_r[15:0];
+        x  <= 34'($signed(d_r[31:16]) * $signed({1'b0, g_r[15:0]})) + 34'($signed({1'b0, d_r[15:0]}) * $signed({1'b0, g_r[31:16]}));
+    end
+`endif
+endmodule
+
+// The sum of four products of 32-bit words modulo 2^44, m + (x << 27) as gpu3d_lane32 splits it, down two chains of four DSP blocks
+// (gpu3d_gxeng DSA): block k takes v[k] every clock and w while ew[k]; a clock later its product goes on top of the sum block k - 1 holds
+// into its own output register, in blocks 0 to 2 every clock, in block 3 while en, and with ac on top of what block 3 holds as well
+module gpu3d_lchain (
+    input  logic             clk,
+    input  logic [3:0][31:0] v,
+    input  logic [31:0]      w,
+    input  logic [3:0]       ew,
+    input  logic             en, ac,
+    output logic [43:0]      m,
+    output logic [16:0]      x
+);
+`ifdef ALTERA_RESERVED_QIS
+    wire [17:0] wh = {{13{w[31]}}, w[31:27]};
+    wire [63:0] cm [4], cx [4], qm [4], qx [4];
+    genvar k;
+    generate for (k = 0; k < 4; k++) begin : g_k
+        wire [17:0] vh = {{13{v[k][31]}}, v[k][31:27]};
+        wire  [2:0] e  = {k != 3 || en, ew[k], 1'b1};
+        if (k == 0) begin : g_f
+            cyclonev_mac #(
+                .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27), .result_a_width(64),
+                .signed_max("false"), .signed_may("false"),
+                .ax_clock("0"), .ay_scan_in_clock("1"), .output_clock("2"),
+                .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+            ) u_m (.clk({3{clk}}), .ena(e), .aclr(2'b00), .ax(v[k][26:0]), .ay(w[26:0]),
+                   .accumulate(1'b0), .negate(1'b0), .loadconst(1'b0), .chainout(cm[k]), .resulta(qm[k]));
+            cyclonev_mac #(
+                .operation_mode("m18x18_sumof2"), .ax_width(18), .ay_scan_in_width(18), .bx_width(18), .by_width(18), .result_a_width(64),
+                .signed_max("true"), .signed_may("true"), .signed_mbx("true"), .signed_mby("true"),
+                .ax_clock("0"), .ay_scan_in_clock("1"), .bx_clock("0"), .by_clock("1"), .output_clock("2"),
+                .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+            ) u_x (.clk({3{clk}}), .ena(e), .aclr(2'b00), .ax(vh), .ay({1'b0, w[16:0]}), .bx({1'b0, v[k][16:0]}), .by(wh),
+                   .accumulate(1'b0), .negate(1'b0), .loadconst(1'b0), .chainout(cx[k]), .resulta(qx[k]));
+        end else begin : g_c
+            cyclonev_mac #(
+                .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27), .result_a_width(64), .use_chainadder("true"),
+                .signed_max("false"), .signed_may("false"),
+                .ax_clock("0"), .ay_scan_in_clock("1"), .output_clock("2"),
+                .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+            ) u_m (.clk({3{clk}}), .ena(e), .aclr(2'b00), .ax(v[k][26:0]), .ay(w[26:0]), .chainin(cm[k - 1]),
+                   .accumulate(k == 3 && ac), .negate(1'b0), .loadconst(1'b0), .chainout(cm[k]), .resulta(qm[k]));
+            cyclonev_mac #(
+                .operation_mode("m18x18_sumof2"), .ax_width(18), .ay_scan_in_width(18), .bx_width(18), .by_width(18), .result_a_width(64), .use_chainadder("true"),
+                .signed_max("true"), .signed_may("true"), .signed_mbx("true"), .signed_mby("true"),
+                .ax_clock("0"), .ay_scan_in_clock("1"), .bx_clock("0"), .by_clock("1"), .output_clock("2"),
+                .accumulate_clock("none"), .negate_clock("none"), .load_const_clock("none")
+            ) u_x (.clk({3{clk}}), .ena(e), .aclr(2'b00), .ax(vh), .ay({1'b0, w[16:0]}), .bx({1'b0, v[k][16:0]}), .by(wh), .chainin(cx[k - 1]),
+                   .accumulate(k == 3 && ac), .negate(1'b0), .loadconst(1'b0), .chainout(cx[k]), .resulta(qx[k]));
+        end
+    end endgenerate
+    assign m = qm[3][43:0];
+    assign x = qx[3][16:0];
+`else
+    logic [31:0] v_r [4], w_r [4];
+    logic [43:0] sm [4];
+    logic [16:0] sx [4];
+    always_ff @(posedge clk)
+        for (int k = 0; k < 4; k++) begin
+            v_r[k] <= v[k];
+            if (ew[k]) w_r[k] <= w;
+            if (k != 3 || en) begin
+                sm[k] <= {17'd0, v_r[k][26:0]} * {17'd0, w_r[k][26:0]} + (k == 0 ? 44'd0 : sm[(k + 3) % 4]) + (k == 3 && ac ? sm[3] : 44'd0);
+                sx[k] <= {{12{v_r[k][31]}}, v_r[k][31:27]} * w_r[k][16:0] + v_r[k][16:0] * {{12{w_r[k][31]}}, w_r[k][31:27]}
+                         + (k == 0 ? 17'd0 : sx[(k + 3) % 4]) + (k == 3 && ac ? sx[3] : 17'd0);
+            end
+        end
+    assign m = sm[3];
+    assign x = sx[3];
+`endif
+endmodule
+
 // One copy of the GX register file. A and B read on the system edge.
 // The buffered write uses B at the intervening edge, with B read disabled
 // so qb keeps the previous read for the whole operand cycle.
@@ -1015,7 +1329,14 @@ module gpu3d_gxrf #(
     // W2 (gpu3d_gxeng RF_W2): a second write, through port A pumped as port B is: port A reads ra at the clk_sys-aligned
     // clk_2x edge and writes the second registered write (we2, wa2, wd2) at the middle one. The two writes are of
     // different words (gpu3d_gxeng: the front's vertex words on the second)
-    parameter bit W2 = 1'b0
+    parameter bit W2 = 1'b0,
+    // A2 (W2): bits 20-31 take port A's address, write and read enable from a second select register of the same value (mid_a2.q) through logic of
+    // their own: four RAM blocks on one select and three on the other
+    parameter bit A2 = 1'b0,
+    // PHN: clk_2x's registers take sys_phase from phase_n, a register on clk_2x's falling edge, a quarter of a clk period after it changed.
+    // Without it they take it at the very edge at which it changes, and the wire has to make up for the distance between the two clock
+    // trees (0.45 ns at the fast corners): #4327 missed that by 0.485 ns, #4497 by 0.070 ns, each its only hold miss. The same values at the same edges
+    parameter bit PHN = 1'b1
 ) (
     input  logic        clk, clk_2x,
     input  logic [10:0] ra,
@@ -1032,6 +1353,7 @@ module gpu3d_gxrf #(
     // distinct so its half-cycle constraints remain local to this table.
     (* preserve, dont_merge *) logic sys_phase = 1'b0;
     (* preserve, dont_merge *) logic phase_q = 1'b0;
+    (* preserve, dont_merge *) logic phase_n = 1'b0;
     logic we_q = 1'b0;
     logic [10:0] wa_q;
     logic [31:0] wd_q;
@@ -1046,13 +1368,19 @@ module gpu3d_gxrf #(
         wd_q <= wd;
         if (W2) begin we2_q <= we2; wa2_q <= wa2; wd2_q <= wd2; end
     end
-    always_ff @(posedge clk_2x) phase_q <= sys_phase;
+`ifdef GX_RF_PHN_MUT
+    always_ff @(posedge clk_2x) phase_n <= sys_phase;    // (mutant: the rising edge, half a clk period more)
+`else
+    always_ff @(negedge clk_2x) phase_n <= sys_phase;
+`endif
+    wire phase_d = PHN ? phase_n : sys_phase;            // what clk_2x's registers take
+    always_ff @(posedge clk_2x) phase_q <= phase_d;
     // W2: port A's select is a register of its own, mid as of this half (the middle-edge write half after a clk_sys
     // edge): at each clk_2x edge it takes the coming half's value, !mid as the edge finds it. Port B keeps mid; port A
     // on mid as well doubled phase_q's load onto both ports' address, enable and data selects (block fit #3734: clk_2x
     // -0.901 ns). After the first clk_sys edge mid_a equals mid
     (* preserve, dont_merge *) logic mid_a = 1'b0;
-    always_ff @(posedge clk_2x) if (W2) mid_a <= sys_phase == phase_q;
+    always_ff @(posedge clk_2x) if (W2) mid_a <= phase_d == phase_q;
 
     wire mid = sys_phase != phase_q;
     wire [10:0] b_addr = mid ? wa_q : rb;
@@ -1070,6 +1398,24 @@ module gpu3d_gxrf #(
 `else
     wire a_read = !(W2 && mid_a);
 `endif
+    wire [10:0] a_addr2;
+    wire        a_write2, a_read2;
+    generate if (W2 && A2) begin : mid_a2                    // (the name: the constraints of build_ds.sh take u_rf|mid_a*)
+        (* preserve, dont_merge *) logic q = 1'b0;
+`ifdef GX_RF_A2_MUT
+        wire q_n = 1'b0;                                     // (mutant: bits 20-31 miss the second write)
+`else
+        wire q_n = phase_d == phase_q;
+`endif
+        always_ff @(posedge clk_2x) q <= q_n;
+        assign a_addr2 = q ? wa2_q : ra;
+        assign a_write2 = q && we2_q;
+        assign a_read2 = !q;
+    end else begin : g_a2n
+        assign a_addr2 = a_addr;
+        assign a_write2 = a_write;
+        assign a_read2 = a_read;
+    end endgenerate
 `ifdef ALTERA_RESERVED_QIS
     wire [34:0] a_result, b_result;
     wire [34:0] write_data = {3'd0, wd_q};
@@ -1095,8 +1441,8 @@ module gpu3d_gxrf #(
                 .power_up_uninitialized("FALSE"), .lpm_type("altsyncram")
             ) u_ram (
                 .clock0(W2 ? clk_2x : clk), .clock1(clk_2x),
-                .rden_a(a_read), .rden_b(b_read),
-                .address_a(a_addr), .data_a(W2 ? write_data2[5*lane +: 5] : 5'd0), .wren_a(a_write),
+                .rden_a(lane < 4 ? a_read : a_read2), .rden_b(b_read),
+                .address_a(lane < 4 ? a_addr : a_addr2), .data_a(W2 ? write_data2[5*lane +: 5] : 5'd0), .wren_a(lane < 4 ? a_write : a_write2),
                 .q_a(a_result[5*lane +: 5]),
                 .address_b(b_addr), .data_b(write_data[5*lane +: 5]),
                 .wren_b(b_write), .q_b(b_result[5*lane +: 5])
@@ -1112,9 +1458,11 @@ module gpu3d_gxrf #(
     // synthesis translate_on
     generate if (W2) begin : g_a2
         always_ff @(posedge clk_2x) begin
-            if (a_write) mem[a_addr] <= wd2_q;
+            if (a_write) mem[a_addr][19:0] <= wd2_q[19:0];
+            if (a_write2) mem[a_addr2][31:20] <= wd2_q[31:20];
             if (b_write) mem[b_addr] <= wd_q;
-            if (a_read) qa <= a_write ? wd2_q : mem[a_addr];
+            if (a_read) qa[19:0] <= a_write ? wd2_q[19:0] : mem[a_addr][19:0];
+            if (a_read2) qa[31:20] <= a_write2 ? wd2_q[31:20] : mem[a_addr2][31:20];
             if (b_read) qb <= b_write ? wd_q : mem[b_addr];
             // synthesis translate_off
             if (a_write && b_write && a_addr == b_addr) $error("gpu3d_gxrf: both ports write %03x", a_addr);

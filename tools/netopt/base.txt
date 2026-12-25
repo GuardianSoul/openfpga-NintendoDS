@@ -1,0 +1,4 @@
+# The base of the short route (seed letter b; README.md, "The short route"). One line: the commit whose finished netlist it is, the seed letters
+# of that build, and the SHA-256 sums of its two netlists: z0.vqm, its RTL synthesis without the registers that are always 0, and xr.vqm, the
+# finished netlist before the DSP pairing. Both are in ~/.cache/nds-netopt-base/<first nine characters>-<letters>, on the Desktop and the Laptop.
+56db874cb03bd7b1456091f5bd9711261f66a8b9 asRZUQAYCDJHSK b4c7fa55f0a9c2907322fc39b8dfa9eff45cae258e76c9c11921e596e6b8e271 2e4a363a7553e3facf81cef9f7555d7426df5cc9d9ab9260f9e3730be6192358

@@ -19,7 +19,7 @@ one() {
     "$verilator" --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
       -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL --Mdir "$work/obj" --top-module nds_sys \
       -CFLAGS "-std=c++20 -O2 -I$root/sim/sys" \
-      "$root/rtl/ds/nds_dsp_add.sv" $r/sys_ram.sv $r/sys_irq.sv $r/sys_timers.sv $r/sys_ipc.sv $r/sys_math.sv $r/sys_dma.sv $r/nds_sys.sv \
+      "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/ds/nds_dsp_add2.sv" $r/sys_ram.sv $r/sys_irq.sv $r/sys_timers.sv $r/sys_ipc.sv $r/sys_math.sv $r/sys_dma.sv $r/nds_sys.sv \
       "$root/sim/sys/tb_sys.cpp" >"$work/verilator.log" 2>&1 || { tail -20 "$work/verilator.log"; exit 2; }
     if timeout 600 "$work/obj/Vnds_sys" "$@" > "$work/run.log" 2>&1; then
         echo "NOT CAUGHT: $file: $expr"; return 1

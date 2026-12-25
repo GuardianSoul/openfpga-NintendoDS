@@ -36,23 +36,31 @@
 //              L_DONE: no table read, no reference bit); write 6 bit 2 instead looks the block up again
 //   write 8-12 the command's slot k-8: [13:0] (an MLAB the host reads without a clock, fc_slot at fc_sel; held as fc_data is)
 //   read 0     {miss, trigger seen, marker, marker error, fc_busy, ref bit, last valid, held, due, in flight, controls
-//              frame, the controls' 3 bits, block}
+//              frame, the controls' 3 bits, block}; bit 18: PART, so one firmware is right on both
 // The client is held at its next idle clock (no read waiting) when a prefetch is due and none is in flight,
 // or when the one in flight has its marker: nds_cart_cache's FSM does that work there before the next read,
 // so the firmware, which takes longer, does it while the client waits, and both send the same commands.
-//   read 1     rom_size
+//   read 1     {OPTS, rom_size[29:0]}
 //   read 2     {SLOTS[13:0], the last block [17:0]}
 //   read 3     the same as read 0, acknowledged once miss, trigger seen or marker is set, or a controls frame waits
 // The controls (nds_controls FW = 1, docs/space-ctl.md; its header has the registers): write 1 (ctl_we1, the data on
 // m_wdata), reads 4 and 5 (ctl_r0, ctl_sel the one; read 4 takes the frame, ctl_take), read 0 bits 21:20 ({ctl_pend,
 // ctl_pen}); ctl_pend is an event of read 3
 // The DS's clock (nds_rtc_fw, sw/scpu/rtc.h): write 13, its answer in read 5's [31:23]
+// K1 (the firmware start-up, Core Setting "Skip Firmware" Off, nds_cart KEY1, sw/scpu/cache.c card()): read 0 bit 19 (k1_q, an event of
+// read 3) says a card command waits; read 2 + 32 * k has its byte k in bits 25:18 (SLOTS' low byte, zero: k1_sel = k);
+// the answer is write 13 with [15:12] = 1, which nds_rtc_fw ignores
 `default_nettype none
 module nds_cart_scpu #(
     parameter [23:0] TABLE_W = 24'h30_0000,
     parameter [23:0] CACHE_W = 24'h40_0000,
     parameter [23:0] FW_W = 24'h2C_0800,    // SDRAM byte 0xB02000: nds_boot.bin offset 8 KiB
-    parameter integer SLOTS = 12288
+    parameter integer SLOTS = 12288,
+    parameter bit PART = 0,
+    parameter [1:0] OPTS = 2'b00,           // what the firmware may use: [1] nds_apf_host LINK_FIX 8 (slot 1's name and open), [0] nds_fetch_hold
+    parameter bit K1 = 1'b0,                // the card's KEY1 start (nds_cart KEY1): status bit 19, an event, read 6
+    // QA (docs/results/room-cuts-20261223): no copy of the client's address: c_addr itself, which the client holds while c_use
+    parameter bit QA = 1'b0
 ) (
     input wire clk, reset,
     input wire start,                       // rom_size valid; level
@@ -62,6 +70,8 @@ module nds_cart_scpu #(
     input wire c_valid,
     input wire [31:0] c_addr,
     output reg c_ready = 0,
+    output wire c_open,                     // a request is open: asked for, or not answered yet
+    output wire c_use,                      // the address of the request taken is still used (QA: c_addr must hold; nds_x2b HOLD)
     output wire r_valid,                    // (the SDRAM port's word, which it holds until the next)
     output wire [31:0] r_data,
     output reg fc_send = 0,
@@ -92,7 +102,18 @@ module nds_cart_scpu #(
     output wire rtc_we,                     // write 13: the DS clock's port (nds_rtc_fw; the data on m_wdata)
     input wire ctl_pend,
     input wire [31:0] ctl_r0,
-    input wire ctl_pen
+    input wire ctl_pen,
+    // K1: a card command waits for the firmware's answer (status bit 19, an event); read 2 + 32*k has its byte k in
+    // bits 25:18 (k1_sel = k); the answer is write 13 (rtc_we, nds_cart's k1_we)
+    // PART 1 (docs/results/cart-load-20261222): the bridge drain's words, one a clock at most, in order (dr_v, the word's
+    // address in its block dr_a). A block released with write 7 bit 31 is read while its command still lands: each quad
+    // waits until a later quad of the block is written (so the port has finished its own), or the command's marker is here;
+    // a marker with an error makes the read a miss again
+    input wire dr_v,
+    input wire [9:0] dr_a,
+    input wire k1_q,
+    output wire [2:0] k1_sel,
+    input wire [7:0] k1_byte
 );
     localparam integer SB = $clog2(SLOTS);
     localparam [5:0] TB = TABLE_W[23:18];
@@ -130,8 +151,12 @@ module nds_cart_scpu #(
     wire io_go = io && !io_ack && !sv_hold && (db_we || db_adr[3:2] != 2'd3 || event_v);
     assign r_valid = m_rvalid && m_quad;    // (a quad is always the client's)
     assign r_data = m_rdata;
-    assign sv_rdt = !io_ack ? m_rdata : db_adr[4] ? ctl_r0 : db_adr[3:2] == 2'd1 ? rom_size :
-                    db_adr[3:2] == 2'd2 ? {SLOTS[13:0], last_b} : status;
+    // (K1: the card byte in read 2's SLOTS bits 7:0, zero with SLOTS a multiple of 256; nds_cart's byte 0 is zero from
+    // its reset until a card command, so the firmware's start-up read of SLOTS sees none)
+    wire [7:0] k1_b = K1 ? k1_byte : 8'd0;
+    assign sv_rdt = !io_ack ? m_rdata : db_adr[4] ? ctl_r0 : db_adr[3:2] == 2'd1 ? {OPTS | rom_size[31:30], rom_size[29:0]} :
+                    db_adr[3:2] == 2'd2 ? {SLOTS[13:8], SLOTS[7:0] | k1_b, last_b} : status;
+    // (so K1 needs SLOTS a multiple of 256: core_top_ds's 12,288 is; tb_k1 uses 256)
     // the command: length, first block, blocks in flops, the slots in an MLAB
     reg [14:0] fc_len = 0;
     reg [17:0] fc_lb = 0;
@@ -144,6 +169,7 @@ module nds_cart_scpu #(
     assign ctl_we1 = io_go && db_we && db_adr[5:2] == 4'd1;
     assign ctl_take = io_go && !db_we && db_adr[4:2] == 3'd4;
     assign ctl_sel = db_adr[2];
+    assign k1_sel = db_adr[7:5];
 
     // ---------------- reference bits ----------------
     // one a pair of slots: 6,144 bits are one M10K, 12,288 were two. The firmware's hand looks at a pair's bit when it
@@ -161,15 +187,24 @@ module nds_cart_scpu #(
     reg [2:0] st = H_IDLE;
     reg mem_busy = 0, mem_sv = 0;
     reg [1:0] mem_n = 0;
-    reg [31:0] qaddr = 0;
+    reg [31:0] qaddr = 0;                   // (QA: a simulation check only)
+    wire [31:0] qa = QA ? {c_addr[31:4], 4'b0} : qaddr;
     reg [SB-1:0] last_slot = 0;
     reg [17:0] last_b = 0;
     reg last_v = 0;
     reg miss = 0, pf_seen = 0, mk_v = 0, mk_e = 0, hold = 0, pf_due = 0, pf_fly = 0, fast = 0, pf_any = 0;
-    wire [17:0] cb = qaddr[29:12];
+    wire [17:0] cb = qa[29:12];
     wire c_pend = ctl_pend && ready;         // (no controls frame before the start-up is done)
-    wire event_v = miss || pf_seen || hold || c_pend;
-    wire [31:0] status = {miss, pf_seen, mk_v, mk_e, fc_busy, ref_q, last_v, hold, pf_due, pf_fly, c_pend, ctl_pen, 2'b00, cb};
+    wire k1_v = K1 && k1_q && ready;
+    reg part = 0;
+    reg [7:0] pw = 0;                       // the drain's last whole quad
+`ifdef SCPU_PART_MUT
+    wire landing = PART && part && !mk_v && pw < qa[11:4];    // deliberate bug: a quad is read as its last word is accepted
+`else
+    wire landing = PART && part && !mk_v && pw <= qa[11:4];
+`endif
+    wire event_v = miss || pf_seen || hold || c_pend || k1_v;
+    wire [31:0] status = {miss, pf_seen, mk_v, mk_e, fc_busy, ref_q, last_v, hold, pf_due, pf_fly, c_pend, ctl_pen, k1_v, PART, cb};
     function automatic [13:0] pad14(input [SB-1:0] x);
         pad14 = x;
     endfunction
@@ -187,6 +222,16 @@ module nds_cart_scpu #(
         assign slot_w = CACHE_W[23:10] + ls14;
     end endgenerate
 
+    assign c_open = c_valid || st != H_IDLE;
+`ifdef SCPU_QA_MUT
+    assign c_use = st == H_LOOK || st == H_ENTRY || st == H_READ;     // deliberate bug: the address let go during a miss
+`else
+    assign c_use = st != H_IDLE && st != H_DATA;
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    always @(posedge clk) if (QA && !reset && start && st != H_IDLE && st != H_DATA && qa != qaddr)
+        $error("nds_cart_scpu: the client's address %h changed in use (%h was asked for)", c_addr, qaddr);
+`endif
     assign dg_wait = st == H_MISS;
     assign dg_cmd = fc_send;
     always @(posedge clk) begin
@@ -195,6 +240,13 @@ module nds_cart_scpu #(
         if (m_ready) m_valid <= 0;
         if (stat_clear) begin st_lookups <= 0; st_cmds <= 0; st_blocks <= 0; st_wait <= 0; end
         if (dg_wait && tick_ms) st_wait <= st_wait + 1'b1;
+        // (the next block's first quad: the released block is whole)
+        if (PART && dr_v && dr_a[1:0] == 2'd3) begin pw <= dr_a[9:2]; if (dr_a[9:2] == 8'd0) part <= 0; end
+`ifndef SCPU_PART_END_MUT
+        // (the released block's command ended well: it is whole. Not left to !mk_v above: the next command clears mk_v, and the block's
+        // last quad then waited for that command's first words. As long as the marker stands, since it can come just before write 7)
+        if (mk_v && !mk_e) part <= 0;
+`endif
         if (mk_valid) begin mk_v <= 1; mk_e <= mk_err != 0; end
         // SDRAM results
         if (mem_busy) begin
@@ -222,7 +274,7 @@ module nds_cart_scpu #(
                     end
                 end
                 4'd4: begin ref_waddr <= db_dat[SB-1:0]; ref_wd <= db_dat[16]; ref_we <= db_dat[17]; end
-                4'd7: begin last_slot <= db_dat[SB-1:0]; last_b <= cb; last_v <= 1; fast <= 1; miss <= 0; end
+                4'd7: begin last_slot <= db_dat[SB-1:0]; last_b <= cb; last_v <= 1; fast <= 1; miss <= 0; part <= PART && db_dat[31]; end
                 4'd5: pf_any <= db_dat[29];
                 4'd6: begin
                     if (db_dat[0]) ready <= 1;
@@ -250,28 +302,42 @@ module nds_cart_scpu #(
                     st_lookups <= st_lookups + 1'b1;
                     if (last_v && last_b == cb) st <= H_READ;
                     else begin
-                        m_valid <= 1; m_write <= 0; m_quad <= 0; m_addr <= {TB, cb}; m_be <= 4'b0000;
+                        m_valid <= 1; m_write <= 0; m_quad <= 0; m_addr <= {TB, cb};
                         mem_busy <= 1; mem_sv <= 0; mem_n <= 0; st <= H_ENTRY;
                     end
                 end
                 H_ENTRY: if (m_rdata[16]) begin
                     last_b <= cb; last_slot <= m_rdata[SB-1:0]; last_v <= 1;
                     ref_we <= 1; ref_waddr <= m_rdata[SB-1:0]; ref_wd <= 1;
+                    part <= 0;
                     if (pf_any) pf_seen <= 1;
                     st <= H_READ;
                 end else begin miss <= 1; st <= H_MISS; end
                 H_MISS: if (!miss) begin st <= fast ? H_READ : H_LOOK; fast <= 0; end
-                H_READ: begin
-                    m_valid <= 1; m_write <= 0; m_quad <= 1; m_addr <= {slot_w, qaddr[11:2]}; m_be <= 4'b0000;
+                // (its command failed: the rest never landed, so the block is missed again)
+`ifdef SCPU_PART_ERR_MUT
+                H_READ: if (0) begin                       // deliberate bug: a failed command's block is read on
+`else
+                H_READ: if (PART && part && mk_v && mk_e) begin
+`endif
+                    part <= 0; last_v <= 0; miss <= 1; st <= H_MISS;
+                end else if (!landing) begin
+                    m_valid <= 1; m_write <= 0; m_quad <= 1; m_addr <= {slot_w, qa[11:2]};
                     mem_busy <= 1; mem_sv <= 0; mem_n <= 0; st <= H_DATA;
                 end
                 H_DATA: st <= H_IDLE;
                 default: st <= H_IDLE;
             endcase
             // SERV's access when the client does not need the port this clock
-            if (sv_req && st != H_LOOK && st != H_ENTRY && st != H_READ && !(st == H_IDLE && ready && c_valid && !hold)) begin
+            if (sv_req && st != H_LOOK && st != H_ENTRY && (st != H_READ || landing) && !(st == H_IDLE && ready && c_valid && !hold)) begin
                 m_valid <= 1; m_write <= db_cyc && db_we; m_quad <= 0; m_addr <= sv_w;
-                m_be <= db_cyc && db_we ? db_sel : 4'b0000;
+                // (a read's byte enables are free on the SDRAM bus: nds_sdram_mc drives DQM from them on WRITEs only;
+                // aa-grind 2026-12-19: m_be loads only here, db_sel)
+`ifdef SCPU_BE_MUT
+                m_be <= db_sel ^ 4'h1;                     // (mutant: a write's byte 0 enable flipped)
+`else
+                m_be <= db_sel;
+`endif
                 mem_busy <= 1; mem_sv <= 1; mem_n <= 0; sv_fly <= 1;
             end
         end

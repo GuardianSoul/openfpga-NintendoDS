@@ -24,7 +24,7 @@
 // to bit 0, or with bit 31 set raises it N = bits 30:0 cycles later. An ARM7
 // that keeps retiring while halted (more than the instructions already in its
 // pipeline) fails the run.
-module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, parameter bit A9_SOLO = 1'b0, parameter int A9_OPT = 0, parameter bit EVB = 1'b0, parameter bit EVBW = 1'b0, parameter int A9_XD = 0, parameter int A9_XI = 0, parameter bit SLOW = 1'b0, parameter bit A7_DS = 1'b0, parameter bit EARLYD = 1'b0, parameter bit A9_CORE = 1'b0, parameter A9_RF = "M10K", parameter bit ITAG_ECLK = 1'b0);   // (obj2: -GARM9_WAYS=2, the DS build's)
+module tb_arm #(parameter int CPU_TM = 0, parameter int A9_CUT = 0, parameter bit A7_MULH = 1'b0, parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, parameter bit A9_SOLO = 1'b0, parameter int A9_OPT = 0, parameter bit EVB = 1'b0, parameter bit EVBW = 1'b0, parameter int A9_XD = 0, parameter int A9_XI = 0, parameter bit SLOW = 1'b0, parameter bit A7_DS = 1'b0, parameter bit EARLYD = 1'b0, parameter bit A9_CORE = 1'b0, parameter A9_RF = "M10K", parameter bit ITAG_ECLK = 1'b0, parameter bit BURST = 1'b0, parameter int RDP = 0);   // (obj2: -GARM9_WAYS=2, the DS build's)
   logic clk = 1'b0;
   logic rst = 1'b1;
 
@@ -71,18 +71,18 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
   logic [31:0] a7_i_addr, a7_i_rdata, a7_d_addr, a7_d_wdata, a7_d_rdata;
   logic        a7_i_hs;               // arm7_ds RHW: the port's halfword select (the bench selects the halfword itself)
   logic [3:0]  a7_d_be;
-  logic        b9_req, b9_we, b9_ack;
+  logic        b9_req, b9_we, b9_ack, b9_pre, b9_n8;
   logic [31:0] b9_addr, b9_wdata, b9_rdata;
   logic [3:0]  b9_be;
   logic        dbg_wen, dbg_retire, dbg_tid;
   logic [5:0]  dbg_wa;
   logic [31:0] dbg_wd, dbg_pc, dbg_cpsr;
 
-  arm_cpu #(.SEP_RST(1), .ARM9_WAYS(ARM9_WAYS), .ARM9_IWAYS(ARM9_IWAYS), .A9_SOLO(A9_SOLO), .A9_OPT(A9_OPT), .ARM9_EVB(EVB), .ARM9_EVBW(EVBW), .A9_XD(A9_XD), .A9_XI(A9_XI), .SLOW(SLOW), .A7_DS(A7_DS), .ARM9_EARLYD(EARLYD), .A9_CORE(A9_CORE), .A9_RF(A9_RF), .ITAG_ECLK(ITAG_ECLK)) dut (
+  arm_cpu #(.CPU_TM(CPU_TM), .A9_CUT(A9_CUT), .A7_MULH(A7_MULH), .ARM9_BURST(BURST), .ARM9_RDP(RDP), .SEP_RST(1), .ARM9_WAYS(ARM9_WAYS), .ARM9_IWAYS(ARM9_IWAYS), .A9_SOLO(A9_SOLO), .A9_OPT(A9_OPT), .ARM9_EVB(EVB), .ARM9_EVBW(EVBW), .A9_XD(A9_XD), .A9_XI(A9_XI), .SLOW(SLOW), .A7_DS(A7_DS), .ARM9_EARLYD(EARLYD), .A9_CORE(A9_CORE), .A9_RF(A9_RF), .ITAG_ECLK(ITAG_ECLK)) dut (
     .clk(clk), .clk_it(clk), .rst(rst), .rst9(rst), .rst7(rst), .run(run), .reset_pc0(pc0), .reset_pc1(pc1),
     .hivecs7(1'b0), .irq(irq), .fiq(2'b00), .wake7(wake7),
     .b9_req(b9_req), .b9_we(b9_we), .b9_addr(b9_addr), .b9_wdata(b9_wdata), .b9_be(b9_be),
-    .b9_ack(b9_ack), .b9_rdata(b9_rdata),
+    .b9_ack(b9_ack), .b9_pre(b9_pre), .b9_n8(b9_n8), .b9_rdata(b9_rdata),
     .a7_i_req(a7_i_req), .a7_i_addr(a7_i_addr), .a7_i_rdata(a7_i_rdata), .a7_i_ok(a7_i_ok), .a7_i_hs(a7_i_hs), .a7_i_rhw(a7_i_hs ? a7_i_rdata[31:16] : a7_i_rdata[15:0]),
     .a7_d_req(a7_d_req), .a7_d_we(a7_d_we), .a7_d_be(a7_d_be), .a7_d_addr(a7_d_addr),
     .a7_d_wdata(a7_d_wdata), .a7_d_rdata(a7_d_rdata), .a7_d_ok(a7_d_ok),
@@ -267,21 +267,68 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
     end
   end
 
-  // ARM9 bus: one word per transfer, acknowledged after +blat cycles
-  int bcnt;
+  // ARM9 bus: one word per transfer, acknowledged after +blat cycles. BURST: a block read (b9_n8) gives the line's
+  // eight words from the one asked for, a word a clock behind the first (+bgap=<percent>: a clock's pause before a
+  // word), and the address holds only until the first word. b9_pre: the answer comes with the next clock
+  // (+npre=<percent>: not told, as the fabric may)
+  // Addresses: a read outside the GBA save area (0x0A/0x0B) asks for a word (address bits 1:0 = 0). +gsave=1: the save
+  // area answers as the 8-bit chip, the byte of the address given on every lane (sim/arm/tests/gsave.s)
+  int gsave;
+  int aerr = 0;
+  initial if (!$value$plusargs("gsave=%d", gsave)) gsave = 0;
+  function automatic logic [7:0] gs_byte(input logic [31:0] a);
+    return a[7:0] ^ a[15:8] ^ 8'hA5;
+  endfunction
+  always @(posedge clk) if (!rst && q_breq && !q_bwe && q_baddr[27:25] != 3'b101 && q_baddr[1:0] != 2'b00) begin
+    if (aerr < 4) $display("ERROR: ARM9 read of %08x: not a word address", q_baddr);
+    aerr <= aerr + 1;
+  end
+  int bcnt, bgap, npre, bfab, brnd, bext = 0;     // +brnd=<n>: 0 to n more clocks before each answer, drawn anew for each
+  logic [2:0]  bl_w = 3'd0;            // clocks to the block's next word
+  initial begin
+    if (!$value$plusargs("bgap=%d", bgap)) bgap = 0;
+    if (!$value$plusargs("npre=%d", npre)) npre = 0;
+    if (!$value$plusargs("bfab=%d", bfab)) bfab = 0;
+    if (!$value$plusargs("brnd=%d", brnd)) brnd = 0;
+  end
+  logic [3:0]  bl_n;                   // words of the block still to give
+  logic [31:0] bl_a;
+  logic        np_q;
+  longint      blk_reads = 0;
+  assign b9_pre = b9_req && !b9_we && !b9_ack && bl_n == 4'd0 && bcnt >= blat + bext && !np_q;
   always @(posedge clk) begin
     b9_ack <= 1'b0;
-    if (rst) bcnt <= 0;
-    else if (q_breq && !b9_ack) begin
-      if (bcnt >= blat) begin
-        bcnt <= 0;
+    np_q <= npre != 0 && $urandom_range(99) < npre;
+    if (rst) begin bcnt <= 0; bl_n <= 4'd0; end
+    else if (bl_n != 4'd0) begin
+      if (!q_breq || !b9_n8) begin $display("TEST FAILED: a block read ended with %0d words to come", bl_n); $finish; end
+      if (bl_w != 3'd0) bl_w <= bl_w - 3'd1;
+      else if (!(bgap != 0 && $urandom_range(99) < bgap)) begin
+        bl_w <= bfab != 0 && bl_a[31:24] != 8'h02 ? 3'(2 + $urandom_range(2)) : 3'd0;
         b9_ack <= 1'b1;
+        b9_rdata <= rd_mem(1'b0, bl_a);
+        bl_a[4:2] <= bl_a[4:2] + 3'd1;
+        bl_n <= bl_n - 4'd1;
+      end
+    end else if (q_breq && !b9_ack) begin
+      if (bcnt >= blat + bext) begin
+        bcnt <= 0;
+        if (brnd != 0) bext <= $urandom_range(brnd);
+        b9_ack <= 1'b1;
+        if (BURST && b9_n8 && !q_bwe) begin
+          // as nds_fabric: outside main RAM up to word 7, no wrap (+bfab=1: each word 3 to 5 clocks behind the last)
+          bl_n <= q_baddr[31:24] != 8'h02 ? 4'(3'd7 - q_baddr[4:2]) : 4'd7;
+          bl_a <= {q_baddr[31:5], q_baddr[4:2] + 3'd1, 2'b00};
+          blk_reads <= blk_reads + 1;
+          bl_w <= bfab != 0 && q_baddr[31:24] != 8'h02 ? 3'd2 : 3'd0;
+        end
         if (q_bwe) ctl_write(1'b0, q_baddr, q_bwdata, q_bbe);
         else if (q_baddr[31:2] == 30'h01000001) begin     // GBA DISPSTAT: toggle VBlank
           vcount <= vcount + 16'd1;
           b9_rdata <= {16'h0, 15'h0, vcount[0]};
         end else if (q_baddr[31:2] == 30'h0100004C)       // GBA KEYINPUT
           b9_rdata <= 32'h03FF03FF;
+        else if (gsave != 0 && q_baddr[27:25] == 3'b101) b9_rdata <= {4{gs_byte(q_baddr)}};
         else       b9_rdata <= rd_mem(1'b0, q_baddr);
       end else begin
         bcnt <= bcnt + 1;
@@ -430,7 +477,7 @@ module tb_arm #(parameter int ARM9_WAYS = 4, parameter int ARM9_IWAYS = 0, param
         if ((mode0 == "armwrestler" && run[0]) || (mode1 == "armwrestler" && run[1]))
           $display("armwrestler: %0d results checked, %0d bad", aw_results, aw_fail);
         $display("cycles=%0d", cycle);
-        if (halt_err) errors = errors + 1;
+        if (halt_err || aerr != 0) errors = errors + 1;
         if (errors == 0) $display("TEST PASSED");
         else             $display("TEST FAILED");
         $finish;

@@ -42,6 +42,10 @@ module nds_disp
     // DMA's data shows from line y + 1 (melonDS the same; ds-rules R396). The DISPSTAT flag and the HBlank IRQ stay at
     // HBlank; a DMA still pending at the next HBlank starts then
     parameter bit HBD = 1'b1,
+    // HBE (with HBD): a line's run counts as started (hb_seen) only when it begins, not while Q_RUN lasts: a late line still in Q_RUN at the
+    // next HBlank set it for the line behind it, whose DMA then started as the late line ended. That line's row was overwritten before it
+    // was drawn, or, with the copy before still running, the start was lost and the rest of the picture stood a line off (Golden Sun's title)
+    parameter bit HBE = 0,
     parameter bit WH_RAM = 1,         // with AR_RAM: WIN0H/WIN1H in u_ar (above)
     // WYZ (with WH_RAM): the state words 13/14 carry no window Y bytes (bits 31:16 are 0). The engine reads only
     // the X bytes (gpu2d_bg: win0/win1 [0], [1]); the lines a window covers reach it as w0act/w1act (word 16),
@@ -66,13 +70,23 @@ module nds_disp
     // late lines). 0: never
     parameter int HURRY_AT = 0,
     parameter bit ER = 0,             // gpu2d ER (nds_top G2D_ER)
+    parameter bit SZR = 0,            // gpu2d SZR (nds_top TSP_2D bit 0)
+    parameter bit OMQ = 0,            // gpu2d OMQ (nds_top TSP_2D bit 8)
+    parameter bit CBQ = 0,            // gpu2d CBQ (nds_top TSP_2D bit 5)
+    parameter bit PFN = 0,            // gpu2d PFN (nds_top TSP_2D bit 3)
     parameter bit CBD = 0,            // gpu2d CBD (nds_top G2D_CBD)
+    parameter bit LBX = 0,            // gpu2d LBX (nds_top MEM_CUT bit 0)
     parameter bit REFS_FE = 0,        // nds_disp_refs FE: the CPU port's copy in M10K, read on the falling edge (nds_top RAM_MOVE 64)
     parameter bit REFS_FE_S = 0,      // nds_disp_refs FE_S: the sequencer's copy the same way (RAM_MOVE 128; its step adder path is half a cycle)
     parameter bit CFL = 0,            // gpu2d CFL (nds_top G2D_CFL)
     parameter int THASH = 1,          // gpu2d THASH (nds_top G2D_THASH)
+    parameter bit EHASH = 0,          // gpu2d EHASH (nds_top G2D_EHASH)
     parameter bit CWF = 0,            // gpu2d CWF (nds_top G2D_CWF)
     parameter int AMF = 0,            // gpu2d AMF (nds_top G2D_CFL 2: 1, 3: 2)
+    // PRQ (#4422: the fabric's addr -> busy -> ref_pwe -> u_refs' write ports -0.317 ns, 12 endpoints): the part of busy made from
+    // the CPU's request is a register. The request is the same in the clock before io_req (nds_fabric checks it), so it says the same
+    parameter bit PRQ = 0,
+    parameter bit RDZ = 0,            // io_rdata's upper half with a select of its own (nds_io RDZ)
     parameter int WSPLIT = 0          // gpu2d WSPLIT (nds_top G2D_WSPLIT)
 ) (
     input  logic        vram_wr,        // VRAM or VRAMCNT written (the 2D engine's caches; WSPLIT: the BG side's)
@@ -106,6 +120,7 @@ module nds_disp
     output logic [1:0]  irq_vcount,
     output logic        dma_vblank,     // pulse: VBlank DMA (both CPUs)
     output logic        dma_hblank,     // ARM9 HBlank DMA
+    output logic        dma_hb_wait,    // HBD: that pulse is still to come for a line whose HBlank has passed (sys_dma HBA)
     output logic        dma_dstart,     // ARM9 display-start DMA
     output logic        dma_dstop,      // stop display-start DMA (line 194)
     output logic        dma_mmstop,     // stop main-memory-display DMA (line 192)
@@ -137,8 +152,10 @@ module nds_disp
     output logic [7:0]  px_line,
     output logic [7:0]  px_x,
     output logic [17:0] px_rgb,
+    input  logic [1:0]  eng_dark,       // engine {B, A}'s screen has its backlight off: black
     output logic        stat_late,      // a line was not drawn (pulse)
     output logic        hurry2d,        // the BG job has run HURRY_AT clocks and is still busy
+    output logic        hurry2d_a,      // the same register again, for nds_blk_arb alone (placed at the arbiter)
     // NDSDiag (docs/diag.md): plain outputs, pruned when unconnected
     output wire  [4:0]  diag_d_ev,      // per clock: late line, BG stall, OBJ stall, block request, first capture of a line
     output wire  [15:0] diag_d_bgmax,   // most bg_busy clocks in a line of the last frame
@@ -210,7 +227,9 @@ module nds_disp
     logic        obj_en   [2];
     logic        fblank   [2];
     logic [1:0]  w0act [2], w1act [2];
-    logic [3:0]  bgmosy [2], bgmosymax [2], objmosy [2];
+    // bgmosc: the BG mosaic block's lines left (the block's V size, latched at its start, less the lines since: the
+    // up-counter against its latched maximum it replaces, one 4-bit register and the compare fewer)
+    logic [3:0]  bgmosc [2], objmosy [2];
     logic        bgmoslatch [2], objmoslatch [2];
     logic [8:0]  bgmosline [2];
     logic [8:0]  objmosline [2];
@@ -253,7 +272,10 @@ module nds_disp
         logic [31:0] r;
         r = o;
         if (b[1:0] == 2'b11) r[15:0] = d[15:0];
-        if (b[3:2] == 2'b11) r[31:16] = {{4{d[27]}}, d[27:16]};
+        if (b[3:2] == 2'b11) r[27:16] = d[27:16];
+        // bits 31:28 are stored nowhere that is read (u_refs keeps 28, W; u_pr's reload copy goes back only into u_refs),
+        // so they take d's, which pd_s's other arm has as well (aa-grind 2026-12-19: was {4{d[27]}} or the old value)
+        r[31:28] = d[31:28];
         return r;
     endfunction
     wire hw_lo = io_be[1:0] == 2'b11;
@@ -297,8 +319,18 @@ module nds_disp
     logic [31:0] ar_d, ar_m;
     nds_disp_ram #(.AW(6)) u_pr (.clk, .we(pr_we), .wa(pr_wa), .wd(pd_s & pd_m), .ra(pr_ra), .q(pr_q));
     wire pr_io = wr && !io_cpu && eng_en(e);
+    logic busy;                         // a write of u_pr's parameter words now: the Q_PRE step waits
+    logic pr_aq, pr_eq;                 // PRQ: a write of u_pr's parameter words, by the request alone; its engine
+    always_ff @(posedge clk) begin
+`ifdef DISP_PRQ_MUT
+        pr_aq <= io_we && !io_cpu && w >= 5'h04 && w <= 5'h0F && w[1:0] != 2'b11;                  // (mutant: BGxY left out)
+`else
+        pr_aq <= io_we && !io_cpu && w >= 5'h04 && w <= 5'h0F && (w < 5'h0A || w == 5'h0C || w == 5'h0D || hw_lo || hw_hi);
+`endif
+        pr_eq <= e;
+    end
+    wire  pr_bq = pr_cl != 6'd0 || pw_v || io_req && pr_aq && eng_en(pr_eq);
     always_comb begin
-        logic busy;                     // a write of u_pr's parameter words now: the Q_PRE step waits
         pr_we = 4'd0; busy = 1'b1;
         if (pr_cl != 6'd0) pr_we = 4'hF;
         else if (pw_v) pr_we = pw_be;
@@ -311,7 +343,7 @@ module nds_disp
             busy = 1'b0;
             if (ar_we != 4'd0) pr_we = ar_we;
         end
-        sq_ok = !busy;
+        sq_ok = !(PRQ ? pr_bq : busy);
         // the word, by the clear, pw_v and w alone (a word pr_we leaves unwritten takes any): w 0x04-0x0F write only
         // under pr_io (else pr_we stays 0: no u_ar register is in that range), the rest only u_ar's {1, e, k}
         if (pr_cl != 6'd0) pr_wa = pr_cl > 6'd32 ? {1'b1, pr_cl[1], 3'b011, pr_cl[0]} : 6'(pr_cl - 6'd1);
@@ -338,6 +370,7 @@ module nds_disp
         pd_m = pr_cl != 6'd0 ? 32'd0 : pw_v ? 32'hFFFFFFFF : ar_m;
     end
 `ifndef ALTERA_RESERVED_QIS
+    always_ff @(posedge clk) if (!rst && PRQ && pr_bq !== busy) $error("nds_disp PRQ: %b, w %h", pr_bq, w);
     always_ff @(posedge clk)
         if (!rst && ar_we != 4'd0 && (pr_cl != 6'd0 || pw_v)) $display("nds_disp: a u_ar write met the clear or pw_v (lost)");
 `endif
@@ -427,13 +460,24 @@ module nds_disp
 `endif
 
     logic [31:0] io_r;
-    assign io_rdata = rb_sel ? (rb_hi ? {16'd0, rb_q[31:16]} : rb_q) : io_r;
+    // RDZ: the upper half's select is a register (rb_up: a word of u_rb that is read as it lies), three signals a bit instead of four
+    logic        rb_up;
+    wire  [31:0] rb_w = rb_sel ? (rb_hi ? {16'd0, rb_q[31:16]} : rb_q) : io_r;
+    assign io_rdata = RDZ ? {({16{rb_up}} & rb_q[31:16]) | io_r[31:16], rb_w[15:0]} : rb_w;
+`ifndef ALTERA_RESERVED_QIS
+    always_ff @(posedge clk) if (RDZ && !rst && io_rdata !== rb_w) $error("nds_disp RDZ: %08x, not %08x", io_rdata, rb_w);
+`endif
     always_ff @(posedge clk) begin
         logic [31:0] r;
         r = 32'd0;
         rb_sel <= AR_RAM && io_req && !io_we && !io_cpu
                   && (w == 5'h00 || w == 5'h02 || w == 5'h03 || w == 5'h12 || w == 5'h14 || w == 5'h1B);
         rb_hi <= w == 5'h1B;
+`ifdef DISP_RDZ_MUT
+        rb_up <= AR_RAM && io_req && !io_we && !io_cpu && (w == 5'h00 || w == 5'h02 || w == 5'h03 || w == 5'h12);       // (mutant: BLDALPHA lost)
+`else
+        rb_up <= AR_RAM && io_req && !io_we && !io_cpu && (w == 5'h00 || w == 5'h02 || w == 5'h03 || w == 5'h12 || w == 5'h14);
+`endif
         if (io_req && !io_we) begin
             if (w == 5'h01) r = io_cpu ? {7'd0, vc, dstat[1]} : (e ? 32'd0 : {7'd0, vc, dstat[0]});
             else if (!io_cpu) case (w)
@@ -453,6 +497,7 @@ module nds_disp
     // ---------------------------------------------------------------- line sequencer state
     typedef enum logic [2:0] { Q_IDLE, Q_WAIT, Q_PRE, Q_LOAD, Q_RUN, Q_POST } q_t;
     logic        hb_pend, hb_seen;      // HBD: the HBlank DMA waits; this line's BG run has started
+    logic        hb_run = 1'b0;     // HBE: Q_RUN a clock ago
     logic        ld_v, ld_eng;          // state word read last cycle (u_pr answers now)
     logic [4:0]  ld_word;
     logic [31:0] ld_d;
@@ -470,6 +515,13 @@ module nds_disp
     logic        q_eng;
     logic [4:0]  q_word;
     logic [8:0]  q_line;
+    // q_line + 1, once: the OBJ mosaic's line and the OBJ job's line (the 8-bit ol) were two adders (room review
+    // 2026-12-19, the post-map duplicate census)
+`ifdef DISP_QL1_MUT
+    wire  [8:0]  q_line_p1 = q_line + 9'd2;     // (mutant)
+`else
+    wire  [8:0]  q_line_p1 = q_line + 9'd1;
+`endif
     logic        q_draw, q_reset, q_pend, q_pend_draw;
     logic        q_late;                // this line's BG was skipped (late): its OBJ jobs still run
     logic [8:0]  q_pend_line;
@@ -505,7 +557,11 @@ module nds_disp
     assign ref_pw  = q_reset && q == Q_POST ? pr_q : ref_sq + (pk_b[0] ? {{16{pr_q[31]}}, pr_q[31:16]} : {{16{pr_q[15]}}, pr_q[15:0]});
     // Q_POST writes every other clock, so a CPU write (always >= 2 clocks
     // apart) waits at most one clock: one queue entry is enough
-    nds_disp_refs #(.QD(1), .FE(REFS_FE), .FE_S(REFS_FE_S)) u_refs (.clk, .rst,
+`ifdef DISP_REFW_MUT
+    nds_disp_refs #(.QD(1), .FE(REFS_FE), .FE_S(REFS_FE_S), .W(27)) u_refs (.clk, .rst,   // (mutant: the DS's 28th bit lost)
+`else
+    nds_disp_refs #(.QD(1), .FE(REFS_FE), .FE_S(REFS_FE_S), .W(28)) u_refs (.clk, .rst,
+`endif
         .c_a({e, w[2], w[0]}), .c_q(ref_cq), .c_we(ref_cwe), .c_wd(ref_cw),
         // the sequencer's reads: the Q_POST step, Q_LOAD's BGxRefInternal (words 7-10), the Q_PRE step
         .s_a(q == Q_POST ? {1'b0, pk_b} : q == Q_LOAD ? {1'b1, q_eng, 2'(q_word + 5'd1)} : {1'b0, 3'(pc - 4'd1)}),
@@ -603,7 +659,7 @@ module nds_disp
                 for (int i = 0; i < 2; i++) begin dlatch[x][i] <= 6'd0; bge[x][i] <= 5'd0; end
                 layer_en[x] <= 5'd0; obj_en[x] <= 1'b0; fblank[x] <= 1'b0;
                 w0act[x] <= 2'd0; w1act[x] <= 2'd0;
-                bgmosy[x] <= 4'd0; bgmosymax[x] <= 4'd0; objmosy[x] <= 4'd0;
+                bgmosc[x] <= 4'd0; objmosy[x] <= 4'd0;
                 bgmoslatch[x] <= 1'b1; objmoslatch[x] <= 1'b1;
                 bgmosline[x] <= 9'd0; objmosline[x] <= 9'd0;
             end
@@ -799,11 +855,11 @@ module nds_disp
                         if (dc[12]) begin
                             if (q_reset || objmosy[x] == objmos[x][1]) begin
                                 objmosy[x] <= 4'd0; objmoslatch[x] <= 1'b1;
-                                objmosline[x] <= q_reset ? 9'd0 : q_line + 9'd1;
+                                objmosline[x] <= q_reset ? 9'd0 : q_line_p1;
                             end else begin
                                 objmosy[x] <= objmosy[x] + 4'd1; objmoslatch[x] <= 1'b0;
                             end
-                        end else if (objmoslatch[x]) objmosline[x] <= q_reset ? 9'd0 : q_line + 9'd1;
+                        end else if (objmoslatch[x]) objmosline[x] <= q_reset ? 9'd0 : q_line_p1;
                     end
                     end
                 end
@@ -829,7 +885,7 @@ module nds_disp
                     // line n+1 writes, so its OBJ jobs wait for that BG to finish)
                     if (!obj_busy && !obj_start && ojobs_left != 2'd0 && !(q_late && (bg_busy || bg_start))) begin
                         logic [7:0] ol;
-                        ol = q_line == 9'd262 ? 8'd0 : q_line[7:0] + 8'd1;
+                        ol = q_line == 9'd262 ? 8'd0 : q_line_p1[7:0];
                         obj_start <= 1'b1; obj_eng <= ojobs_left == 2'd1; obj_line <= ol; obj_slot <= ol[0];
                         ojobs_left <= ojobs_left - 2'd1;
                     end
@@ -857,10 +913,14 @@ module nds_disp
                     end
                     if (c_n == 4'd0 && pk_ph)
                     for (int x = 0; x < 2; x++) if (eng_en(x)) begin
-                        if (q_reset || bgmosy[x] == bgmosymax[x]) begin
-                            bgmosymax[x] <= bgmos[x][1]; bgmosy[x] <= 4'd0; bgmoslatch[x] <= 1'b1;
+`ifdef DISP_MOSC_MUT
+                        if (q_reset || bgmosc[x] == 4'd1) begin          // (mutant: the block a line short)
+`else
+                        if (q_reset || bgmosc[x] == 4'd0) begin
+`endif
+                            bgmosc[x] <= bgmos[x][1]; bgmoslatch[x] <= 1'b1;
                         end else begin
-                            bgmosy[x] <= bgmosy[x] + 4'd1; bgmoslatch[x] <= 1'b0;
+                            bgmosc[x] <= bgmosc[x] - 4'd1; bgmoslatch[x] <= 1'b0;
                         end
                         // the horizontal window state the drawn line leaves behind
                         if (q_draw && q_line < 9'd192 && !fblank[x]) begin
@@ -874,7 +934,12 @@ module nds_disp
             // HBD: this line's HBlank DMA waits for its BG jobs (hb_seen: the line's run started; the queue takes the line
             // queued at this HBlank next). A pending one goes at the next HBlank at the latest
             if (HBD) begin
-                if (q == Q_RUN) hb_seen <= 1'b1;
+                hb_run <= q == Q_RUN;
+`ifdef HBE_MUT
+                if (q == Q_RUN) hb_seen <= 1'b1;                       // (mutant: as before)
+`else
+                if (q == Q_RUN && !(HBE && (hb_run || q_late))) hb_seen <= 1'b1;     // (a line skipped as late: its own start went at the HBlank)
+`endif
 `ifdef HBD_MUT
                 if (hb_pend) begin dma_hblank <= 1'b1; hb_pend <= 1'b0; end      // mutant: at once (the race again)
 `else
@@ -895,6 +960,7 @@ module nds_disp
         end
     end
     assign vcount = vc;
+    assign dma_hb_wait = hb_pend;
 
     // ---------------------------------------------------------------- 2D engine
     logic        out_valid, out_eng;
@@ -903,7 +969,7 @@ module nds_disp
     logic [7:0]  fifo_raddr;
     // PERSIST: the 2D engine keeps its VRAM block caches across lines until
     // VRAM or VRAMCNT is written (a 4-bit tile block serves eight lines)
-    gpu2d #(.PERSIST(1), .OAM_CPU(OAM_CPU), .WST_RF(WST_RF), .TEX_IDXW(TEX_IDXW), .OTEX_IDXW(OTEX_IDXW), .OPFT(OPFT), .MOSAIC(MOSAIC), .CAPTURE(CAPTURE), .TAG_MLAB(TAG_MLAB), .CFL(CFL), .AMF(AMF), .THASH(THASH), .CBD(CBD), .ER(ER), .CWF(CWF), .WSPLIT(WSPLIT)) u_gpu2d (
+    gpu2d #(.PERSIST(1), .OAM_CPU(OAM_CPU), .WST_RF(WST_RF), .TEX_IDXW(TEX_IDXW), .OTEX_IDXW(OTEX_IDXW), .OPFT(OPFT), .MOSAIC(MOSAIC), .CAPTURE(CAPTURE), .TAG_MLAB(TAG_MLAB), .CFL(CFL), .AMF(AMF), .THASH(THASH), .EHASH(EHASH), .CBD(CBD), .LBX(LBX), .SZR(SZR), .CBQ(CBQ), .OMQ(OMQ), .PFN(PFN), .ER(ER), .CWF(CWF), .WSPLIT(WSPLIT)) u_gpu2d (
         .clk, .rst, .vram_wr, .w_v, .w_arm7, .w_view, .w_vbl, .w_chg, .vw_v, .vw_blk,
         .st_we, .st_eng, .st_addr, .st_data,
         .pal_we, .pal_waddr(po_waddr), .pal_wdata(po_wdata), .pal_be(po_be), .pal_cq,
@@ -914,7 +980,7 @@ module nds_disp
         .vr_req, .vr_blk, .vr_word, .vr_ack, .vr_rvalid, .vr_rdata,
         .cap_we, .cap_addr, .cap_data, .cap_ready,
         .l3d_raddr, .l3d_rdata, .fifo_raddr, .fifo_rdata(16'd0),
-        .out_valid, .out_eng, .out_x, .out_rgb,
+        .eng_dark, .out_valid, .out_eng, .out_x, .out_rgb,
         .stat_bg_stall(g_bg_stall), .stat_obj_stall(g_obj_stall));
 
     // the line being drawn, for the pixel stream
@@ -948,6 +1014,10 @@ module nds_disp
     // one flip-flop: the job was busy the clock before)
     localparam int HZW = HURRY_AT < 2 ? 1 : $clog2(HURRY_AT + 1);
     logic [HZW-1:0] hz_n;
+    // hurry2d twice: it also crosses to clk_mem, and from one register the arbiter's choice -> resolver -> nds_vram res_q
+    // had 2.7 ns of wire before its first cell (#4370: -0.069 ns). Same value every clock; kept apart from hurry2d
+    (* preserve, dont_merge *) logic hz_a;
+    assign hurry2d_a = hz_a;
     always_ff @(posedge clk) begin
         if (rst || !bg_busy) hz_n <= '0;
         else if (hz_n != HZW'(HURRY_AT)) hz_n <= hz_n + 1'b1;
@@ -955,6 +1025,11 @@ module nds_disp
         hurry2d <= HURRY_AT != 0 && HURRY_AT < 8192 && !rst && hz_n == HZW'(HURRY_AT);     // mutant: the busy test dropped
 `else
         hurry2d <= HURRY_AT != 0 && HURRY_AT < 8192 && !rst && bg_busy && hz_n == HZW'(HURRY_AT);
+`endif
+`ifdef DISP_HZA_MUT
+        hz_a <= HURRY_AT != 0 && HURRY_AT < 8192 && !rst && hz_n == HZW'(HURRY_AT);        // mutant: the copy without the busy test
+`else
+        hz_a <= HURRY_AT != 0 && HURRY_AT < 8192 && !rst && bg_busy && hz_n == HZW'(HURRY_AT);
 `endif
     end
     assign diag_v_start  = vr_req && vr_ack;

@@ -234,7 +234,7 @@ module core_top #(
         .dt_addr(dt_addr), .dt_wren(dt_wren), .dt_data(dt_data), .dt_q(dt_q), .dt_hold(1'b0),
         .tgt_read(tgt_read), .tgt_offset(tgt_offset), .tgt_bridge(tgt_bridge), .tgt_length(tgt_length),
         .tgt_ack(tgt_ack), .tgt_done(tgt_done), .tgt_err(tgt_err),
-        .f_wr(f_wr), .f_data(f_wdata), .fc_recv(fc_recv), .fc_data(fc_data74),
+        .f_wr(f_wr), .f_data(f_wdata), .fc_recv(fc_recv), .fc_data(fc_data74), .fc_hold(1'b0), .bridge_rd(1'b0), .tgt_live(4'd0), .tgt_abort(), .sv_nm(), .f_full(1'b0),
         .sizes_valid(sizes_valid), .rom_size(rom_size), .bios9_size(size9), .bios7_size(size7), .fw_size(sizefw),
         .crc9(crc9), .crc7(crc7), .crcfw(crcfw), .load_jumps(load_jumps), .load_words(load_words),
         .a_state(a_state), .a_crc(a_crc), .a_sig(a_sig), .a_words(a_words), .a_ms(a_ms),
@@ -515,7 +515,7 @@ module core_top #(
         .apf_joy(32'h8080_8080), .cursor(), .frame(frame_pulse),
         .combo_sel(2'd0), .gest(12'h001), .dpad(2'd2), .setup_t(1'b0), .rotation(2'd0), .layout_set(2'd0), .set_new(1'b0),
         .layout(layout_sel), .touch(touch), .pen(pen), .cur_x(cur_x), .cur_y(cur_y), .pen_x(), .pen_y(), .ds_keys(ds_keys),
-        .setup(), .card(), .cur_col(), .pip_on(1'b0), .pip_main(1'b0), .pip_pos(),
+        .setup(), .card(), .cur_col(), .pip_on(1'b0), .pip_show(), .pip_pos(), .pip_alpha(),
         .pen_take(1'b0), .io_we1(1'b0), .io_take(1'b0), .io_sel(1'b0), .io_wd(32'd0), .io_pend(), .io_r0(), .io_pen());
     // display-only status from clk_74a
     wire [35:0] disp;

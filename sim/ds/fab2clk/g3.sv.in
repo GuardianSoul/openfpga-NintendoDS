@@ -1,0 +1,25 @@
+// nds_gpu3d's clear, fog and alpha registers (run.sh puts them in from the source), as ss.sv
+module g3r(input clk, input rst, input io_cr, input io_we, input [3:0] io_be, input [11:2] io_addr, input [31:0] io_wdata, output [115:0] o);
+    localparam IO_CR = 1; reg [31:0] clear_attr1, clear_attr2, fog_color; reg [14:0] fog_offset; reg [4:0] alpharef_val;
+    assign o = {clear_attr1, clear_attr2, fog_color, fog_offset, alpharef_val};
+    always_ff @(posedge clk) if (rst) begin clear_attr1 <= 0; clear_attr2 <= 0; fog_color <= 0; fog_offset <= 0; alpharef_val <= 0; end else begin
+@REGS@
+    end
+endmodule
+module mc(input clk, input rst, input go2, input h, input cr_q, input [23:2] addr, input [31:0] wdata, input [3:0] be, input we, input cpu, output [115:0] a, output [115:0] b);
+    reg [59:0] q; wire [59:0] n = {addr, wdata, be, we, cpu}; reg v = 0;
+    always @(posedge clk) begin q <= n; v <= 1; end
+    always @* if (!v) assume (!go2);
+`ifndef NOSTABLE
+    always @* if (go2) assume (q == n);
+`endif
+    wire ha = h ^ ^(n & 60'h9E3779B97F4A7C1), hb = h ^ ^(q & 60'h9E3779B97F4A7C1);
+`ifdef NOGO2
+    wire ra = ha, rb = hb;
+`else
+    wire ra = go2 && ha, rb = go2 && hb;
+`endif
+    g3r ua(.clk, .rst, .io_cr(ra && cr_q), .io_we(n[1]), .io_be(n[5:2]), .io_addr(n[47:38]), .io_wdata(n[37:6]), .o(a));
+    g3r ub(.clk, .rst, .io_cr(rb && cr_q), .io_we(q[1]), .io_be(q[5:2]), .io_addr(q[47:38]), .io_wdata(q[37:6]), .o(b));
+    always @* assert (a == b);
+endmodule

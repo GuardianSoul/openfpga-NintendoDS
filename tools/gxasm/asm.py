@@ -68,7 +68,12 @@ def _passes_r(f):
 
 
 class Prog:
+    ALU = ("aop", "xs", "ys")          # an instruction with none of these fields passes R through
+    nop_fields = staticmethod(_nop_fields)
+    passes_r = staticmethod(_passes_r)
+
     def __init__(self):
+        self.entries = list(range(0, 39))      # where a DISP enters handler 0, 1, ... (check)
         self.blocks = []               # [addr, [Ins]]
         self.cur = None
         self.pending_labels = []
@@ -94,8 +99,8 @@ class Prog:
                 if k in f and f[k] != v:
                     raise ValueError(f"{where}: field {k} set to {f[k]} and {v}")
                 f[k] = v
-        if "aop" not in f and "xs" not in f and "ys" not in f:
-            f.update(_nop_fields())        # no ALU operation: pass R through
+        if not any(k in f for k in self.ALU):
+            f.update(self.nop_fields())    # no ALU operation: pass R through
         it = Ins(f, where, pad=not self.cur[2], scope=self.scope, xr=dict(self.xr))
         it.labels = self.pending_labels
         self.pending_labels = []
@@ -177,7 +182,7 @@ class Prog:
             # FF: an attribute latch, written with its register-file word (no later than the word itself)
             assert smop is None, "ATR uses the xsh field"
             reads.append(cls.rf_key(ATR_ADDR[f["xsh"]], 0, xr))
-        vacc = "VLD" in E["ACC"] and acc in (E["ACC"]["VLD"], E["ACC"]["VADD"], E["ACC"]["VLDT"])
+        vacc = "VLD" in E["ACC"] and acc in (E["ACC"]["VLD"], E["ACC"]["VADD"], E["ACC"]["VLDT"]) or VM_OWN and acc == E["ACC"]["VLDN"]
         if "VXR" in E["XS"] and xs == E["XS"]["VXR"]:
             assert smop is None, "VXR uses the xsh field"
             reads.append(("VACC",))
@@ -217,7 +222,9 @@ class Prog:
             writes.append((cls.rf_key(f.get("wa", 0), f.get("wx", 0), xr), LAT_RF))
         if nx == E["NX"]["DISP"]:
             writes.append((("RF", PARAM_BASE, PARAM_BASE + 32), LAT_RF))     # a collected parameter
-        if acc and vacc:
+        if acc and vacc and VM_OWN:                        # M32: the lanes alone
+            writes.append((("VACC",), LAT_ACC))
+        elif acc and vacc:
             writes.append((("VACC",), LAT_ACC))
             writes.append((("ACC",), LAT_ACC))         # lane 0 is the scalar MAC's accumulator
             writes.append((("ACCF",), LAT_ACCF))
@@ -249,7 +256,7 @@ class Prog:
 
     def check(self):
         """returns {addr: nops needed before it}"""
-        table = list(range(0, 39))
+        table = self.entries
         ret_sites = []
         for a, it in self.at.items():
             if it.f.get("nx", 0) == E["NX"]["CALL"]:
@@ -318,6 +325,56 @@ class Prog:
         self.reached = {a for a, s_ in state.items() if s_ is not None}
         return need
 
+    def direct(self, roots):
+        """roots ({address: label or address}) with the handlers entered at their first real word where the one in their table slot only jumps
+        to it: a clock less for each, unless the hazard walk (check) then finds a word that would need one more before it"""
+        self.assemble()
+        nop = self.encode(Ins(_nop_fields(), "nop"))
+        got = {}
+        for r, k in roots.items():
+            a = b = self.resolve(k)
+            while a < 39 and b in self.at and self.at[b].f.get("nx", 0) == E["NX"]["JMP"]:
+                x, y = self.encode(self.at[b])
+                if (x & ~((((1 << _A["nx"][1]) - 1) << _A["nx"][0]) | (((1 << _A["tgt"][1]) - 1) << _A["tgt"][0])), y) != nop:
+                    break
+                b = self.resolve(self.at[b].f["tgt"])
+            if b != a:
+                self.entries[a] = b
+                if self.check():
+                    self.entries[a] = a
+                else:
+                    got[k] = b
+        self.entries = list(range(0, 39))
+        self.check()
+        return {r: got.get(k, k) for r, k in roots.items()}, got
+
+    def x_defined(self, roots, reset, conds):
+        """(gpu3d_gxeng M32) every word a handler reaches reads an index register (1, 2; never 3) only after a word of the same handler set it, and
+        tests no condition outside conds (codes). roots: the entries; a DISP ends a handler, reset is one by itself"""
+        have, work, bad = {}, [(r, frozenset()) for r in roots], []
+        while work:
+            a, s = work.pop()
+            if a in have and have[a] <= s:
+                continue
+            s = have[a] = have[a] & s if a in have else s
+            it = self.at[a]
+            f, nx = it.f, it.f.get("nx", 0)
+            rd = {f.get(k, 0) for k in ("rax", "rbx", "wx")} - {0}
+            x, k = f.get("xop", 0), f.get("xarg", 0) & 3
+            if x == E["X"]["ADDX"]:
+                rd.add(k)
+            if rd - s or 3 in rd or x in (E["X"]["SETX"], E["X"]["SETXI"], E["X"]["ADDX"]) and k == 3 or x == E["X"]["MOVX"]:
+                bad.append(f"{it.where} ({a:#x}): X{sorted(rd - s) or 3} read before it is set")
+            if nx in (E["NX"]["JC"], E["NX"]["JNC"]) and f.get("cond", 0) not in conds:
+                bad.append(f"{it.where} ({a:#x}): condition {isa.ENUMS['C'][f.get('cond', 0)]}")
+            if x in (E["X"]["SETX"], E["X"]["SETXI"]):
+                s = s | {k}
+            if nx in (E["NX"]["DISP"], E["NX"]["RET"]):    # (behind a call the state is the caller's: what the routine sets is not counted)
+                continue
+            work += [(b, s) for b in self.succ(a, it, [], []) + ([a + 1] if nx == E["NX"]["CALL"] else [])]
+        if bad:
+            raise ValueError("M32's image: " + "; ".join(sorted(set(bad))[:20]))
+
     @staticmethod
     def reads_r_at_issue(f):
         return f.get("xop") in (E["X"]["SETX"], E["X"]["LCR"]) or \
@@ -337,9 +394,9 @@ class Prog:
                     if k:
                         if fixed:
                             raise ValueError(f"{it.where}: hazard in a fixed block needs {k} NOPs")
-                        if self.reads_r_at_issue(it.f) and i and not _passes_r(ins[i - 1].f):
+                        if self.reads_r_at_issue(it.f) and i and not self.passes_r(ins[i - 1].f):
                             raise ValueError(f"{it.where}: padding would change the R it reads at issue")
-                        pad = [Ins(_nop_fields(), it.where + " (pad)") for _ in range(k)]
+                        pad = [Ins(self.nop_fields(), it.where + " (pad)") for _ in range(k)]
                         pad[0].labels, it.labels = it.labels, []
                         out += pad
                     out.append(it)
@@ -376,8 +433,250 @@ class Prog:
                 raise ValueError(f"{it.where}: unknown field {k}")
         return a, b
 
+    # ------------------------------------------------------------ compact
     @staticmethod
-    def emit_dict(module, words, bs, aw, bw, tab, pcs, groups=None):
+    def flow(a):
+        """a word's kind and target: GO (NEXT and JMP: one successor), or the nx name"""
+        o, w = _A["nx"]
+        nx = isa.ENUMS["NX"][(a >> o) & ((1 << w) - 1)]
+        o, w = _A["tgt"]
+        t = (a >> o) & ((1 << w) - 1)
+        if nx in ("NEXT", "RET"):
+            assert t == 0, "a target on a word that does not jump"
+        return ("GO" if nx in ("NEXT", "JMP") else nx), t, nx
+
+    @classmethod
+    def succs(cls, a, p):
+        """the addresses the word a at p itself names, in a fixed order (a RET's and a DISP's others are the hardware's)"""
+        k, t, nx = cls.flow(a)
+        if k == "GO":
+            return (t,) if nx == "JMP" else (p + 1,)
+        return {"JC": (t, p + 1), "JNC": (t, p + 1), "CALL": (t, p + 1), "DJNZ": (t, p + 1), "DISP": (t,), "RET": ()}[k]
+
+    # conditions the engine only selects the next word with, whichever of JC and JNC tests them (the others start or
+    # answer a unit in a JC's or a JNC's clock)
+    PLAIN = ("Z", "N", "C", "LT", "BIT", "A63", "AZ", "NFIT", "DIRTY", "DSR", "PFIT", "PTF", "MFIT")
+
+    @classmethod
+    def compact(cls, words, roots, depth, own=()):
+        """The words the hardware can reach, laid out again in depth addresses, equal ones once (docs/geom-area-2.md).
+        words: (A, packed B) by address; roots: {address the hardware enters: the word's address in words}; own: the
+        roots the hardware also compares upc with, which stay words of their own. Two words are equal when they do the
+        same and go on to equal words (the coarsest such partition). A word that can fall through keeps its successor
+        behind it (a second copy where two need the same one); a JMP costs no clock (every word names its successor), so
+        a straight run may be cut anywhere. Returns the new words (None: unused) and {old address: new address};
+        same_flow proves them"""
+        NXT = (((1 << _A["nx"][1]) - 1) << _A["nx"][0]) | (((1 << _A["tgt"][1]) - 1) << _A["tgt"][0])
+        live, work = set(), list(roots.values())
+        while work:
+            p = work.pop()
+            if p not in live:
+                live.add(p)
+                work += cls.succs(words[p][0], p)
+        own_old = {roots[r] for r in own}
+
+        def number(keys):
+            ids = {}
+            return {p: ids.setdefault(k, len(ids)) for p, k in keys}, len(ids)
+        c, n = number((p, (cls.flow(words[p][0])[0], words[p][0] & ~NXT, words[p][1], p if p in own_old else -1)) for p in sorted(live))
+        while True:
+            c, m = number((p, (c[p], tuple(c[q] for q in cls.succs(words[p][0], p)))) for p in sorted(live))
+            if m == n:
+                break
+            n = m
+        rep = {}
+        for p in sorted(live):
+            rep.setdefault(c[p], p)
+        kind = {k: cls.flow(words[p][0])[0] for k, p in rep.items()}
+        su = {k: tuple(c[q] for q in cls.succs(words[p][0], p)) for k, p in rep.items()}
+        fixed = {r: c[p] for r, p in roots.items()}
+        def fa_(a, f):
+            return (a >> _A[f][0]) & ((1 << _A[f][1]) - 1)
+        hard = [k for k in rep if kind[k] in ("JC", "JNC", "CALL", "DJNZ")]      # its fall-through behind it
+        hards = set(hard)
+        # nodes: a class, or a further copy of one (two words need it behind them, or it is a root's at its fixed address)
+        prev, nxt = {}, {}
+        rootc = set(fixed.values())
+
+        # which word stands behind which: as many words as can be have one of their own (a matching: a two-way branch
+        # on a plain condition may have either side behind it, JC and JNC exchanged), the others get a copy
+        cd = {k: isa.ENUMS["C"][fa_(words[p][0], "cond")] for k, p in rep.items()}
+        side = {k: [su[k][1], su[k][0]] if kind[k] in ("JC", "JNC") and cd[k] in cls.PLAIN else [su[k][1]] for k in hard}
+
+        def match(k, seen):
+            for f in side[k]:
+                if f in rootc or f in seen:
+                    continue
+                q = k                                      # (no run may close on itself)
+                while q in prev and q != f:
+                    q = prev[q]
+                if q == f:
+                    continue
+                seen.add(f)
+                if f not in prev:
+                    prev[f], nxt[k] = k, f
+                    return True
+                o = prev[f]
+                del prev[f], nxt[o]
+                if match(o, seen):
+                    prev[f], nxt[k] = k, f
+                    return True
+                prev[f], nxt[o] = o, f
+            return False
+        node, copies = {k: k for k in rep}, 0
+        for k in [k for k in hard if not match(k, set())]:
+            while k is not None:                           # (a copy that can fall through needs its successor behind it too)
+                f = min(side[node[k]], key=lambda f: f in hards)
+                x = ("copy", copies)
+                copies += 1
+                node[x] = f
+                prev[x], nxt[k] = k, x
+                k = x if f in hards else None
+
+        def head(k):
+            while k in prev:
+                k = prev[k]
+            return k
+        # a GO word's successor behind it saves the dictionary a jump: where several go on to the same word, the one whose
+        # jump no other shares takes it
+        opk = {k: (words[p][0] & ~NXT, words[p][1]) for k, p in rep.items()}
+        into = {}
+        for k in rep:
+            if kind[k] == "GO" and k not in nxt:
+                into.setdefault(su[k][0], []).append(k)
+        soft = set()                                       # links that may be cut (at the price of a jump)
+        for f, ks in into.items():
+            if f in prev or f in rootc:
+                continue
+            for k in sorted(ks, key=lambda k: sum(opk[j] == opk[k] for j in ks)):
+                if head(k) != f:
+                    prev[f], nxt[k] = k, f
+                    soft.add(k)
+                    break
+
+        def chain(k):
+            r = [k]
+            while r[-1] in nxt:
+                r.append(nxt[r[-1]])
+            return r
+        at, free = {}, set(range(depth)) - set(fixed)
+
+        def cut(ch, n):
+            """the longest part of the run ch, at most n words, that ends whole or after a GO word"""
+            while n and n < len(ch) and ch[n - 1] not in soft:
+                n -= 1
+            return min(n, len(ch))
+
+        def put(a, ch):
+            for j, x in enumerate(ch):
+                at[a + j] = x
+                free.discard(a + j)
+        rest = []
+        for r, k in sorted(fixed.items()):
+            ch, n = chain(k), 1
+            while n < len(ch) and r + n in free:
+                n += 1
+            m = cut(ch, n)
+            if not m:
+                raise ValueError(f"compact: root {r:#x} does not fit in front of the next one")
+            put(r, ch[:m])
+            rest += [ch[m:]] if m < len(ch) else []
+        done = {x for ch in rest for x in ch} | set(at.values())
+        rest += [chain(k) for k in node if k not in prev and k not in done]
+
+        def runs():
+            r = []
+            for a in sorted(free):
+                if r and sum(r[-1]) == a:
+                    r[-1][1] += 1
+                else:
+                    r.append([a, 1])
+            return sorted(r, key=lambda x: x[1])
+        # the free runs, the smallest first, each filled by whole runs of words (a subset of them, as full as it gets)
+        for a, n in runs():
+            best = {0: ()}
+            for i, ch in enumerate(sorted(rest, key=len)):
+                for t, v in sorted(best.items(), reverse=True):
+                    if t + len(ch) <= n and t + len(ch) not in best:
+                        best[t + len(ch)] = (*v, i)
+                if n in best:
+                    break
+            rs = sorted(rest, key=len)
+            take = best[max(best)]
+            for i in take:
+                put(a, rs[i])
+                a += len(rs[i])
+            rest = [ch for i, ch in enumerate(rs) if i not in take]
+        cuts = 0
+        while rest:                                        # what is left is cut
+            ch = rest.pop()
+            for a, n in runs()[::-1]:
+                m = cut(ch, n)
+                if m:
+                    put(a, ch[:m])
+                    rest += [ch[m:]] if m < len(ch) else []
+                    cuts += 1
+                    break
+            else:
+                raise ValueError(f"compact: {sum(map(len, rest)) + len(ch)} words do not fit in {depth} ({len(live)} live, "
+                                 f"{len(rep)} classes, {copies} copies; {len(free)} addresses free)")
+        pos = {}
+        for a in sorted(at):
+            k = node[at[a]]
+            if a in fixed or k not in pos or pos[k] not in fixed and at[pos[k]] != k:
+                pos[k] = a                                  # the copy others jump to: the class's own word (a root's: the fixed one)
+        E_ = E["NX"]
+
+        def setn(a, nx, t):
+            return a & ~NXT | (nx << _A["nx"][0]) | (t << _A["tgt"][0])
+        new = [None] * depth
+        for a, x in at.items():
+            k = node[x]
+            wa_, wb_ = words[rep[k]]
+            if kind[k] == "GO":
+                f = su[k][0]
+                new[a] = (setn(wa_, E_["NEXT"], 0) if a + 1 in at and node[at[a + 1]] == f else setn(wa_, E_["JMP"], pos[f]), wb_)
+            elif kind[k] == "RET":
+                new[a] = (wa_, wb_)
+            elif kind[k] == "DISP" or node[at[a + 1]] == su[k][1]:
+                new[a] = (setn(wa_, E_[kind[k]], pos[su[k][0]]), wb_)
+            else:                                          # the other side behind it
+                new[a] = (setn(wa_, E_["JNC" if kind[k] == "JC" else "JC"], pos[su[k][1]]), wb_)
+        if os.environ.get("GX_COMPACT_MUT"):                # (planted bugs, which same_flow must report)
+            j = sorted(a for a in at if cls.flow(new[a][0])[0] in ("JC", "JNC"))[int(os.environ["GX_COMPACT_MUT"])]
+            new[j] = (new[j][0] ^ (1 << _A["tgt"][0]), new[j][1])
+        return new, {p: pos[c[p]] for p in live}, dict(live=len(live), classes=len(rep), copies=copies, cuts=cuts, used=len(at))
+
+    @classmethod
+    def same_flow(cls, words, roots, new, own=()):
+        """proof that the new layout runs as the old one: from every root the two do the same word by word. A pair of
+        addresses holds words equal in every field but nx and tgt and of the same kind, and their successors are pairs
+        again; a CALL's two return addresses are a pair, so the hardware's two stacks hold pairs throughout and a RET
+        goes on with one; a DISP goes on with the two programs' same root (or its own target). upc compares (own): the
+        pairs at those addresses are the roots themselves"""
+        NXT = (((1 << _A["nx"][1]) - 1) << _A["nx"][0]) | (((1 << _A["tgt"][1]) - 1) << _A["tgt"][0])
+        seen, work = set(), [(o, n) for n, o in roots.items()]
+        while work:
+            pq = work.pop()
+            if pq in seen:
+                continue
+            seen.add(pq)
+            p, q = pq
+            if new[q] is None:
+                raise AssertionError(f"same_flow: {q:#x} (old {p:#x}) is unused")
+            (a, b), (c, d) = words[p], new[q]
+            ka, kc = cls.flow(a)[0], cls.flow(c)[0]
+            turn = {ka, kc} == {"JC", "JNC"} and isa.ENUMS["C"][(a >> _A["cond"][0]) & ((1 << _A["cond"][1]) - 1)] in cls.PLAIN
+            if a & ~NXT != c & ~NXT or b != d or ka != kc and not turn:
+                raise AssertionError(f"same_flow: old {p:#x} and new {q:#x} differ")
+            for r in own:
+                if (p == roots[r]) != (q == r):
+                    raise AssertionError(f"same_flow: {q:#x} (old {p:#x}) beside the hardware's own address {r:#x}")
+            work += zip(cls.succs(a, p), cls.succs(c, q)[::-1 if turn else 1])
+        return len(seen)
+
+    @staticmethod
+    def emit_dict(module, words, bs, aw, bw, tab, pcs, groups=None, raw=(), hmap=None, sb=isa.SLICE_B):
         """The same control store as an index ROM plus dictionaries ({module}d, docs/space-gxdict.md): the
         word's fields, A and B together, in field groups (groups: lists of ("A"|"B", field); default A and
         B), each group's distinct values in its own M10K ROM, read at the indices dx of the word at upc_n,
@@ -386,13 +685,19 @@ class Prog:
         address's, h_dx the DISP handlers' and k_* the fixed entry points'. No clock is added: the
         dictionaries are read at the clock the old ROM was, so a_q/b_q/b_p/t_imm are the old ones.
         In each group the values at jump targets take the first indices, so a target's indices are
-        sum(T_g) bits; the columns constant over the image are not stored (docs/geom-area-2.md)."""
+        sum(T_g) bits; the columns constant over the image are not stored (docs/geom-area-2.md).
+        A group's item may be a part of a field, (slice, field, low bit, bits); raw: fields whose bits stand in the
+        index ROM themselves, registered here instead of looked up; hmap: {handler: its address}, the only ones a DISP
+        enters (h_dx is free for the others; else handler h is at h). sb: slice B's layout; tab None: no operand table."""
         depth = len(words)
         As = [a for a, _ in words]
-        OA, OB = isa.offsets(isa.SLICE_A), isa.offsets(isa.SLICE_B)
+        OA, OB = isa.offsets(isa.SLICE_A), isa.offsets(sb)
         if groups is None:
-            groups = [[("A", n) for n, _ in isa.SLICE_A], [("B", n) for n, _ in isa.SLICE_B]]
-        assert sorted(f for g in groups for f in g) == sorted([("A", n) for n in OA] + [("B", n) for n in OB])
+            groups = [[("A", n) for n, _ in isa.SLICE_A], [("B", n) for n, _ in sb]]
+        groups = [[f if len(f) == 4 else (*f, 0, (OA if f[0] == "A" else OB)[f[1]][1]) for f in g] for g in [*groups, *([raw] if raw else [])]]
+        RG = len(groups) - 1 if raw else None              # the raw bits' group (the last)
+        assert sorted((s, f, lo + j) for g in groups for s, f, lo, n in g for j in range(n)) == \
+            sorted([("A", n, j) for n in OA for j in range(OA[n][1])] + [("B", n, j) for n in OB for j in range(OB[n][1])])
         NX, TGT = OA["nx"], OA["tgt"]
         jumps = {E["NX"][k] for k in ("JMP", "JC", "JNC", "CALL", "DISP", "DJNZ")}
 
@@ -408,11 +713,12 @@ class Prog:
             n &= w
         const = [not ((o >> k) & 1) or bool((n >> k) & 1) for k in range(WW)]
 
-        def bits(s, f):    # the whole word's bit positions of field f of slice s
-            lo, w = (OA if s == "A" else OB)[f]
+        def bits(s, f, l0, w):    # the whole word's bit positions of bits l0.. of field f of slice s
+            lo = (OA if s == "A" else OB)[f][0] + l0
             return [lo + j + (0 if s == "A" else aw) for j in range(w)]
-        gb = [[k for s, f in g for k in sorted(bits(s, f)) if not const[k]] for g in groups]
-        gt = [i for i, g in enumerate(groups) if ("A", "tgt") in g][0]
+        gb = [[k for f in g for k in sorted(bits(*f)) if not const[k]] for g in groups]
+        gt = [i for i, g in enumerate(groups) if any(f[:2] == ("A", "tgt") for f in g)][0]
+        assert gt != RG and sum(f[:2] == ("A", "tgt") for g in groups for f in g) == 1
 
         def key(g, w):
             return sum(((w >> k) & 1) << j for j, k in enumerate(gb[g]))
@@ -421,6 +727,8 @@ class Prog:
         for g in range(G):
             tk = sorted({key(g, Ws[t]) for t in tg})
             u = tk + sorted({key(g, w) for w in Ws} - set(tk))
+            if g == RG:                                     # (the value is its own index)
+                u = tk = list(range(1 << len(gb[g])))
             tabs.append(u)
             idx.append({v: i for i, v in enumerate(u)})
             I.append(max(1, (len(u) - 1).bit_length()))
@@ -492,7 +800,10 @@ class Prog:
         ab = (depth - 1).bit_length()
         m = module + "d"
         dh = (DW + 3) // 4
-        gdesc = "; ".join(f"q{g}: {len(tabs[g])} x {SW[g]} ({', '.join(s + '.' + f for s, f in groups[g])})" for g in range(G))
+        def fname(s, f, lo, n):
+            return s + "." + f + ("" if n == (OA if s == "A" else OB)[f][1] else f"[{lo + n - 1}:{lo}]")
+        gdesc = "; ".join((f"q{g}: {len(tabs[g])} x {SW[g]}" if g != RG else f"in the index ROM itself, q{g}: {SW[g]} bits") +
+                          f" ({', '.join(fname(*f) for f in groups[g])})" for g in range(G))
         L = ["",
              f"// {m}: {module}'s words as an index ROM plus dictionaries (tools/gxasm asm.py emit_dict;",
              "// docs/space-gxdict.md, docs/geom-area-2.md): the engine gives dx, the indices of the word at upc_n,",
@@ -511,29 +822,31 @@ class Prog:
              f"    output logic [{aw - 1}:0] a_q,",
              f"    output logic [{DW - 1}:0] a_tdx,",
              f"    output logic [{bw - 1}:0] b_q,",
-             f"    output logic [{bw - 1}:0] b_p,",
-             f"    input  logic [{isa.IMI_W - 1}:0] t_idx,",
-             f"    output logic [{isa.IMX_W - 1}:0] t_imm,",
-             "    input  logic [5:0]  h,",
-             f"    output logic [{DW - 1}:0] h_dx,"]
+             f"    output logic [{bw - 1}:0] b_p,"]
+        if tab is not None:
+            L += [f"    input  logic [{isa.IMI_W - 1}:0] t_idx,",
+                  f"    output logic [{isa.IMX_W - 1}:0] t_imm,"]
+        L += ["    input  logic [5:0]  h,",
+              f"    output logic [{DW - 1}:0] h_dx,"]
         L += [f"    output logic [{DW - 1}:0] k_{x.lower()}," for x in pcs]
         L[-1] = L[-1].rstrip(",")
         L += [");",
               f"    localparam int G = {G}, DW = {DW};   // index bits: " + ", ".join(f"q{g} {I[g]} at {off[g]}" for g in range(G)),
               f"    (* romstyle = \"M10K\", rom_style = \"block\" *) logic [{DW - 1}:0] rs [0:{depth - 1}];"]
         L += [f"    (* romstyle = \"M10K\", rom_style = \"block\" *) logic [{SW[g] - 1}:0] rd{g} [0:{(1 << I[g]) - 1}];"
-              for g in range(G)]
+              for g in range(G) if g != RG]
         L += [f"    logic [{SW[g] - 1}:0] q{g};" for g in range(G)]
         L += [f"    logic [{bw - 1}:0] b_q1;", "    initial begin"]
         for p in range(depth):
             L.append(f"        rs[{p}] = {DW}'h{dx[(p + 1) % depth]:0{dh}x};")
         for g in range(G):
-            for i in range(1 << I[g]):
+            for i in range(1 << I[g]) if g != RG else ():
                 L.append(f"        rd{g}[{i}] = {SW[g]}'h{(store[g][i] if i < len(store[g]) else 0):0{(SW[g] + 3) // 4}x};")
         L += ["    end",
               "    always_ff @(posedge clk) begin",
               f"        s_dx <= rs[s_addr[{ab - 1}:0]];"]
-        L += [f"        if (dre) q{g} <= rd{g}[dx[{off[g] + I[g] - 1}:{off[g]}]];" for g in range(G)]
+        L += [f"        if (dre) q{g} <= " + (f"rd{g}[dx[{off[g] + I[g] - 1}:{off[g]}]];" if g != RG else f"dx[{off[g] + I[g] - 1}:{off[g]}];")
+              for g in range(G)]
         L += ["    end",
               f"    assign a_q = {cat(0, aw - 1)};",
               f"    assign b_q1 = {cat(aw, WW - 1)};",
@@ -546,17 +859,26 @@ class Prog:
               "    assign b_p = b_q1;",
               "    always_comb",
               "        case (h)"]
-        for x in range(64):
-            L.append(f"            6'd{x}: h_dx = {DW}'h{dx[x]:0{dh}x};")
+        for x in range(64) if hmap is None else sorted(hmap):
+            L.append(f"            6'd{x}: h_dx = {DW}'h{dx[x if hmap is None else hmap[x]]:0{dh}x};")
+        if hmap is not None:
+            L.append(f"            default: h_dx = {{{DW}{{1'bx}}}};   // (never dispatched: gpu3d_gxeng checks)")
         L += ["        endcase"]
         L += [f"    assign k_{x.lower()} = {DW}'h{dx[pc]:0{dh}x};   // pc {pc:#x}" for x, pc in pcs.items()]
-        L += [f"    (* romstyle = \"M10K\", rom_style = \"block\" *) logic [{isa.IMX_W - 1}:0] imt [0:{(1 << isa.IMI_W) - 1}];",
-              "    initial begin"]
-        for i in range(1 << isa.IMI_W):
-            L.append(f"        imt[{i}] = {isa.IMX_W}'h{(tab[i] if i < len(tab) else 0):08x};")
-        L += ["    end",
-              "    always_ff @(posedge clk) t_imm <= imt[t_idx];",
-              "endmodule"]
+        # the operand table in logic (romstyle "logic": 32 functions of t_idx's 7 bits into t_imm's flops), not an
+        # M10K: the same values, read at the same clock
+        if tab is not None:
+            L += ["    // the operand table: a ROM read at t_idx, in logic cells (was one M10K)",
+                  f"    (* romstyle = \"logic\", rom_style = \"distributed\" *) logic [{isa.IMX_W - 1}:0] imt [0:{(1 << isa.IMI_W) - 1}];",
+                  "    initial begin"]
+            for i in range(1 << isa.IMI_W):
+                L.append(f"        imt[{i}] = {isa.IMX_W}'h{(tab[i] if i < len(tab) else 0):08x};")
+            L += ["`ifdef GXROM_IMT_MUT",
+                  f"        imt[1] = imt[1] ^ {isa.IMX_W}'h2;   // (mutant: operand 1's bit 1)",
+                  "`endif",
+                  "    end",
+                  "    always_ff @(posedge clk) t_imm <= imt[t_idx];"]
+        L.append("endmodule")
         # the engine's dx width (gpu3d_gxeng DX_W) must be this image's
         eng = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../rtl/gpu3d/gpu3d_gxeng.sv")
         # (an image with its own width, DXW_<suffix> (D5: up3m), else DXW_DEF, the other images')
@@ -567,14 +889,32 @@ class Prog:
             raise ValueError(f"gpu3d_gxeng {kw} must be {DW} (the dictionaries' index bits)")
         return L
 
-    def emit(self, path, depth=1024, module="gpu3d_gxrom", dict_pcs=None, dict_groups=None, index_shifts=False):
+    def emit(self, path, depth=1024, module="gpu3d_gxrom", dict_pcs=None, dict_groups=None, index_shifts=False,
+             roots=None, own=(), raw=(), hmap=None, dump=None):
+        """roots: only the words the hardware can enter through these ({address: label or address}), in depth addresses, laid out
+        again (compact, proved by same_flow); the labels move with them"""
         self.assemble()
         aw, bw = isa.width(isa.SLICE_A), isa.width(isa.SLICE_B)
+        final, depth = depth, 2048 if roots else depth
         if max(self.at) >= depth:
             raise ValueError(f"control store overflow ({max(self.at) + 1} > {depth})")
-        ab = (depth - 1).bit_length()
         nop_a, nop_b = self.encode(Ins(_nop_fields(), "nop"))
         words = [self.encode(self.at[adr]) if adr in self.at else (nop_a, nop_b) for adr in range(depth)]
+        n_at = len(self.at)
+        if roots:
+            roots = {r: self.resolve(v) for r, v in roots.items()}
+            bad = [f"{v:#x}" for v in roots.values() if v not in self.at]
+            if bad:
+                raise ValueError("compact: no word at " + " ".join(bad))
+            old = words
+            words, moved, st = self.compact(old, roots, final, own)
+            st["pairs"] = self.same_flow(old, roots, words, own)
+            fill = words[min(roots)]                       # an unused address repeats a word (no new value in the dictionaries)
+            words = [w if w is not None else fill for w in words]
+            depth, n_at = final, st["used"]
+            self.labels = {k: moved[v] for k, v in self.labels.items() if v in moved}
+            self.compacted = st
+        ab = (depth - 1).bit_length()
         # slice B keeps an index into the table of the image's distinct operands (the immediate with its
         # mode applied, isa.imx) and the divider fields as one code (isa.DV): isa.SLICE_B
         SB = isa.offsets(isa.SLICE_B)
@@ -672,9 +1012,11 @@ class Prog:
                   "    always_ff @(posedge clk) t_imm <= imt[t_idx];",
                   "endmodule"]
         if dict_pcs:
-            lines += self.emit_dict(module, words, [pack(b) for _, b in words], aw, bw, tab, dict_pcs, dict_groups)
+            if dump:
+                dump(words, [pack(b) for _, b in words], aw, bw)
+            lines += self.emit_dict(module, words, [pack(b) for _, b in words], aw, bw, tab, dict_pcs, dict_groups, raw, hmap)
         open(path, "w").write("\n".join(lines) + "\n")
-        return len(self.at), sum(1 for it in self.at.values() if it.where.endswith("(pad)"))
+        return n_at, sum(1 for it in self.at.values() if it.where.endswith("(pad)"))
 
 
 # ---------------------------------------------------------------- helpers
@@ -742,6 +1084,9 @@ DISP_ENTRY = []
 # FF: the register-file words the vector MAC's lanes mirror (clip and texture matrix, RawTexCoords) and
 # CurVertex (its latch, MB3) (set by ucode.py)
 VM_ADDR = []
+# M32 (gpu3d_gxeng): lane 0 has its own blocks, so a lane step leaves the accumulator alone, and VLDN (ADDM's code) loads the next row's products
+VM_OWN = False
+E["ACC"]["VLDN"] = E["ACC"]["ADDM"]
 CURV_ADDR = []
 
 
@@ -751,7 +1096,7 @@ def vxr(lane):
 
 
 def vmac(kind, b):
-    """vector MAC (FF): kind VLD (row 0), VLDT (row 4) or VADD (the next row); each lane c adds
+    """vector MAC (FF): kind VLD (row 0), VLDT (row 4), VADD (the next row) or VLDN (M32: the next row, a load); each lane c adds
     row[c] * b, b: QB, an int (16-bit signed) or MB3 (CurVertex by row, then 0x1000)"""
     f = {"acc": _e("ACC", kind), "ma": E["MA"]["R"]}
     if isinstance(b, int):

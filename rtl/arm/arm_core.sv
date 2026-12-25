@@ -1023,7 +1023,7 @@ module arm_core import arm_pkg::*; #(
           ubank = ins[22] && !(ins[20] && list[15]);
           bmode = ubank ? M_USR : mode1;
           base_in = rl0[rn];
-          fwb = ins[21] && base_in && v5c &&
+          fwb = ins[21] && base_in && v5c && !c_thumb &&
                 ((rl0 == (16'h1 << rn)) || ((rl0 >> rn) > 16'h1));
           if (c_step == 2'd0) begin
             u.b_imm = 1'b1;

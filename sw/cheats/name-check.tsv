@@ -1,0 +1,12 @@
+# The name check: its sum, a tab, the path of the file a game is started with (UTF-8). Rule: docs/cheat-file.md.
+# The same file is in CheatManager_Pocket (docs/name-check.tsv) and openfpga-PlayStation (scripts/release062/name-check.tsv); every check reads it.
+002899FA	Game
+002899FA	Game.cue
+985476B5	Spyro - Year of the Dragon (USA) (Rev 1).m3u
+7D25FE82	Games/Vol. 2/Mr. Driller (Europe) v1.1.CUE
+F44B32A0	Pokémon (France).cue
+00280D9A	GAME.cue
+B81CDD20	Two (Disc 2)/Two (Disc 2).cue
+C3D6F1E0	日本語.cue
+06F62982	a.b.c.cue
+00000000	.cue

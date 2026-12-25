@@ -1,2 +1,3 @@
 # Per-target extra Quartus assignments for scripts/fit_block.sh (settings
 # experiments): add <target>.qsf, commit, fit that commit, then remove it.
+Block fit parameters: gpu3d-gx.params (one line, NAME=VALUE ...) adds to the card's settings of the gpu3d-gx target.

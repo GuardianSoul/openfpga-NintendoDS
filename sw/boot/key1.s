@@ -20,6 +20,18 @@
 @   keycode[1] <<= 1; keycode[2] >>= 1; apply  (level 3)
 @   decrypt all 0x100 blocks; check for "encryObj"
 @
+@   r0 = key1_fw(u32 *out, u32 gamecode, u32 *keybuf, const u32 *table)
+@     (the firmware start-up, boot7.s fwboot7; docs/results/fw-boot-20261219)
+@     out      0x1048 bytes: the level-2 keys, which SERV decrypts the card's
+@              KEY1 commands with (sw/scpu/cache.c card(); out is VRAM bank C,
+@              SDRAM byte 0x40000); out + 0x2000: the secure area (0x800 bytes)
+@              as the ROM has it, encrypted as melonDS does when it inserts a
+@              decrypted dump: "encryObj" in front, all 0x100 blocks at level 3,
+@              then the first block again at level 2 (whatever the dump has: SERV
+@              uses it only for a decrypted one, 0xE7FFDEFF at 0 and not at 0x10).
+@     table    may be out (the table is copied to keybuf first)
+@   returns 0.
+@
 @ Position independent: no absolute addresses, no literal pool.
 @
 @ Register use inside the cipher (enc/dec): r0/r1 the two halves of the block,
@@ -30,20 +42,27 @@
         .arm
         .text
         .align  2
-        .global key1_secure_area
+        .global key1_secure_area, key1_fw
         .type   key1_secure_area, %function
 
 @ Stack frame (from sp, after the 9-register push)
         .equ    F_CODE0, 0              @ keycode[0..2]
         .equ    F_CODE1, 4
         .equ    F_CODE2, 8
-        .equ    F_AREA,  12             @ area pointer
-        .equ    F_SIZE,  16
+        .equ    F_AREA,  12             @ area pointer (key1_fw: out)
+        .equ    F_MODE,  16             @ 1: key1_fw
+        .equ    F_SIZE,  20
 
+key1_fw:
+        mov     r12, #1
+        b       k1_entry
 key1_secure_area:
+        mov     r12, #0
+k1_entry:
         push    {r4-r11, lr}
         sub     sp, sp, #F_SIZE
         str     r0, [sp, #F_AREA]
+        str     r12, [sp, #F_MODE]
 
         @ keycode = {id, id >> 1, id << 1}
         mov     r4, r1, lsr #1
@@ -68,6 +87,9 @@ key1_secure_area:
 
         bl      apply_keycode
         bl      apply_keycode
+        ldr     r12, [sp, #F_MODE]
+        cmp     r12, #0
+        bne     k1_fwpart
 
         @ level 2: decrypt the first block
         ldr     r7, [sp, #F_AREA]
@@ -76,14 +98,7 @@ key1_secure_area:
         bl      dec
         stmia   r7, {r0, r1}
 
-        @ level 3
-        ldr     r0, [sp, #F_CODE1]
-        ldr     r1, [sp, #F_CODE2]
-        mov     r0, r0, lsl #1
-        mov     r1, r1, lsr #1
-        str     r0, [sp, #F_CODE1]
-        str     r1, [sp, #F_CODE2]
-        bl      apply_keycode
+        bl      level3
 
         @ decrypt all 0x100 blocks
         ldr     r7, [sp, #F_AREA]
@@ -96,17 +111,9 @@ key1_secure_area:
         cmp     r7, r8
         bne     2b
 
-        @ "encryObj" = 0x72636E65, 0x6A624F79
         ldr     r7, [sp, #F_AREA]
-        ldmia   r7, {r0, r1}
-        mov     r2, #0x72000000
-        orr     r2, r2, #0x00630000
-        orr     r2, r2, #0x00006E00
-        orr     r2, r2, #0x00000065
-        mov     r3, #0x6A000000
-        orr     r3, r3, #0x00620000
-        orr     r3, r3, #0x00004F00
-        orr     r3, r3, #0x00000079
+        ldmia   r7, {r2, r3}
+        bl      encryobj
         mvn     r4, #0x18000000         @ r4 = 0xE7FFDEFF
         bic     r4, r4, #0x00002100
         mov     r5, r4
@@ -127,7 +134,71 @@ key1_secure_area:
 4:      add     sp, sp, #F_SIZE
         pop     {r4-r11, lr}
         bx      lr
+
+@ key1_fw's part after level 2: the keys to out, then the secure area at out + 0x2000
+k1_fwpart:
+        ldr     r7, [sp, #F_AREA]
+        mov     r1, r2
+        add     r0, r2, #0x1000
+        add     r0, r0, #0x48
+5:      ldr     r8, [r1], #4
+        str     r8, [r7], #4
+        cmp     r1, r0
+        bne     5b
+        bl      level3                  @ (apply_keycode clobbers r7)
+        ldr     r7, [sp, #F_AREA]
+        add     r7, r7, #0x2000         @ the secure area (encrypted whatever it is: SERV uses it for a decrypted dump only)
+        bl      encryobj
+        stmia   r7, {r0, r1}
+        add     r0, r7, #0x800
+        str     r0, [sp, #F_AREA]       @ (now the area's end)
+6:      ldr     r1, [r7]
+        ldr     r0, [r7, #4]
+        bl      enc
+        stmia   r7!, {r0, r1}
+        ldr     r8, [sp, #F_AREA]
+        cmp     r7, r8
+        bne     6b
+        sub     r7, r7, #0x800          @ the first block again, at level 2 (the copy at out)
+        sub     r2, r7, #0x2000
+        add     r3, r2, #0x48
+        add     r4, r3, #0x400
+        add     r5, r4, #0x400
+        add     r6, r5, #0x400
+        ldr     r1, [r7]
+        ldr     r0, [r7, #4]
+        bl      enc
+        stmia   r7, {r0, r1}
+        mov     r0, #0
+        b       4b
         .size   key1_secure_area, . - key1_secure_area
+
+@ ---- level3: keycode[1] <<= 1, keycode[2] >>= 1, then apply_keycode (which returns to level3's caller: no frame
+@ of its own, so the keycode is at sp as in the caller)
+        .type   level3, %function
+level3:
+        ldr     r0, [sp, #F_CODE1]
+        ldr     r1, [sp, #F_CODE2]
+        mov     r0, r0, lsl #1
+        mov     r1, r1, lsr #1
+        str     r0, [sp, #F_CODE1]
+        str     r1, [sp, #F_CODE2]
+        b       apply_keycode
+        .size   level3, . - level3
+
+@ ---- r0, r1 = "encryObj" (0x72636E65, 0x6A624F79); key1_secure_area compares them with r2, r3
+        .type   encryobj, %function
+encryobj:
+        mov     r0, #0x72000000
+        orr     r0, r0, #0x00630000
+        orr     r0, r0, #0x00006E00
+        orr     r0, r0, #0x00000065
+        mov     r1, #0x6A000000
+        orr     r1, r1, #0x00620000
+        orr     r1, r1, #0x00004F00
+        orr     r1, r1, #0x00000079
+        bx      lr
+        .size   encryobj, . - encryobj
 
 @ ---- apply_keycode (modulo 2). The keycode is in the caller's frame at sp.
 @ Clobbers r0, r1, r7-r12.
@@ -153,14 +224,14 @@ apply_keycode:
         mov     \v, \v, ror #8
         eor     \v, \v, r8, lsr #8
         .endr
-        .irp    o, 0, 8, 16, 24, 32, 40, 48, 56, 64
-        ldr     r8, [r2, #\o]
-        ldr     r9, [r2, #\o + 4]
+        mov     r7, r2                  @ (a loop, not unrolled: the boot ROM's room)
+        add     r10, r2, #72
+2:      ldmia   r7, {r8, r9}
         eor     r8, r8, r0
         eor     r9, r9, r1
-        str     r8, [r2, #\o]
-        str     r9, [r2, #\o + 4]
-        .endr
+        stmia   r7!, {r8, r9}
+        cmp     r7, r10
+        bne     2b
 
         @ re-key: encrypt a running block from zero, storing it swapped
         @ into each word pair of the key buffer (0x209 pairs)

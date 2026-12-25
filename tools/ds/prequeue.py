@@ -236,6 +236,14 @@ def main():
          next((l.strip() for l in maplog.splitlines() if 'Elapsed time' in l), ''))
     if rc == -1 or rc & 15:
         finish()
+    # the netlist route's short way (seed letter b): the receipt says so, and what its base is
+    if 'b' in re.sub(r'[0-9]', '', a.seed):
+        b = [l.split() for l in (src / 'tools/netopt/base.txt').read_text().splitlines() if l.strip() and not l.startswith('#')][0]
+        sm = q / 'netopt/summary.txt'
+        said = [l for l in sm.read_text(errors='replace').splitlines() if 'graft: ' in l] if sm.exists() else []
+        lines.append(f'netlist: SHORT ROUTE, not a full run: the finished netlist of {b[0]} (seed letters {b[1]}) with this commit\'s changes'
+                     + (': ' + said[0].split('graft: ', 1)[1][:300] if said else ' (made in the fit)'))
+        print(lines[-1], flush=True)
     # 4. RAM inference
     rams = ram_arrays(src / 'rtl')
     bad, info = [], []

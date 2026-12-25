@@ -39,7 +39,7 @@ module tb_controls_fw;
         .io_st(c_st), .io_set(c_set));
 
     // ---- the ROM cache with SERV, its SDRAM, APF host and client
-    localparam [31:0] ROM = 32'h1_0000;     // 16 blocks over 8 slots: misses all along
+    localparam [31:0] ROM = 32'h3_0000;     // 48 blocks over 24 slots: misses all along
     localparam [23:0] FW_W = 24'h2C_0800, NDT_W = 24'h30_0000 - 24'h400;
     wire ready, fail, c_ready, r_valid, fc_send, m_valid, m_write, m_quad, dg_wait;
     wire [31:0] r_data;
@@ -49,7 +49,7 @@ module tb_controls_fw;
     wire [3:0] m_be;
     reg start = 0, c_valid = 0, fc_busy = 0, mk_valid = 0, m_ready = 0, m_rvalid = 0;
     reg [31:0] c_addr = 0, m_rdata = 0;
-    nds_cart_scpu #(.SLOTS(8)) cache (.clk, .reset, .start, .rom_size(ROM), .ready, .fail,
+    nds_cart_scpu #(.SLOTS(24)) cache (.clk, .reset, .start, .rom_size(ROM), .ready, .fail,
         .c_valid, .c_addr, .c_ready, .r_valid, .r_data, .fc_send, .fc_data, .fc_sel(3'd0), .fc_slot, .fc_busy,
         .mk_valid, .mk_err(3'd0), .m_valid, .m_write, .m_quad, .m_addr, .m_wdata, .m_be, .m_ready, .m_rvalid,
         .m_rdata, .stat_clear(1'b0), .tick_ms(1'b0), .st_lookups(), .st_cmds(), .st_blocks(), .st_wait(),
@@ -147,10 +147,10 @@ module tb_controls_fw;
         if (!$value$plusargs("nframes=%d", nframes)) nframes = 300;
         if (!$value$plusargs("client=%d", client)) client = 1;
         begin
-            reg [31:0] img [0:1023];
-            for (int i = 0; i < 1024; i++) img[i] = 0;
+            reg [31:0] img [0:3071];
+            for (int i = 0; i < 3072; i++) img[i] = 0;
             $readmemh(fw, img);
-            for (int i = 0; i < 1024; i++) mem[FW_W + i] = img[i];
+            for (int i = 0; i < 3072; i++) mem[FW_W + i] = img[i];
         end
         mem[NDT_W] = 32'h3154444E; mem[NDT_W + 1] = 1; mem[NDT_W + 3] = ROM;   // the plugin's table: no start-up scan
         repeat (4) @(posedge clk);

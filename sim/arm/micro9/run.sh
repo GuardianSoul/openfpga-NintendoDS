@@ -1,0 +1,4 @@
+# ARM9 clocks per operation: 64 copies in a loop in ITCM, (40 loops - 8 loops) / 2048.  run.sh [builds of cyc_lockstep.py] (from the top of the tree)
+T=build/cyc_lockstep; rm -rf build/mb; mkdir -p build/mb; cp sim/arm/micro9/*.s build/mb/; cd build/mb
+for f in *.s; do n=${f%.s}; clang --target=armv5te-none-eabi -c -Wa,-I,../../sim/arm/tests $f -o $n.o && ld.lld --image-base=0 -Ttext=0x02000000 --entry=_start $n.o -o $n.elf && llvm-objcopy -O binary $n.elf $n.bin && python3 ../../sim/arm/tools/mkhex.py $n.hex $n.bin@0x02000000 || echo bad $n; done; cd ../..
+for n in $(ls build/mb/*40.s | xargs -n1 basename | sed 's/40.s//'); do l="$n"; for t in ${*:-ref on}; do a=(); for c in 8 40; do a+=($(timeout 60 $T/$t/obj/Vtb_arm +img0=build/mb/$n$c.hex +pc0=02000000 +run=1 | grep -oE "cycles=[0-9]+|FAILED|TIMEOUT" | head -1 | cut -d= -f2)); done; l+=" $t $(python3 -c "print(round((${a[1]:-0}-${a[0]:-0})/2048,2))")"; done; echo "$l"; done

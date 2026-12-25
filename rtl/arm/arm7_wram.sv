@@ -228,7 +228,7 @@ module arm7_wram_shared #(parameter bit DENSE = 1'b0) (
   assign b_q=((bq[0]|bq[1]|bq[2]|bq[3])&~bmq)|(bdq&bmq);
   end else begin : g_plain
     nds_tdp_ram #(.AW(13)) u_ram (
-      .clk, .a_addr, .a_we, .a_d, .a_q, .b_addr, .b_we, .b_d, .b_q);
+      .clk, .a_addr, .a_we, .a_d, .a_q, .b_addr, .b_astall(1'b0), .b_we, .b_d, .b_q);
   end endgenerate
 `else
   // Preserve the literal u_shared.mem importer/capture namespace.

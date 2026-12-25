@@ -19,7 +19,7 @@ one() {
     [ "$before" != "$(md5sum "$work/rtl/$file")" ] || { echo "mutation did not change $file: $expr" >&2; exit 2; }
     "$verilator" --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
       -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL --Mdir "$work/obj" --top-module tb_ds_dev \
-      -CFLAGS "-std=c++20 -O2" "$root/rtl/ds/nds_dsp_add.sv" "$work/rtl/nds_spi.sv" "$work/rtl/nds_rtc.sv" "$root/sim/ds_dev/tb_ds_dev.sv" \
+      -CFLAGS "-std=c++20 -O2" "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/ds/nds_dsp_add2.sv" "$work/rtl/nds_spi.sv" "$work/rtl/nds_rtc.sv" "$root/sim/ds_dev/tb_ds_dev.sv" \
       "$root/sim/ds_dev/tb_ds_dev.cpp" >"$work/verilator.log" 2>&1 || { tail -20 "$work/verilator.log"; exit 2; }
     if timeout 300 "$work/obj/Vtb_ds_dev" --fw "$fw" "$@" > "$work/run.log" 2>&1; then
         echo "NOT CAUGHT: $file: $expr"; return 1

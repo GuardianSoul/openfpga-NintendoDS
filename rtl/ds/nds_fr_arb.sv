@@ -42,6 +42,7 @@ module nds_fr_arb #(
     output logic [17:2] inv_addr,
     // the SRAM
     output logic        fr_req,
+    output logic        fr_pre,         // someone owns the SRAM (a register; set whenever fr_req is): nds_sram AFREE
     output logic        fr_we,
     output logic [17:2] fr_addr,
     output logic [3:0]  fr_be,
@@ -81,6 +82,7 @@ module nds_fr_arb #(
         end
     end
     assign fr_req   = own == O_A ? !(HS && hold) || h_go : own != O_NONE;
+    assign fr_pre   = own != O_NONE;
     assign fr_we    = own == O_L ? 1'b1 : own == O_A ? a_we : f_we;
     assign fr_burst = own == O_A && a_burst && !a_we;
     assign fr_addr  = own == O_L ? l_addr : own == O_A ? a_addr : f_addr;

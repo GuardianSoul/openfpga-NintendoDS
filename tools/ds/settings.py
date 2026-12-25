@@ -40,16 +40,47 @@ GESTURES = [(0, 'None'), (1, 'Touch'), (2, 'Circle'), (3, 'Big Circle'), (4, 'Sw
 # Rub (the maintainer 2026-12-15) is code 8, which needs a 4th bit per button: the gesture field goes 3 -> 4 bits wide
 GEST_W = 4
 SETTINGS = [
+    # Insert Slot 2 (the DS's GBA slot; docs/results/gba-slot-20261219; "GBA Slot" until 2026-12-20, the maintainer: renamed,
+    # same id, address and bits so a saved choice carries over): Empty as before (all ones), or the .gba picked with
+    # the data slot "Load GBA ROM" (the Pocket lists data-slot loads above every interact variable, so this comes first
+    # to keep the two together: Load GBA ROM, Insert Slot 2, Skip Firmware; the maintainer, 2026-12-20), with its save
+    # Saves/gba/common/<its name>.sav (the dual-slot features: Pokemon encounters and Pal Park, Castlevania unlocks), or a GBA cartridge in the Pocket's own slot (core_top_ds GBA_CART; the package must
+    # power the slot). Changing it while a game runs is pulling the cartridge out or putting it in
+    # Cartridge by default (the maintainer 2026-12-20): with no cartridge in the Pocket the slot reads as empty, as Empty does
+    ('Insert Slot 2', 30, 0x5000_0050, 10, 2, 2, [
+        (0, 'Empty'), (1, 'GBA ROM File'), (2, 'Cartridge')]),
+    # Skip Firmware (the maintainer 2026-12-19, docs/results/fw-boot-20261219): a check, Off by default and kept. Off, the boot
+    # program starts both CPUs at the BIOS reset vectors: the DS's own start-up (Health and Safety, then the menu, which
+    # starts the cartridge through its KEY1 commands, answered by SERV). On, the boot program loads the game directly.
+    # Read at the start (0xF18 bit 1 = not skipped), so a change takes effect at the next launch or reset. Above Screen
+    # Mode (2026-12-19), after Insert Slot 2 (2026-12-20)
+    ('Skip Firmware', 29, 0x5000_004C, 9, 1, 0, [
+        (0, 'Off'), (1, 'On')]),
+    # Enable Cheats (2026-12-24): a check, On by default and kept, under Skip Firmware. Off, the Cheat Manager's codes stay loaded
+    # but none runs (nds_ss chen: no new trap), so it works at once during a game too. What a code has already written stays written
+    ('Enable Cheats', 33, 0x5000_0058, 12, 1, 1, [
+        (0, 'Off'), (1, 'On')]),
     # Screen Mode (2026-12-15): one list for the four settings it replaces — Screen Rotation (id 8,
     # 2026-10-28, docs/screen-orientation.md), Screen Gap (id 18, 2026-12-14, the NDS Plus fork), Picture in
     # Picture (id 22, 2026-12-14, issue #19) and PiP: Entry Corner (id 23). They were already mutually
     # exclusive in the RTL (core_top_ds pip_on: PiP only unrotated, and it outranks Fill Single Screen; the gap and the rotation are
     # stacked-layout only), so the menu says so too. Rotate CW is the old Right (clockwise), Rotate CCW the
-    # old Left. Ids 8, 18, 22 and 23 are not reused; a saved Screen Rotation / Gap / PiP choice does not
+    # old Left. Ids 8, 18, 22, 23 and 25 are not reused; a saved Screen Rotation / Gap / PiP choice does not
     # carry over (the Pocket keys saved settings by id). The corner the small screen starts in is gone with
     # Entry Corner: the Screen Toggle combo walks a fixed ring (nds_controls pip_pos)
-    ('Screen Mode', 25, 0x5000_0040, 4, 3, 0, [
-        (0, 'Default'), (1, 'Show Screen Gap'), (2, 'PiP: Bottom Screen'), (3, 'PiP: Top Screen'),
+    # Id 31 since 0.6.0 (25 in 0.5.6): the Pocket keeps a saved choice as its position in the list (2026-12-01), and 0.5.6 had
+    # PiP: Bottom Screen where Focused Screen is now, so a saved PiP came back as Focused Screen. With the new id it starts at Default once
+    ('Screen Mode', 31, 0x5000_0040, 4, 3, 0, [
+        (0, 'Default'), (1, 'Show Screen Gap'),
+        # (the maintainer 2026-12-18, issue 20; docs/results/stacked-layout) Focused Screen: one screen pixel-doubled and the other
+        # at its own size, centered, in the DS's order (top above bottom). SELECT + L or SELECT + R swaps the large
+        # screen (the maintainer 2026-12-19: each press, top, bottom, top), SELECT + L + R puts the top one large (Screen Toggle
+        # Off: stays); nds_controls focus_bot. Listed third, above PiP (the maintainer 2026-12-19); value 6 kept, so saved
+        # choices carry over (interact.json's defaultval is the position of Default, still 0)
+        (6, 'Focused Screen'),
+        # Picture in Picture (the maintainer 2026-12-21): one option for the two of 2026-12-15 (a saved 3, PiP: Top Screen, acts as it).
+        # SELECT + L/R swap the screens, Left/Right move the small one round eight places, Up/Down its transparency
+        (2, 'Picture in Picture'),
         (4, 'Rotate CW'), (5, 'Rotate CCW')]),
     # Fill Single Screen (2026-11-14 as "Aspect Ratio: Original / Fill Screen"; a checkbox since 2026-12-01, as
     # openfpga-PlayStation's "Fill Screen" of 2026-11-29; same id, address and bit, so saved choices carry over): single-screen
@@ -87,25 +118,32 @@ SETTINGS = [
     # it without one. Turned off it forgets the points. Saved on, a launch changes nothing. (Id 24 at 0x5000003C was a 16-option mask of the buttons until then)
     ('Touch: Mark Points', 26, 0x5000_0044, 7, 1, 0, [
         (0, 'Off'), (1, 'On')]),
+    # the DS's lid (2026-12-17): the game puts itself to sleep while it is on. Not kept: a game never starts closed
+    ('Close Lid', 28, 0x5000_0048, 8, 1, 0, [
+        (0, 'Off'), (1, 'On')]),
 ]
 PACKET_BITS = 36
 MAX_LABEL = 19   # 18 until "Touch: Cursor Speed" (2026-11-06); the menu showed 19 in #217
 # RTL names of settings renamed in the menu, so the header's localparams stay put
 TAGS = {f'Touch: {b} Button': f'{b}_IN_TOUCH_MODE' for b in 'ABXY'} | {'Touch: D-Pad Cursor': 'DPAD_CURSOR',
-        'Screen Toggle': 'SELECT_LR', 'Touch Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO', 'Touch: Mark Points': 'SETUP_POINTS'}
+        'Screen Toggle': 'SELECT_LR', 'Touch Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO', 'Touch: Mark Points': 'SETUP_POINTS', 'Insert Slot 2': 'GBA_SLOT'}
 ACTIONS = set()   # APF 'action' variables (ids): a write each press, the value ignored
-CHECKS = {15, 26} # APF 'check' variables (ids): Fill Single Screen, Touch: Mark Points (Screen Gap joined Screen Mode, 2026-12-15)
+NOT_KEPT = {28}    # ids the Pocket doesn't save
+HIDDEN = {28}      # the hardware has them, the menu doesn't (the lid: save states close it themselves, the maintainer 2026-12-17)
+CHECKS = {15, 26, 28, 29, 33} # APF 'check' variables (ids): Fill Single Screen, Touch: Mark Points, Close Lid, Skip Firmware, Enable Cheats (Screen Gap joined Screen Mode, 2026-12-15)
 
 
 def interact_variables():
     out = []
     for name, vid, addr, _, _, default, options in SETTINGS:
+        if vid in HIDDEN:
+            continue
         if vid in ACTIONS:
             out.append({'name': name, 'id': vid, 'type': 'action', 'enabled': True, 'address': f'0x{addr:08X}', 'value': 1})
             continue
         if vid in CHECKS:
             assert sorted(v for v, _ in options) == [0, 1], name
-            out.append({'name': name, 'id': vid, 'type': 'check', 'enabled': True, 'persist': True,
+            out.append({'name': name, 'id': vid, 'type': 'check', 'enabled': True, 'persist': vid not in NOT_KEPT,
                         'writeonly': True, 'address': f'0x{addr:08X}', 'defaultval': default,
                         'value': 1, 'value_off': 0})
             continue

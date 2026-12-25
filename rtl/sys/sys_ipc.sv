@@ -4,7 +4,11 @@
 // a read of an empty FIFO returns the entry at the read index, as melonDS's
 // Peek does, so stale data matches too. Accesses come from one shared port,
 // so a push and a pop never meet in one cycle.
-module sys_ipc (
+module sys_ipc #(
+    // XR: the RAM is nds_sys's register RAM (RG1): xwe and the access's own word {sender, index} go out, rd_recv is not used. A clear's
+    // zero word is nds_sys's (the write data of IPCFIFOCNT is 0 there)
+    parameter bit XR = 0
+) (
     input  logic        clk,
     input  logic        rst,
     input  logic        cpu,        // 0 ARM9, 1 ARM7
@@ -17,6 +21,9 @@ module sys_ipc (
     output logic [15:0] rd_sync,    // for `cpu`
     output logic [15:0] rd_cnt,
     output logic [31:0] rd_recv,    // the cycle after recv_re
+    input  logic        a_we,       // XR: the access is a write (held from the clock before the request, as cpu)
+    output logic        xwe,        // XR: a push or a clear writes the word xa
+    output logic [4:0]  xa,         // XR: {sender, index}: the write pointer's for a write, the read pointer's for a read
     output logic [2:0]  irq9,       // IRQ 16..18
     output logic [2:0]  irq7
 );
@@ -44,8 +51,16 @@ module sys_ipc (
         if (send_we && en[c] && !s_full) ram_we = 1'b1;
         if (cnt_we && be[0] && wdata[3]) begin ram_we = 1'b1; ram_wa = {c, 4'd0}; ram_wd = '0; end
     end
+    assign xwe = ram_we;
+    wire xs = a_we ? c : o;                 // the FIFO's sender
+`ifdef SYS_IPC_XP_MUT
+    assign xa = {xs, wp[xs]};               // (mutant: a read at the write pointer)
+`else
+    assign xa = {xs, a_we ? wp[xs] : rp[xs]};
+`endif
+    // (XR: never written and never read, so it drops out)
     sys_ram #(.W(32), .AW(5)) u_fifo (
-        .clk, .we(ram_we), .waddr(ram_wa), .wdata(ram_wd),
+        .clk, .we(!XR && ram_we), .waddr(ram_wa), .wdata(ram_wd),
         .raddr({o, rp[o]}), .rdata(rd_recv));
 
     logic [2:0] ir [2];

@@ -133,17 +133,39 @@ module gpu2d_cache
         return TW'(b[VLO-1:IDXW]);
     endfunction
 
+    // synthesis translate_off
+    initial if (HASH == 3 && (IDXW != 6 || VLO != 10)) $fatal(1, "gpu2d_cache: HASH 3 is for 64 blocks and VLO 10");
+    initial if (HASH == 4 && (IDXW != 8 || VLO != 18)) $fatal(1, "gpu2d_cache: HASH 4 is for 256 blocks and VLO 18");
+    // synthesis translate_on
     localparam int GX = GW + (LGEN ? 1 : 0);
     function automatic logic [GX-1:0] gsel(input blk_t b);
         if (LGEN && (b[17:15] == SP_LCDC || (b[17:15] == SP_BG && lvol[b[14]]))) return GX'({1'b1, lgen});
         return GX'(gen);
     endfunction
     blk_t       q_blk;
-    logic [1:0] q_word, q_half;
+    logic [1:0] q_word;
     always_ff @(posedge clk)
-        if (!hold) begin q_blk <= a_blk; q_word <= a_word; q_half <= a_half; end
-    blk_t r_blk;
-    assign r_blk = hold ? q_blk  : a_blk;
+        if (!hold) begin q_blk <= a_blk; q_word <= a_word; end
+    // The data and tag RAMs hold a stalled lookup's address themselves (the M10K's address clock enable, gpu2d_ram_as
+    // on `hold`): while hold is high they read again the address of the last clock without it, {idx_of(q_blk),
+    // q_word, the half}, which is what a mux of the held copies gave. The scrubber's index goes in only while idle,
+    // and hold is never high on an idle clock or the one after it (checked below): the owner's stall needs a pixel
+    // in its pipeline, idle comes only with an empty one, and the state after idle issues none (aa-grind 2026-12-19)
+    wire [IDXW-1:0] a_idx = idx_of(a_blk);
+`ifdef G2D_ASC_MUT
+    wire c_ast = 1'b0;                                     // (mutant: the stalled lookup not held)
+`else
+    wire c_ast = hold;
+`endif
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    logic idle_d;
+    always_ff @(posedge clk) begin
+        idle_d <= idle;
+        if (hold && (idle || idle_d)) $error("%m: hold beside the scrubber (idle %b, the clock before %b)", idle, idle_d);
+    end
+    // synthesis translate_on
+`endif
     // The index folds the next block-address bits in: BG map bases are 2 KB
     // apart and char bases 16 KB, exactly a cache's size, so with the low
     // bits alone every layer's map row (and same-numbered tiles) took the
@@ -160,6 +182,14 @@ module gpu2d_cache
     //   2: c0 ^ rotl(c1, 2) ^ rotl(c2, 3) (BG ext-palette cache): a block is
     //      one 16-colour group of a palette, so a palette fills index bits
     //      0-3; slot and engine go to bits 4-5 instead of onto the groups
+    //   3 (IDXW 6; gpu2d_bg EHASH, the BG ext-palette cache): as 2, with bits 4-5 = palette[1:0] ^ {s1 ^ s0, s1} ^
+    //      {0, engine} for slot s. 2 gives palette[1:0] ^ s ^ {engine, 0}: two layers whose palettes differ by as
+    //      much as their slots (slot 2 palette 14, slot 3 palette 15) took the same 16 places and evicted each
+    //      other every line. The tag holds slot, palette[3:2] and engine, so palette[1:0] is known from the index
+    //   4 (IDXW 8; gpu2d_bg THASH 4, the BG texel cache with 256 blocks): each index bit is one of b[7:0] ^ one of b[14],
+    //      b[11:8], so the tag (b[17:8]) still identifies the block. 0 pairs b[i] with b[i+8] only: layers whose tiles
+    //      lie a power of two apart meet on one slot (Kirby Super Star Ultra). Masks found by a search in a model of
+    //      saved scenes (Kirby, Golden Sun), checked on 19 dumps of eight games and the DS firmware: docs/results/line2d-20261222
     function automatic logic [IDXW-1:0] idx_of(input blk_t b);
         logic [3*IDXW-1:0] w;
         logic [IDXW-1:0] c0, c1, c2, r1;
@@ -167,23 +197,11 @@ module gpu2d_cache
         c0 = w[IDXW-1:0]; c1 = w[2*IDXW-1:IDXW]; c2 = w[3*IDXW-1:2*IDXW];
         for (int i = 0; i < IDXW; i++) r1[i] = c1[IDXW-1-i];
         if (HASH == 1) return c0 ^ r1 ^ c2;
+        if (HASH == 3) return IDXW'({b[5] ^ b[9] ^ b[8], b[4] ^ b[9] ^ b[14], b[3:0] ^ {b[7:6], 2'b00}});
+        if (HASH == 4) return IDXW'({b[14] ^ b[7], b[9] ^ b[6], b[8] ^ b[5], b[14] ^ b[4], b[11] ^ b[3], b[8] ^ b[2], b[9] ^ b[1], b[10] ^ b[0]});
         if (HASH == 2) return c0 ^ {c1[IDXW-3:0], c1[IDXW-1:IDXW-2]} ^ {c2[IDXW-4:0], c2[IDXW-1:IDXW-3]};
         return c0 ^ c1;
     endfunction
-    logic [IDXW-1:0] r_idx, r_bidx;
-    // HASH 1, 2 (three-field XORs): the held address's index in a register loaded with q_blk (its idx_of), so the
-    // read index is hold ? q_idx : idx_of(a_blk), one select after the hash where the hash took the 3-field select
-    logic [IDXW-1:0] q_idx;
-    always_ff @(posedge clk) if (!hold) q_idx <= idx_of(a_blk);
-`ifdef G2D_QIDX_MUT
-    assign r_bidx = HASH != 0 ? (hold ? idx_of(a_blk) : idx_of(a_blk)) : idx_of(r_blk);   // (mutant: the held index lost)
-`else
-    assign r_bidx = HASH != 0 ? (hold ? q_idx : idx_of(a_blk)) : idx_of(r_blk);
-`endif
-    assign r_idx = idle ? scrub[IDXW-1:0] : r_bidx;
-    logic [1:0] r_word, r_half;
-    assign r_word = hold ? q_word : a_word;
-    assign r_half = hold ? q_half : a_half;
     logic [IDXW-1:0] fidx;
     assign fidx = idx_of(fill_blk);
 
@@ -215,25 +233,26 @@ module gpu2d_cache
         assign d_we = fill_we || s_we;
         assign d_wa = fill_we ? {fidx, fill_beat} : scrub_q;
         assign d_wd = {16'(fill_we ? {gsel(fill_blk), tag_of(fill_blk)} : '0), fill_data};
-        gpu2d_ram #(.W(80), .AW(IDXW+2)) u_data (
+        gpu2d_ram_as #(.W(80), .AW(IDXW+2)) u_data (
             .clk, .we(d_we), .waddr(d_wa), .wdata(d_wd),
-            .raddr(idle ? scrub : {r_bidx, r_word}), .rdata(d_q));
+            .astall(c_ast), .raddr(idle ? scrub : {a_idx, a_word}), .rdata(d_q));
         assign q_c = d_q[63:0];
     end else begin : g_tt
         if (HALF) begin : g_h
             // lane 0: bytes 0, 2, 4, 6 of the word; lane 1: bytes 1, 3, 5, 7
             logic [7:0] q0, q1;
+            // (both lanes on the same stall net: their blocks stay merged)
             gpu2d_ram_w32r8 #(.AW(IDXW+2)) u_d0 (.clk, .we(fill_we), .waddr({fidx, fill_beat}),
                 .wdata({fill_data[55:48], fill_data[39:32], fill_data[23:16], fill_data[7:0]}),
-                .raddr({r_bidx, r_word, r_half}), .rdata(q0));
+                .astall(c_ast), .raddr({a_idx, a_word, a_half}), .rdata(q0));
             gpu2d_ram_w32r8 #(.AW(IDXW+2)) u_d1 (.clk, .we(fill_we), .waddr({fidx, fill_beat}),
                 .wdata({fill_data[63:56], fill_data[47:40], fill_data[31:24], fill_data[15:8]}),
-                .raddr({r_bidx, r_word, r_half}), .rdata(q1));
+                .astall(c_ast), .raddr({a_idx, a_word, a_half}), .rdata(q1));
             assign q_c = {48'd0, q1, q0};
         end else begin : g_w
-            gpu2d_ram #(.W(64), .AW(IDXW+2)) u_data (
+            gpu2d_ram_as #(.W(64), .AW(IDXW+2)) u_data (
                 .clk, .we(fill_we), .waddr({fidx, fill_beat}), .wdata(fill_data),
-                .raddr({r_bidx, r_word}), .rdata(q_c));
+                .astall(c_ast), .raddr({a_idx, a_word}), .rdata(q_c));
         end
 
         logic            tag_we;
@@ -250,13 +269,13 @@ module gpu2d_cache
             end
         end
         if (TAG_MLAB) begin : g_tm
-            gpu2d_mlab_od #(.W(GX + TW), .AW(IDXW)) u_tag (
+            gpu2d_mlab_od #(.W(GX + TW), .AW(IDXW)) u_tag (     // (no owner sets TAG_MLAB: keeps the mux)
                 .clk, .we(tag_we), .waddr(tag_wa), .wdata(tag_wd),
-                .raddr(r_idx), .rdata(tag_q));
+                .raddr(idle ? scrub[IDXW-1:0] : hold ? idx_of(q_blk) : a_idx), .rdata(tag_q));
         end else begin : g_tr
-            gpu2d_ram #(.W(GX + TW), .AW(IDXW)) u_tag (
+            gpu2d_ram_as #(.W(GX + TW), .AW(IDXW)) u_tag (
                 .clk, .we(tag_we), .waddr(tag_wa), .wdata(tag_wd),
-                .raddr(r_idx), .rdata(tag_q));
+                .astall(c_ast), .raddr(idle ? scrub[IDXW-1:0] : a_idx), .rdata(tag_q));
         end
     end endgenerate
 

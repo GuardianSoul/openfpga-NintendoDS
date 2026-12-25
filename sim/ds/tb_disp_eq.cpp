@@ -107,7 +107,7 @@ int main(int argc, char** argv)
     u64 rst_until = 6, quiet_until = 4006, next_io = 0, next_po = 0;
     u32 l3a = 0, l3line = 0;
     int burst = 0;
-    // a CPU access: io_addr from the clock it is chosen, io_req (and we, cpu, be, wdata) the clock after,
+    // a CPU access: the request from the clock it is chosen, io_req the clock after,
     // as the bus fabric holds addr from S_GO's first clock (nds_disp's WH_RAM reads u_rb then)
     bool pend = false;
     u32 p_we = 0, p_cpu = 0, p_be = 0, p_wdata = 0;
@@ -162,6 +162,7 @@ int main(int argc, char** argv)
                 if (en_wait && en_boot != 3) { p_we = 1; p_cpu = 0; p_be = 0xF; en_boot |= 1u << e; }
                 if (en_v >= 0 && w == 0x00 && p_we) d = (d & ~0x1F00u) | (u32)en_v << 8;
                 p_wdata = d;
+                in.io_we = p_we; in.io_cpu = p_cpu; in.io_be = p_be; in.io_wdata = d;   // (the whole request, as the fabric holds it; nds_disp PRQ)
                 if (p_we) n_wr++; else n_rd++;
                 if (seq && (q & 8)) n_pre++;
                 next_io = cyc + 2 + (rn(4) ? rn(3) : rn(60));

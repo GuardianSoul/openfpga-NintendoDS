@@ -12,7 +12,7 @@ git show "$ref:rtl/mem/psx_pq_psram.sv" | sed -n '/^module psx_pq_psram /,/^endm
     | sed 's/^module psx_pq_psram /module psx_pq_psram_ref /' > "$out/pq_ref.sv"
 grep -q "module psx_pq_psram_ref" "$out/pq_ref.sv"
 run() {   # run DIR DUT: build and run all seeds, print the pass count
-    verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+    tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
         --top-module tb_pq_eq --Mdir "$1/obj" "$2" "$out/pq_ref.sv" sim/pocket/psram_eq/tb_pq_eq.sv > "$1/build.log" 2>&1 \
         || { grep -E "%Error" "$1/build.log" | head; return 1; }
     local pass=0

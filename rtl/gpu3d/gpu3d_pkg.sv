@@ -22,14 +22,28 @@ package gpu3d_pkg;
         logic [23:0]        zbase, dz;
         logic               zlt;
         logic [22:0]        xrecip;
-        logic               l_covx, r_covx;
+        // AA coverage start and step per edge (a Y-major edge's coverage as a start with step 0: gpu3d_front)
         logic [9:0]         l_cstart, r_cstart, l_cinc, r_cinc;
-        logic [4:0]         l_cov5, r_cov5;
         // DS_TOON: toon/highlight polygon, and red without the vertex colours'
         // 0xF fill as a sixth attribute (the toon index)
         logic               toon, talt;
         logic [8:0]         tbase;
         logic [9:0]         tad;
         logic               lp;           // its line's parity (gpu3d_raster LOV)
+        // CVM (gpu3d_front): the four coverage fields above are 0 and the span's coverage start and step per side
+        // are in gpu3d_front's u_cv MLAB at {ci, side}, read at P22 (cv_ra / cv_q)
+        logic [3:0]         ci;       // (three bits without gpu3d_raster's EQT)
     } span_t;
+
+    // A fog density of 127 counts as 128. The density is T0 + floor((T1 - T0) * f / 2^17), T0 and T1 table entries
+    // (0-127), f the fraction (17 bits, so below 1), or T0 itself off the table (spec). It lies between T0 and T1, and
+    // is 127 only where T0 is, and then off the table, with T1 127 too, or with f 0. So this is known from registers,
+    // without the product (sim/gpu3d/fog_full.sh: all 2^32 cases)
+    function automatic logic fog_full(input logic spec, input logic [6:0] t0, input logic [6:0] t1, input logic [16:0] f);
+`ifdef G3D_FFULL_MUT
+        fog_full = (&t0) && (spec || (&t1));                    // (mutant: f = 0 forgotten)
+`else
+        fog_full = (&t0) && (spec || (&t1) || f == 17'd0);
+`endif
+    endfunction
 endpackage

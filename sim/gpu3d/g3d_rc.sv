@@ -89,7 +89,7 @@ module g3d_rc #(
     gpu3d_raster #(.AREA(0), .TXD(TXD), .PXD(PXD), .FPSKIP(FPSKIP), .TRU(TRU), .TRUL(TRUL), .FPCLR(FPCLR), .NXB(NXB), .VREG(VREG), .DSHARE(DSHARE), .LB2(LB2), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .SPO(SPO), .SPO_SL(SPO_SL), .SPOG(SPOG), .SPOG_N(SPOG_N),
                    .FEAT_AA(FEAT_AA), .FEAT_EDGE(FEAT_EDGE), .FEAT_FOG(FEAT_FOG), .FEAT_ATEST(FEAT_ATEST), .FEAT_TOON(FEAT_TOON),
                    .FEAT_SHADOW(FEAT_SHADOW), .FEAT_LOWER(FEAT_LOWER), .TR3(TR3 && !FEAT_EDGE && !LB2)) u_raster (
-        .clk, .rst, .dispcnt, .alpharef, .clear_attr1, .clear_depth, .fog_color, .fog_offset,
+        .clk, .rst, .dispcnt, .alpharef, .clear_attr1, .clear_depth, .clear_off(16'd0), .fog_color, .fog_offset,
         .tbl_we, .tbl_sel, .tbl_addr, .tbl_data,
         .frame_start, .busy, .frame_done, .px_hold(1'b0), .fp_line(), .fp_act(), .r_go(),
         .ll_rd(1'b0), .ll_slot(2'd0), .ll_x(8'd0), .ll_ack(), .ll_q(),

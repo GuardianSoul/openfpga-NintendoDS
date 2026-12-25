@@ -49,6 +49,8 @@
 // E + 1/2 (port B's write changes its output): half a clk cycle later than the
 // copy's, the same value at the next edge. `ph` (a clk2 register) is 1 before
 // the middle edge: a toggle on clk and its copy on clk2 are equal at E.
+// PHN = 1: clk2's registers take that toggle from a register on clk2's falling
+// edge, not at the edge at which it changes (gpu3d_gxrf's PHN; the same values).
 module nds_lcache #(
     parameter int LB    = 6,            // log2 lines
     parameter int TW    = 8,            // tag bits
@@ -69,7 +71,13 @@ module nds_lcache #(
     parameter bit PUMP  = 1'b0,         // the copies as one double-pumped block (above)
     // WAYS > 1 (MATCH_ONLY): the entry holds WAYS fields of TW / WAYS bits ({valid, tag} each, the client's), and the
     // check matches when any field equals inv_tag's field (the ARM7 port's 4-way fetch cache: one entry a set)
-    parameter int WAYS  = 1
+    parameter int WAYS  = 1,
+    // 1 (MATCH_ONLY): a write that only clears the valid state does not put the entry's old tag back, it writes f_tag: a
+    // tag is read only with its valid state. One case reads it without: a check issued in the clock a fill of its entry
+    // ends sees the valid state after the fill but the tag before it. The caller must have no check in that clock (the
+    // ARM7 port: nds_fr_arb reports a write by others in a clock in which the port does not own the SRAM)
+    parameter bit TDROP = 1'b0,
+    parameter bit PHN   = 1'b1          // PUMP: the toggle by way of clk2's falling edge (above)
 ) (
     input  logic          clk,
     input  logic          clk2,         // PUMP: 2 x clk, phase 0
@@ -164,10 +172,17 @@ module nds_lcache #(
         logic [LB-1:0] bwa;
         logic [EW-1:0] bwd, qb, hb;
         logic hm;
+        logic tn = 1'b0;
         always_ff @(posedge clk) tg <= !tg;
+`ifdef LCACHE_PHN_MUT
+        always_ff @(posedge clk2) tn <= tg;         // (mutant: the rising edge, half a clk period more)
+`else
+        always_ff @(negedge clk2) tn <= tg;
+`endif
+        wire td = PHN ? tn : tg;                    // what clk2's registers take
         always_ff @(posedge clk2) begin
-            tq <= tg;
-            ph <= tg == tq;
+            tq <= td;
+            ph <= td == tq;
             if (!ph && !WLATE) begin bw <= ww; bwa <= wwa; bwd <= wwd; end
             if (ph) begin
                 if (MATCH_ONLY) begin
@@ -291,6 +306,10 @@ module nds_lcache #(
         end else if (scrub_w) begin
             we = 1'b1; wa = scrub_a; wt = rq_t;
         end
+        if (TDROP) wt = f_tag;
+`ifdef LCACHE_TDW_MUT
+        if (TDROP && !f_end) wv = VW'(we);                          // (mutant: the clear leaves the entry valid, with that tag)
+`endif
     end
     assign ra = G == 0 ? (sw_on ? sp : l_idx) : l_en ? l_idx : sp;
 
@@ -391,6 +410,7 @@ module nds_lcache #(
 `ifndef ALTERA_RESERVED_QIS
     initial if (MATCH_ONLY && (!PUMP || !WLATE || !INV_TAGGED || G != 0 || !CHECK))
         $error("nds_lcache: match service needs pumped registered tagged G0 check");
+    initial if (TDROP && !MATCH_ONLY) $error("nds_lcache: TDROP needs MATCH_ONLY (c_tag of an invalid entry is no longer its old tag)");
     initial if (INV_TAGGED && (G != 0 || !CHECK)) $error("nds_lcache: tagged invalidations need G0/CHECK");
     always_ff @(posedge clk) begin
         if (INV_TAGGED && !rst && inv && (!c_v || (MATCH_ONLY ? !c_hit : inv_tag !== c_tag)))
@@ -422,7 +442,11 @@ module nds_lcache_n #(
     // PACK (four ways of 10 bits or fewer, no PUMP): each copy's ways in one M10K, a 40-bit word with a byte
     // enable a way (gpu3d_ram_be4), instead of an M10K a way and copy (128 x 10 bits each: 8 M10K -> 2)
     parameter bit PACK  = 1,
-    parameter bit PACK_PUMP = 0
+    parameter bit PACK_PUMP = 0,
+    // NRU (WAYS 3 with PACK, no PUMP): a not-recently-used bit a way in each copy's spare lane 3 (l_nru, c_nru,
+    // read with the tags); u_* writes a set's bits there when the port has no fill or scrub write that clock,
+    // else the update is dropped (the bits only steer the victim choice)
+    parameter bit NRU   = 0
 ) (
     input  logic                 clk,
     input  logic                 clk2,
@@ -440,7 +464,12 @@ module nds_lcache_n #(
     input  logic                 f_ok,
     input  logic [TW-1:0]        f_tag,
     input  logic                 inv_all,
-    output logic                 busy
+    output logic                 busy,
+    input  logic                 u_en,
+    input  logic [LB-1:0]        u_idx,
+    input  logic [WAYS-1:0]      u_bits,
+    output logic [WAYS-1:0]      l_nru,
+    output logic [WAYS-1:0]      c_nru
 );
     localparam int VW = G;
     localparam int N  = 1 << LB;
@@ -450,6 +479,7 @@ module nds_lcache_n #(
     logic [LB-1:0]   wa;
     logic [EW-1:0]   wd [0:WAYS-1];
     logic [LB-1:0]   ra;
+    logic            nru_we;              // NRU: lane 3 written at wa
     logic [EW-1:0]   rq [0:WAYS-1];       // the lookup's word a way
     logic [EW-1:0]   rq2 [0:WAYS-1];      // the check's word a way
     genvar gw;
@@ -463,7 +493,28 @@ module nds_lcache_n #(
             ph <= tg == tq;
             if (!ph) begin bw <= we; bwa <= wa; end
         end
-        if (PACK_PUMP && WAYS == 2 && EW <= 10) begin : g_pack2
+        if (PACK_PUMP && WAYS == 3 && EW <= 10) begin : g_pack3
+            // three ways and lane 3 (NRU: the ways' bits) in two 20-bit RAMs: the lookup on one port, the check and the
+            // write on the other, so 512 lines take the two M10K that PACK's two copies take at 256
+            logic [3:0]       bw4 = '0;
+            logic [3:0][9:0]  wd4, hq, sq, sh;
+            always_ff @(posedge clk2) begin
+                if (!ph) begin bw4 <= {nru_we, we}; wd4 <= {10'(u_bits), 10'(wd[2]), 10'(wd[1]), 10'(wd[0])}; end
+                if (ph) sh <= sq;
+            end
+            for (gw = 0; gw < 2; gw = gw + 1) begin : g_m
+                gpu3d_tdp2c_be2 #(.AW(LB)) u_m (
+                    .clk_a(clk), .a_addr(ra), .a_q({hq[2*gw+1], hq[2*gw]}),
+                    .clk_b(clk2), .b_addr(ph ? bwa : c_idx), .b_we(ph && |bw4[2*gw +: 2]),
+                    .b_be(bw4[2*gw +: 2]), .b_d({wd4[2*gw+1], wd4[2*gw]}), .b_q({sq[2*gw+1], sq[2*gw]}));
+            end
+            for (gw = 0; gw < 3; gw = gw + 1) begin : g_lane
+                assign rq[gw] = hq[gw][EW-1:0];
+                assign rq2[gw] = sh[gw][EW-1:0];
+            end
+            assign l_nru = NRU ? WAYS'(hq[3]) : '0; assign c_nru = NRU ? WAYS'(sh[3]) : '0;
+        end else if (PACK_PUMP && WAYS == 2 && EW <= 10) begin : g_pack2
+            assign l_nru = '0; assign c_nru = '0;
             logic [19:0] write_data, head_data, scan_data, scan_hold;
             always_ff @(posedge clk2) begin
                 if (!ph) write_data <= {10'(wd[1]), 10'(wd[0])};
@@ -477,7 +528,8 @@ module nds_lcache_n #(
                 assign rq[gw] = head_data[10*gw +: EW];
                 assign rq2[gw] = scan_hold[10*gw +: EW];
             end
-        end else begin
+        end else begin : g_plainp
+            assign l_nru = '0; assign c_nru = '0;
             for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_w
                 logic [EW-1:0] bwd, qb, hb;
                 always_ff @(posedge clk2) begin
@@ -490,11 +542,13 @@ module nds_lcache_n #(
             end
         end
     end else if (PACK && (WAYS == 4 || WAYS == 3) && EW <= 10) begin : g_pack
-        // (WAYS 3: lane 3 unused, never written)
+        // (WAYS 3: lane 3 unused, never written; NRU: the ways' NRU bits)
         logic [3:0][EW-1:0] pwd, pq, pq2;
         logic [3:0]         pwe;
         always_comb begin
             pwe = '0; pwd = '0;
+            if (NRU && WAYS == 3) begin pwe[3] = nru_we; pwd[3] = EW'(u_bits); end
+            l_nru = WAYS'(pq[3]); c_nru = WAYS'(pq2[3]);
             for (int w = 0; w < WAYS; w++) begin
 `ifdef G3D_TPACK_MUT
                 pwe[w] = we[(w + 1) % WAYS]; pwd[w] = wd[(w + 1) % WAYS];   // (mutant: each way's word into the next lane)
@@ -507,6 +561,7 @@ module nds_lcache_n #(
         gpu3d_ram_be4 #(.W(EW), .AW(LB)) u_l (.clk, .we(pwe), .waddr(wa), .wdata(pwd), .raddr(ra), .rdata(pq));
         gpu3d_ram_be4 #(.W(EW), .AW(LB)) u_c (.clk, .we(pwe), .waddr(wa), .wdata(pwd), .raddr(c_idx), .rdata(pq2));
     end else begin : g_plain
+        assign l_nru = '0; assign c_nru = '0;
         for (gw = 0; gw < WAYS; gw = gw + 1) begin : g_w
             (* ramstyle = "M10K" *) logic [EW-1:0] mem  [0:N-1];
             (* ramstyle = "M10K" *) logic [EW-1:0] mem2 [0:N-1];
@@ -544,7 +599,7 @@ module nds_lcache_n #(
         for (int w = 0; w < WAYS; w++)
             scrub_w[w] = sc_q && !sc_hold && rq[w][EW-1:TW] != '0 && rq[w][EW-1:TW] != cur && !(lw_v[w] && lw_a == scrub_a);
     always_comb begin
-        we = '0; wa = f_idx;
+        we = '0; wa = f_idx; nru_we = 1'b0;
         for (int w = 0; w < WAYS; w++) wd[w] = {VW'(0), rq[w][TW-1:0]};
         if (f_end) begin
 `ifdef G3D_TSH_MUT
@@ -554,7 +609,12 @@ module nds_lcache_n #(
 `endif
         end else if (|scrub_w) begin
             we = scrub_w; wa = scrub_a;
+        end else if (NRU && u_en) begin
+            wa = u_idx; nru_we = 1'b1;
         end
+`ifdef G3D_NRU_MUT
+        if (NRU && u_en) begin wa = u_idx; nru_we = 1'b1; end   // (mutant: the NRU update takes the port from a fill)
+`endif
     end
     assign ra = l_en ? l_idx : sp;
 
@@ -590,5 +650,6 @@ module nds_lcache_n #(
 `ifndef ALTERA_RESERVED_QIS
     always_ff @(posedge clk) if (f_end && f_ok && !dirty[cur]) $display("nds_lcache_n: internal: cur not marked dirty");
     initial if (G == 0 || WAYS < 2) $error("nds_lcache_n: G > 0 and WAYS > 1 only");
+    initial if (NRU && !(WAYS == 3 && (PUMP ? PACK_PUMP : PACK) && EW <= 10)) $error("nds_lcache_n: NRU needs WAYS 3, packed (PUMP: PACK_PUMP), EW <= 10");
 `endif
 endmodule

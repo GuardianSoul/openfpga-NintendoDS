@@ -5668,7 +5668,8 @@ module gpu3d_gxrom_up3d #(parameter bit B2 = 1'b0) (
     assign k_subp = 18'h0083f;   // pc 0x2f5
     assign k_subpc = 18'h00029;   // pc 0x2f7
     assign k_subpr = 18'h0105a;   // pc 0x2f6
-    (* romstyle = "M10K", rom_style = "block" *) logic [31:0] imt [0:127];
+    // the operand table: a ROM read at t_idx, in logic cells (was one M10K)
+    (* romstyle = "logic", rom_style = "distributed" *) logic [31:0] imt [0:127];
     initial begin
         imt[0] = 32'h00000000;
         imt[1] = 32'h00000001;
@@ -5798,6 +5799,9 @@ module gpu3d_gxrom_up3d #(parameter bit B2 = 1'b0) (
         imt[125] = 32'h00000000;
         imt[126] = 32'h00000000;
         imt[127] = 32'h00000000;
+`ifdef GXROM_IMT_MUT
+        imt[1] = imt[1] ^ 32'h2;   // (mutant: operand 1's bit 1)
+`endif
     end
     always_ff @(posedge clk) t_imm <= imt[t_idx];
 endmodule

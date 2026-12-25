@@ -17,11 +17,19 @@
 //               held); the bus is released after the last half
 module nds_sram #(
     parameter int RA = 4,           // clocks from a half's address to its sample
-    parameter int WP = 4            // clocks WE# is low
+    parameter int WP = 4,           // clocks WE# is low
+    // 1: in S_IDLE sram_a loads whenever pre is set, not only with req, so req (the fabric's S_FR and its copy queue's state, through the
+    // arbiter's hold clock) is no term of the address pins' registers (#4422: u_fab sq_w -> sram_a -1.227 ns, 13 endpoints). While
+    // OE# and WE# are high the chip ignores its address; never in the clock of done, so no earlier after a WE# pulse than an access was
+    parameter bit AFREE = 1'b0,
+    // 1: "the high half is written, too" (S_W2) from a register, the byte enables of the clock before: the request is held from its start to
+    // done, so they are the same (#4429: u_fab sq_on -> be -> dq_out -0.241 ns, 3 endpoints)
+    parameter bit HNQ = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
     input  logic        req,
+    input  logic        pre,            // AFREE: set with req, and maybe without it (the arbiter's owner, a register)
     input  logic        burst,          // with req, a read: the line's 4 words from addr on, wrapping (critical word first), back to back (6 clocks a word), a done for each
     input  logic        we,
     input  logic [17:2] addr,
@@ -51,24 +59,39 @@ module nds_sram #(
     logic        bst, pend;             // a burst runs; a word's halves are in (deliver it this clock)
     logic [1:0]  bcnt;                  // the burst's word
     wire  [1:0] hbe = hi ? be[3:2] : be[1:0];
-    wire        hi_needed = be[3:2] != 2'b00;
+    logic       hn_q = 1'b0;
+`ifdef SRAM_HNQ_MUT
+    always_ff @(posedge clk) hn_q <= be[1:0] != 2'b00;              // (mutant: the low half's)
+`else
+    always_ff @(posedge clk) hn_q <= be[3:2] != 2'b00;
+`endif
+    wire        hi_needed = HNQ ? hn_q : be[3:2] != 2'b00;
     always_ff @(posedge clk) begin
         done <= 1'b0;
         if (pend) begin rdata <= {dq_in, lo_q}; done <= 1'b1; last <= 1'b0; pend <= 1'b0; end
         if (rst) begin
             st <= S_IDLE; pend <= 1'b0; bst <= 1'b0; sram_oe_n <= 1'b1; sram_we_n <= 1'b1; sram_ub_n <= 1'b1; sram_lb_n <= 1'b1; dq_oe <= 1'b0;
         end else case (st)
-            S_IDLE: if (req && !done) begin
+            S_IDLE: begin
+`ifdef SRAM_AFREE_MUT
+                if (AFREE && pre && !done) sram_a <= {addr, 1'b0};              // (mutant: a write of the high half alone goes to the low one)
+`else
+                if (AFREE && pre && !done) sram_a <= {addr, we && be[1:0] == 2'b00};
+`endif
+              if (req && !done) begin
                 k <= 2'd0;
                 if (!we) begin
                     bst <= burst; bcnt <= 2'd0;
-                    sram_a <= {addr, 1'b0}; sram_oe_n <= 1'b0; sram_ub_n <= 1'b0; sram_lb_n <= 1'b0; st <= S_RL;
+                    if (!AFREE) sram_a <= {addr, 1'b0};
+                    sram_oe_n <= 1'b0; sram_ub_n <= 1'b0; sram_lb_n <= 1'b0; st <= S_RL;
                 end else begin
                     hi <= be[1:0] == 2'b00;
-                    sram_a <= {addr, be[1:0] == 2'b00}; sram_oe_n <= 1'b1; st <= S_W0;
+                    if (!AFREE) sram_a <= {addr, be[1:0] == 2'b00};
+                    sram_oe_n <= 1'b1; st <= S_W0;
                     sram_ub_n <= be[1:0] == 2'b00 ? !be[3] : !be[1];
                     sram_lb_n <= be[1:0] == 2'b00 ? !be[2] : !be[0];
                 end
+              end
             end
             S_RL: begin                                         // the lo word is on its way
                 k <= k + 2'd1;
@@ -106,4 +129,8 @@ module nds_sram #(
             default: begin sram_we_n <= 1'b0; k <= 2'd0; st <= S_W1; end   // S_WD: second half's WE low
         endcase
     end
+`ifndef ALTERA_RESERVED_QIS
+    always_ff @(posedge clk) if (!rst && HNQ && st == S_W2 && hn_q != (be[3:2] != 2'b00)) $error("nds_sram HNQ: the byte enables changed during a write");
+    always_ff @(posedge clk) if (!rst && AFREE && req && !pre) $error("nds_sram AFREE: a request without pre");
+`endif
 endmodule

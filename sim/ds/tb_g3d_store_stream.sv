@@ -18,10 +18,16 @@
 //             6,144 + k overwrote header k)
 //   +scene=6  the bound: 2,048 polygons of 5 records, 10,240 records (NV + 2 NP at the DS's 6,144 / 2,048 limits)
 //   +scene=7  1,536 quads, 6,144 records: the last frame size the 13-bit store handled (equivalence edge)
+//   +scene=8  a late frame: the next swap's sort starts while the store draws line N of a 1,500-polygon frame (a frame the VBlank has
+//             overtaken), once the loader is past that line: the line comes out whole over the old links, every later line empty,
+//             and the next frame (2,048 polygons) right in full. The sort places the line's own positions first, the last one first
+//   +scene=9  the same with the loader still in the line (N = 0, the sort a random time after the frame starts): that line is not
+//             checked (its order is being replaced under the loader), the next frame is
+//   +sgap=N   clocks between two sort writes (default 0: one a clock; the engine's sort takes several. ORDX: 1 or more; 8, 9: 4)
 //   +seed=N   the random scene's seed
 //   +beatlog=FILE  every beat and PSRAM access with its clock (old/new store equivalence: the logs must be identical)
 module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1'b0, parameter int SL = 5, parameter int CL = 7,
-    parameter int WQ_AW = 4, parameter bit URG = 1'b0);
+    parameter int WQ_AW = 4, parameter bit URG = 1'b0, parameter bit FLINK = 1'b0, parameter bit ORDX = 1'b0);
     logic clk = 0;
     always #5 clk = !clk;
     logic rst = 1;
@@ -56,7 +62,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
     logic [22:2]  p_addr;
     logic [31:0]  p_wdata, p_rdata = '0;
 
-    nds_g3d_store #(.SL(SL), .CL(CL), .STREAM(STREAM), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG)) dut (.clk, .rst, .po_valid, .po_ready, .po_type, .po_data,
+    nds_g3d_store #(.SL(SL), .CL(CL), .STREAM(STREAM), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG), .FLINK(FLINK), .ORDX(ORDX)) dut (.clk, .rst, .po_valid, .po_ready, .po_type, .po_data,
         .po_index, .po_wv, .po_wk, .po_wd, .so_we, .so_pos, .so_idx, .so_done, .so_count, .drawing, .lists_bld,
         .frame_go, .abort, .diag_ld, .ps_line_req, .ps_line_y, .y_lim, .ps_valid, .ps_ready, .ps_type, .ps_data,
 `ifndef PS_ONE_PORT
@@ -216,8 +222,8 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
     // the expected beats in a queue: {type, data}
     typedef struct { logic [1:0] t; logic [127:0] d; } beat_t;
     beat_t       exp_q [$];
-    function automatic void expect_frame();
-        for (int y = 0; y < 192; y++) begin
+    function automatic void expect_frame(int y0 = 0, int y1 = 191);
+        for (int y = y0; y <= y1; y++) begin
             for (int p = 0; p < np; p++) begin
                 int i;
                 beat_t b;
@@ -294,6 +300,86 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         if (blog != 0 && p_req && p_ack) $fdisplay(blog, "%0d psram %s %h %h", cyc, p_we ? "W" : "R", p_addr,
             !p_we ? 32'd0 : p_addr[19:15] == 5'd0 && p_addr[3:2] == 2'd2 ? {20'd0, p_wdata[11:0]} : p_wdata);
     end
+    // scenes 8, 9
+    task automatic push_records();
+        for (int i = 0; i < np; i++) begin
+            write_record(0, i, hw[i]);
+            for (int v = 0; v < nv[i]; v++) write_record(1, i, vw[i][v]);
+        end
+    endtask
+    function automatic void shuffle_order();
+        for (int i = 0; i < np; i++) order[i] = i;
+        for (int i = np - 1; i > 0; i--) begin int j, t; j = $urandom_range(0, i); t = order[i]; order[i] = order[j]; order[j] = t; end
+    endfunction
+    task automatic ask_line(int y);
+        @(negedge clk); ps_line_req = 1; ps_line_y = 8'(y);
+        @(negedge clk); ps_line_req = 0;
+    endtask
+    task automatic sort_write(int p);
+        @(negedge clk); so_we = 1; so_pos = 11'(p); so_idx = 11'(order[p]);
+        @(negedge clk); so_we = 0;
+        repeat (sgap > 0 ? sgap - 1 : 0) @(negedge clk);
+    endtask
+    task automatic late_frame();
+        int  n, first [$];
+        bit  done [NP_MAX];
+        n = scene == 8 ? 3 * $urandom_range(1, 40) : 0;
+        scene_records(1500, 4); for (int i = 0; i < np; i++) make_header(i);
+        shuffle_order();
+        repeat (5) @(posedge clk);
+        @(negedge clk); rst = 0;
+        repeat (5) @(posedge clk);
+        push_records();
+        for (int p = 0; p < np; p++) sort_write(p);
+        @(negedge clk); so_done = 1; so_count = 12'(np);
+        @(negedge clk); so_done = 0;
+        while (lists_bld || !dut.ready) @(posedge clk);
+        expect_frame(0, scene == 8 ? n : -1);
+        // the line's positions, the last first
+        for (int p = np - 1; p >= 0; p--) if (covers(order[p], n)) first.push_back(p);
+        // the next frame's records go to the other bank before the frame starts
+        scene_records(2048, 3); for (int i = 0; i < np; i++) make_header(i);
+        shuffle_order(); push_records();
+        while (dut.wq_n != 0) @(posedge clk);
+        @(negedge clk); frame_go = 1;
+        @(negedge clk); frame_go = 0;
+        running = 1; unchecked = scene == 9;
+        for (int y = 0; y < n; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+        ask_line(n);
+        if (scene == 8) while (dut.ly <= 9'(n)) @(posedge clk);
+        repeat ($urandom_range(0, scene == 8 ? 30 : 400)) @(posedge clk);
+        if (line != n) $display("scene %0d: line %0d ended before the sort", scene, n);
+        fork
+            begin                                        // the raster goes on with the frame
+                while (line == n) @(posedge clk);
+                unchecked = 1;
+                for (int y = n + 1; y < 192; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+            end
+            begin
+                foreach (first[k]) if (first[k] < np) begin sort_write(first[k]); done[first[k]] = 1; end
+                for (int p = 0; p < np; p++) if (!done[p]) sort_write(p);
+            end
+        join
+        running = 0;
+        if (exp_q.size() != 0) begin $display("FAIL: line %0d of the late frame: %0d beats never came", n, exp_q.size()); errors++; end
+        @(negedge clk); so_done = 1; so_count = 12'(np);
+        @(negedge clk); so_done = 0;
+        while (lists_bld || !dut.ready) @(posedge clk);
+        @(negedge clk); abort = 1;                       // the raster's restart, as at every frame start (nds_gpu3d RESTART)
+        @(negedge clk); abort = 0; frame_go = 1;
+        @(negedge clk); frame_go = 0;
+        expect_frame();
+        unchecked = 0; line = 0; line_clk = 0; running = 1;
+        for (int y = 0; y < 192; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+        running = 0;
+        repeat (20) @(posedge clk);
+        if (exp_q.size() != 0) begin $display("FAIL: %0d beats never came", exp_q.size()); errors++; end
+        $display("%s: ORDX %0d scene %0d seed %0d: sort at line %0d, %0d of its positions first; next frame %0d polygons; %0d beats, %0d errors",
+                 errors == 0 ? "PASS" : "FAIL", ORDX, scene, seed, n, first.size(), np, beats, errors);
+        if (blog != 0) $fclose(blog);
+        $finish;
+    endtask
+    int sgap = 0;
     // a random ready, so the fetcher's held beats are covered
     always @(negedge clk) ps_ready = $urandom_range(0, 3) != 0;
 
@@ -301,6 +387,8 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         void'($value$plusargs("scene=%d", scene));
         void'($value$plusargs("seed=%d", seed));
         void'($urandom(seed));
+        if (!$value$plusargs("sgap=%d", sgap)) sgap = scene == 8 || scene == 9 ? 4 : 0;
+        if (scene == 8 || scene == 9) late_frame();
         if (scene == 0) scene_random(); else if (scene == 1) scene_horizon(); else if (scene == 2) scene_band();
         else if (scene == 5) scene_records(2048, 4); else if (scene == 6) scene_records(2048, 5);
         else if (scene == 7) scene_records(1536, 4); else scene_restart();
@@ -319,7 +407,8 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
             for (int v = 0; v < nv[i]; v++) write_record(1, i, vw[i][v]);
         end
         for (int p = 0; p < np; p++) begin
-            @(negedge clk); so_we = 1; so_pos = 11'(p); so_idx = 11'(order[p]);
+            if (sgap > 0) sort_write(p);
+            else begin @(negedge clk); so_we = 1; so_pos = 11'(p); so_idx = 11'(order[p]); end
         end
         @(negedge clk); so_we = 0; so_done = 1; so_count = 12'(np);
         @(negedge clk); so_done = 0;

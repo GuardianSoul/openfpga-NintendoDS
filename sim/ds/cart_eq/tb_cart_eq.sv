@@ -25,7 +25,16 @@ module tb_cart_eq;
     wire [31:4] cra_a, cra_b;
     wire [19:2] sa_a, sa_b;
     wire [3:0]  sb_a, sb_b;
-    nds_cart dut (.clk, .rst, .tick, .owner7, .raw, .ir, .save_type, .sv_loaded, .rom_size,
+    // the KEY1 port (the firmware start-up, nds_cart KEY1): built in, key1 clear (direct boot), the firmware port's writes
+    // random (the DS clock's, and stray answers): the card must stay the reference's, k1_q never raised
+    logic k1_we = 0;
+    logic [31:0] k1_d = 0;
+    logic [2:0] k1_sel = 0;
+    wire k1_q_a;
+    wire [7:0] k1_byte_a;
+    always @(posedge clk) begin k1_we <= ($urandom % 8) == 0; k1_d <= $urandom; k1_sel <= 3'($urandom); end
+    nds_cart #(.KEY1(1'b1)) dut (.clk, .rst, .tick, .owner7, .raw, .ir, .save_type, .sv_loaded, .rom_size,
+        .key1(1'b0), .k1_q(k1_q_a), .k1_sel, .k1_byte(k1_byte_a), .k1_we, .k1_d,
         .io_req, .io_cpu, .io_we, .io_be, .io_reg, .io_wdata, .io_rdata(rd_a), .irq(irq_a), .drq(drq_a),
         .cr_req(crq_a), .cr_addr(cra_a), .cr_ack, .cr_rvalid, .cr_rdata,
         .sv_req(sreq_a), .sv_we(swe_a), .sv_addr(sa_a), .sv_be(sb_a), .sv_wdata(sd_a), .sv_ack, .sv_rdata);
@@ -73,12 +82,12 @@ module tb_cart_eq;
     // compare
     always @(negedge clk) if (!rst) begin
         cycles++;
-        if (rd_a !== rd_b || irq_a !== irq_b || drq_a !== drq_b || crq_a !== crq_b || (crq_b && cra_a !== cra_b) ||
+        if (k1_q_a !== 1'b0 || rd_a !== rd_b || irq_a !== irq_b || drq_a !== drq_b || crq_a !== crq_b || (crq_b && cra_a !== cra_b) ||
             sreq_a !== sreq_b || (sreq_b && (swe_a !== swe_b || sa_a !== sa_b || sb_a !== sb_b ||
                                              (swe_b && sd_a !== sd_b)))) begin
             errors++;
-            if (errors <= 5) $display("ERROR cycle %0d: rdata %h/%h irq %b/%b drq %b/%b cr %b %h/%b %h sv %b %b %h %h %h / %b %b %h %h %h",
-                cycles, rd_a, rd_b, irq_a, irq_b, drq_a, drq_b, crq_a, cra_a, crq_b, cra_b,
+            if (errors <= 5) $display("ERROR cycle %0d: k1_q %b rdata %h/%h irq %b/%b drq %b/%b cr %b %h/%b %h sv %b %b %h %h %h / %b %b %h %h %h",
+                cycles, k1_q_a, rd_a, rd_b, irq_a, irq_b, drq_a, drq_b, crq_a, cra_a, crq_b, cra_b,
                 sreq_a, swe_a, sa_a, sb_a, sd_a, sreq_b, swe_b, sa_b, sb_b, sd_b);
         end
     end
@@ -127,9 +136,19 @@ module tb_cart_eq;
         for (int n = 0; n < ops; n++) begin
             case ($urandom % 10)
                 0, 1: begin     // a ROM transfer (ROMCTRL cleared first: bit 31 stays set when none starts)
+                    logic [31:0] c2, c3;
+                    c2 = {$urandom, ($urandom % 3) == 0 ? 8'hB8 : ($urandom % 4) == 0 ? 8'($urandom) : 8'hB7};
+                    c3 = $urandom;
+                    // a third of them at the file's end: the last page, the page past it (the page compare's edges)
+                    if ($urandom % 3 == 0) begin
+                        logic [28:0] ta;
+                        int d [6] = '{-32'h1004, -32'h1000, -4, 0, 4, 32'h1000};
+                        ta = 29'(rom_size + 32'(d[$urandom % 6]));
+                        c2[15:8] = {3'($urandom), ta[28:24]}; c2[23:16] = ta[23:16]; c2[31:24] = ta[15:8]; c3[7:0] = ta[7:0];
+                    end
                     io(1, 3'd1, 4'hF, 0);
-                    io(1, 3'd2, 4'hF, {$urandom, ($urandom % 3) == 0 ? 8'hB8 : ($urandom % 4) == 0 ? 8'($urandom) : 8'hB7});
-                    io(1, 3'd3, 4'hF, $urandom);
+                    io(1, 3'd2, 4'hF, c2);
+                    io(1, 3'd3, 4'hF, c3);
                     io(1, 3'd0, 4'h3, 32'h0000_8000 | 32'($urandom % 2) << 14);
                     io(1, 3'd1, 4'hF, 32'h8000_0000 | 32'($urandom % 8) << 24 | ($urandom & 32'h0000_7FFF));
                     for (int w = 0; w < 6000; w++) begin

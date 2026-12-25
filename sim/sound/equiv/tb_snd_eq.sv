@@ -14,20 +14,35 @@ module tb_snd_eq;
     logic        n_reg_ack, o_reg_ack, n_mem_req, o_mem_req, n_mem_we, o_mem_we;
     logic [31:0] n_reg_rdata, o_reg_rdata, n_mem_wdata, o_mem_wdata;
     logic [24:0] n_mem_addr, o_mem_addr;
-    logic        n_out_valid, o_out_valid, n_overrun, o_overrun, n_late, o_late;
+    logic        n_out_valid, o_out_valid, n_out_pre, o_out_pre, n_overrun, o_overrun, n_late, o_late;
     logic [15:0] n_out_l, o_out_l, n_out_r, o_out_r;
     logic [9:0]  n_dac_l, o_dac_l, n_dac_r, o_dac_r;
-    sound u_new (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
+`ifdef SND_EQ_NOCAP
+    localparam bit CAP = 1'b0;   // SND_DEFS=SND_EQ_NOCAP: both engines without the capture units (SND_CAPTURE 0 builds)
+`else
+    localparam bit CAP = 1'b1;
+`endif
+`ifdef SND_EQ_CAPDS
+    localparam bit CDS = 1'b1;   // SND_DEFS=SND_EQ_CAPDS: both engines with the DS's capture (the Pocket build's SND_CAP_DS 1)
+`else
+    localparam bit CDS = 1'b0;
+`endif
+`ifdef SND_EQ_PANW0
+    localparam bit PW0 = 1'b1;   // SND_DEFS=SND_EQ_PANW0: the new engine alone with PAN_W0
+`else
+    localparam bit PW0 = 1'b0;
+`endif
+    sound #(.CAPTURE(CAP), .CAP_DS(CDS), .PAN_W0(PW0)) u_new (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
         .reg_ack(n_reg_ack), .reg_rdata(n_reg_rdata), .mem_req(n_mem_req), .mem_we(n_mem_we), .mem_addr(n_mem_addr),
-        .mem_wdata(n_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(n_out_valid), .out_l(n_out_l),
+        .mem_wdata(n_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(n_out_valid), .out_pre(n_out_pre), .out_l(n_out_l),
         .out_r(n_out_r), .dac_l(n_dac_l), .dac_r(n_dac_r), .overrun(n_overrun), .late(n_late));
-    old_sound u_old (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
+    old_sound #(.CAPTURE(CAP), .CAP_DS(CDS)) u_old (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
         .reg_ack(o_reg_ack), .reg_rdata(o_reg_rdata), .mem_req(o_mem_req), .mem_we(o_mem_we), .mem_addr(o_mem_addr),
-        .mem_wdata(o_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(o_out_valid), .out_l(o_out_l),
+        .mem_wdata(o_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(o_out_valid), .out_pre(o_out_pre), .out_l(o_out_l),
         .out_r(o_out_r), .dac_l(o_dac_l), .dac_r(o_dac_r), .overrun(o_overrun), .late(o_late));
 
     int unsigned seed = 1, cycles = 2000000, half = 0;
-    longint bad = 0, n_itc = 0, n_out = 0, n_rd = 0;
+    longint bad = 0, nint = 0, n_itc = 0, n_out = 0, n_rd = 0;
     logic [24:0] rq [$];
     always #1 clk = ~clk;
 
@@ -63,19 +78,29 @@ module tb_snd_eq;
         // outputs, compared before every edge
         if (!rst && (n_reg_ack !== o_reg_ack || (n_reg_ack && n_reg_rdata !== o_reg_rdata) ||
             n_mem_req !== o_mem_req || (n_mem_req && (n_mem_we !== o_mem_we || n_mem_addr !== o_mem_addr ||
-            (n_mem_we && n_mem_wdata !== o_mem_wdata))) || n_out_valid !== o_out_valid || n_out_l !== o_out_l ||
+            (n_mem_we && n_mem_wdata !== o_mem_wdata))) || n_out_valid !== o_out_valid || n_out_pre !== o_out_pre || n_out_l !== o_out_l ||
             n_out_r !== o_out_r || n_dac_l !== o_dac_l || n_dac_r !== o_dac_r || n_overrun !== o_overrun || n_late !== o_late)) begin
             bad++;
             if (bad <= 5) $display("cycle %0d: new ack %b rd %h req %b we %b a %h out %b %h %h | old ack %b rd %h req %b we %b a %h out %b %h %h",
                 cyc, n_reg_ack, n_reg_rdata, n_mem_req, n_mem_we, n_mem_addr, n_out_valid, n_out_l, n_out_r,
                 o_reg_ack, o_reg_rdata, o_mem_req, o_mem_we, o_mem_addr, o_out_valid, o_out_l, o_out_r);
         end
+        // the engine state too (the outputs alone hide a sample's low bits behind the mixer's >> 10 and the
+        // master volume's >> 15): state, entry, the working set's live fields and the mixer, every cycle
+        if (!rst && (u_new.st !== u_old.st || u_new.ent !== u_old.ent || u_new.w4[31:0] !== u_old.w4[31:0] ||
+            u_new.w5[38:0] !== u_old.w5[38:0] || u_new.w6[36:0] !== u_old.w6[36:0] || u_new.w7[23:0] !== u_old.w7[23:0] ||
+            u_new.accl !== u_old.accl || u_new.accr !== u_old.accr)) begin
+            bad++; nint++;
+            if (nint <= 3) $display("cycle %0d: engine state differs: st %0d/%0d ent %0d/%0d w4 %h/%h w5 %h/%h w6 %h/%h w7 %h/%h",
+                cyc, u_new.st, u_old.st, u_new.ent, u_old.ent, u_new.w4[31:0], u_old.w4[31:0], u_new.w5[38:0], u_old.w5[38:0],
+                u_new.w6[36:0], u_old.w6[36:0], u_new.w7[23:0], u_old.w7[23:0]);
+        end
         if (u_new.st == u_new.S_ITC && ce) n_itc++;
         if (n_out_valid && ce) n_out++;
         if (cyc >= cycles) begin
             if (bad) $write("DIFFER"); else $write("EQUIVALENT");
-            $display(": %0d cycles, %0d differing (seed %0d, half %0d): %0d output steps, %0d ADPCM decodes, %0d memory reads",
-                cycles, bad, seed, half, n_out, n_itc, n_rd);
+            $display(": %0d cycles, %0d differing (%0d in the engine state; seed %0d, half %0d): %0d output steps, %0d ADPCM decodes, %0d memory reads",
+                cycles, bad, nint, seed, half, n_out, n_itc, n_rd);
             $finish;
         end
         // half: the engine's ce every other clk; the stimulus changes only on ce edges

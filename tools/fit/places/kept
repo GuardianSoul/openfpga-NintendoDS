@@ -1,0 +1,6 @@
+# The finished fit whose cell places scripts/build_ds.sh takes over with seed letter o (README.md). Its folder is only read.
+folder=/home/user/Git/NDS_Pocket/build/coordinator/release-060/ws/ndsplay086-ds-s1asRZUQAYCDJHSKgg
+from=#4517 (NDSPlay086, 1asRZUQAYCDJHSKgg, +0.115 ns)
+sha256=517db1ecac4f808033dc8c51e813e35c11689b076e715c449b900abc2cd17483  apf_top.vqm
+sha256=064bacc50748239cea10d7c91095f90386e263f5f6d7bfd55d99bad9806872b3  db/apf_top.cmp.cdb
+sha256=62f5756ad343765b4528d37b5011c789e101315bbf0356ec3213fc6d5430818c  db/apf_top.cmp.hdb

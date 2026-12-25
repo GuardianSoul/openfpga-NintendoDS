@@ -23,7 +23,7 @@ def main():
         return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[19]
     save('controller.json', dict(PID=os.getpid(), starttime=start(os.getpid()), NI=10, jobs=1, threads=1))
     before = subprocess.check_output(['git', 'show', 'bef2b6e0:rtl/pocket/nds_audio_interp.sv'], cwd=ROOT)
-    helper = subprocess.check_output(['git', 'show', 'bef2b6e0:rtl/ds/nds_dsp_add.sv'], cwd=ROOT)
+    helper = subprocess.check_output(['git', 'show', 'bef2b6e0:rtl/ds/nds_dsp_add.sv', 'bef2b6e0:rtl/ds/nds_dsp_add2.sv'], cwd=ROOT)
     source = (ROOT/'rtl/pocket/nds_audio_interp.sv').read_bytes()
     fixture = ROOT/'sim/pocket_ds/tb_audio_interp_equiv.sv'
     (args.out/'before.sv').write_bytes(before.replace(b'module nds_audio_interp (', b'module nds_audio_interp_before (').replace(b'nds_dsp_add #(', b'nds_dsp_add_before #('))

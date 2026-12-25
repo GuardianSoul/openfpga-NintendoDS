@@ -10,9 +10,24 @@
 // Ports as arm_cpu's ARM7 side: a request is answered (data, ok) at the next clock edge; ok = 0 asks for it again.
 // Halt: an accepted store of 0x80 to HALTCNT (0x04000301) stops it until wake or fiq.
 module arm7_ds import arm_pkg::*; #(
+  parameter bit MULH = 1'b0,     // 1: a long multiply's product is added up in halves, the low word's in ES_LO, the high word's in ES_LAST (one 32-bit adder
+                                 // and one product word into E's adder); 0: all 64 bits at once. Same clocks, same results
   parameter bit RHW = 1'b0,      // 1: the Thumb halfword comes selected from the port (i_rhw by i_hs = pc_f[1], as the ARM9's m_i_rhw): the
                                  // select leaves the fetch RAM -> decode path (#3674: -0.784 ns through it); 0: selected here from i_rdata
-  parameter bit SP_M10K = 1'b1   // 1: the SPSRs in an M10K, read a clock late (docs/rc8-packing.md row 13; every SPSR user starts clocks after a mode change or SPSR write); 0: in an MLAB, read without a clock (rel15 RAM chain: the M10K goes to the 3D early depth; the same cycles)
+  // TMX: timing only, the same results on the same clocks (docs/results/tsp-cpu-20261223). The register write's four sources meet
+  // in one mux behind the adder, and an interrupt taken holds the fetch address (its entry adds the rest to LR) instead of
+  // stepping it back, so irq is not in front of the fetch adder
+  parameter bit TMX = 1'b0,
+  // Two exact area cuts (docs/results/room-a7alf-20261224, both need TMX): the same results on the same clocks
+  // LOGA: AND, ORR, EOR, BIC, MOV and MVN are formed in the adder's own cells: each bit adds one function of a and b to nothing, so the
+  // carries stay 0. The logic beside the adder goes, and the result's mux has one input less
+  parameter bit LOGA = 1'b0,
+  // LAR: a load's word goes to its register as it came. In E's last cycle, which had nothing to do, the main rotator turns it, cuts it to
+  // its size and writes it again; nothing can read the register in between. The loads' own aligner goes. One difference outside: in the last
+  // cycle of a load into r15 that is no aligned word (UNPREDICTABLE), the fetch, which nobody uses, asks for the next code word once more
+  // and not for the target: never an address made of the word as it came, which could be a register that a read changes
+  parameter bit LAR = 1'b0,
+  parameter bit SP_M10K = 1'b0   // 0: the SPSRs in an MLAB, read without a clock (the M10K goes to the 3D top line buffer as one RAM, gpu3d_raster LB1 1: docs/results/ndsplay059-room; before, rel15's RAM chain gave it to the 3D early depth); 1: in an M10K, read a clock late (docs/rc8-packing.md row 13; every SPSR user starts clocks after a mode change or SPSR write). The same cycles either way
 ) (
   input  logic        clk,
   input  logic        rst,
@@ -43,6 +58,7 @@ module arm7_ds import arm_pkg::*; #(
   output logic [31:0] dbg_cpsr,
   output logic        dbg_halted
 );
+  localparam bit W3 = LOGA || LAR;                                 // the result's mux with three legs
   localparam logic [2:0] TK_ARM = 3'd0, TK_B = 3'd1, TK_BL1 = 3'd2, TK_BL2 = 3'd3;
   localparam logic [3:0] K_DP = 4'd0, K_MRS = 4'd1, K_MSR = 4'd2, K_MUL = 4'd3, K_MULL = 4'd4,
                          K_SWP = 4'd5, K_HW = 4'd6, K_BX = 4'd7, K_SDT = 4'd8, K_BLK = 4'd9,
@@ -113,6 +129,18 @@ module arm7_ds import arm_pkg::*; #(
   always @(posedge clk) if (RHW && !rst && i_rhw !== f_hw)
     $error("arm7_ds: i_rhw %h != selected halfword %h (pc_f[1] %b, i_rdata %h)", i_rhw, f_hw, pc_f[1], i_rdata);
 `endif
+  // RHW: an ARM instruction's low half is the port's selected halfword too. In ARM state pc_f[1] is 0 (reset, the
+  // vectors and an ARM branch target load it word aligned, the fetch adder steps it by 4), so i_rhw is i_rdata[15:0];
+  // the port's 16-bit select of the low half (its ways, the boot ROM) goes, i_rhw's select already exists
+`ifdef A7_RHWA_MUT
+  wire [31:0] a_ins = RHW ? {i_rdata[31:16], i_rdata[31:16]} : i_rdata;    // (mutant: the high half twice)
+`else
+  wire [31:0] a_ins = RHW ? {i_rdata[31:16], i_rhw} : i_rdata;
+`endif
+`ifndef SYNTHESIS
+  always @(posedge clk) if (RHW && !rst && run && !tbit && pc_f[1])
+    $error("arm7_ds: ARM state with pc_f[1] set (pc_f %h)", {pc_f, 1'b0});
+`endif
   arm_thumb u_thumb (.hw(RHW ? i_rhw : f_hw), .v5(1'b0), .arm(f_arm),
                      .kind(f_kind), .boff(f_boff), .pcalign(f_pcal));
 
@@ -121,7 +149,10 @@ module arm7_ds import arm_pkg::*; #(
     logic [3:0] k;
     k = K_UND;
     if (tk != TK_ARM) k = (tk == TK_B) ? K_TB : (tk == TK_BL1 || tk == TK_BL2) ? K_TBL : K_UND;
+    // (NV, cond 4'hF: no K_NOP class; cond_pass(4'hF) is 0, so E does nothing with it whatever its class: aa-grind)
+`ifdef A7_NV_KNOP
     else if (ins[31:28] == 4'hF) k = K_NOP;
+`endif
     else case (ins[27:25])
       3'b000: begin
         if (ins[7] && ins[4]) begin
@@ -186,19 +217,28 @@ module arm7_ds import arm_pkg::*; #(
     if ((e_mul || e_mull) && es == ES_0) r1_d = rm;
     else if (e_mul) r1_d = rd;                                  // (MUL: Rd is [19:16], the accumulator [15:12])
     else if (e_mull && es != ES_LAST) r1_d = rd;                // RdLo, then [19:16] RdHi
-    else if (e_swp && es == ES_LAST) r1_d = 4'hF;
+    else if (!LAR && e_swp && es == ES_LAST) r1_d = 4'hF;
   end
   always_ff @(posedge clk) ra1_q <= phys_reg(r1_d, mode);
   // ph 0's numbers from registers, taken with the instruction (a mode change flushes D, so it is E's mode): only the
   // choice and a block's next register are left in front of the RAM (es -> r0_n -> phys_reg -> RAM -> rotator -> sho, #1486/#1489)
-  logic [4:0]  ra_rm, ra_rs, ra_rd, ra_br;                     // ra_br: br's, taken with br (its bank: bmode at ES_MEM)
+  logic [4:0]  ra_rm, ra_x, ra_br;                             // ra_br: br's, taken with br (its bank: bmode at ES_MEM)
+  // ra_x: Rs (a register shift, MUL, MULL: rs_q) or a store's data Rd (SDT / halfword: rd_q), never both in one uop
+  // (aa-grind 2026-12-19: one mapper for the two; SDT has bit 26, a halfword transfer bit 7 with bits 6:5 != 0, the
+  // register-shift DP and the multiplies neither)
+`ifndef SYNTHESIS
+  logic [4:0]  ra_rs, ra_rd;                                    // (the two as they were: the RSEL check)
+`endif
   // ph 0's choice among the four as a registered one-hot (rs_q: Rs, br_q: the block's next register, rd_q: a store's
   // data, none: Rm), set from the next values of E's registers at every edge (they change only at the edge ending
   // ph 1), so es no longer selects in front of the MLAB (rel15 full chips: es -> ra0 -> MLAB -> rotator -> sho,
   // #2723 -0.108, #2743 -0.487, #2757 -0.286, #2780 -0.438); the numbers stay their own registers
   logic        rs_q, br_q, rd_q;
-  wire  [4:0]  ra0 = ({5{rs_q}} & ra_rs) | ({5{br_q}} & ra_br) | ({5{rd_q}} & ra_rd) | ({5{!rs_q && !br_q && !rd_q}} & ra_rm);
-  wire  [4:0]  ra0_c = e_rs ? ra_rs : (es == ES_MEM && !is_load) ? (e_blk ? ra_br : e_mem ? ra_rd : ra_rm) : ra_rm;   // (the select as it was: checked)
+  wire  [4:0]  ra0 = ({5{rs_q || rd_q}} & ra_x) | ({5{br_q}} & ra_br) | ({5{!rs_q && !br_q && !rd_q}} & ra_rm);
+`ifndef SYNTHESIS
+  wire         ra0_l = LAR && (e_mem || e_swp) && (is_load || es == ES_LAST);   // LAR: the loaded register (read in ES_LAST; before that nobody looks)
+  wire  [4:0]  ra0_c = ra0_l ? ra0 : e_rs ? ra_rs : (es == ES_MEM && !is_load) ? (e_blk ? ra_br : e_mem ? ra_rd : ra_rm) : ra_rm;   // (the select as it was: checked)
+`endif
   wire [31:0] rq = rf[ph ? ra1_q : ra0];
 
   // ---------------------------------------------------------------- rotator (ph 0)
@@ -236,7 +276,7 @@ module arm7_ds import arm_pkg::*; #(
   end
 `ifndef SYNTHESIS
   // the decode as it was: the registered controls must match it whenever E holds a uop
-  always_ff @(posedge clk) if (!rst && e_v && {s_imm_q, s_pass_q, iv_q} !== kctl(k, ins))
+  always_ff @(posedge clk) if (!rst && e_v && (!LAR || es == ES_0) && {s_imm_q, s_pass_q, iv_q} !== kctl(k, ins))
     $error("arm7_ds KCTL: registered rotator controls %b, not %b (k %0d)", {s_imm_q, s_pass_q, iv_q}, kctl(k, ins), k);
 `endif
   wire        i_rot = e_irot;                                    // the rotated immediate ((k == K_DP || k == K_MSR) && ins[25])
@@ -244,6 +284,13 @@ module arm7_ds import arm_pkg::*; #(
   wire [1:0]  sht = s_pass ? 2'b00 : i_rot ? 2'b11 : ins[6:5];
   wire [7:0]  shn = s_pass ? 8'd0 : i_rot ? {3'b000, ins[11:8], 1'b0} : e_sr ? opc[7:0] : {3'b000, ins[11:7]};
   wire        shr = s_pass || i_rot || e_sr;                     // not the immediate-shift encodings' #0 = #32, RRX
+  // LAR: a load's last cycle, set while its word comes: the rotation in bytes, the bytes above the lowest that stay, and
+  // the sign that fills the others (from the word as it comes: off the way from the register file to sho)
+  logic        ldl;                                              // the last cycle of a load of one register, or of a SWP
+  logic [1:0]  rla;
+  logic [3:1]  kb;
+  logic        lsn;
+  wire  [3:0]  kb0 = {kb, 1'b1};                                 // (the lowest byte always stays)
   logic [31:0] sho_u;
   logic        shc_u;
   always_comb begin
@@ -256,6 +303,7 @@ module arm7_ds import arm_pkg::*; #(
     big  = (shn >= 8'd32) || (!shr && zero && (sht == 2'b01 || sht == 2'b10));   // #0 = #32
     rrx  = sht == 2'b11 && !shr && zero;                                         // RRX: ROR 1, the carry in at the top
     rot  = rrx ? 5'd1 : (sht == 2'b00) ? 5'd0 - shn[4:0] : shn[4:0];
+    if (LAR) rot[4:3] = rot[4:3] | rla;                                          // (0 but in a load's last cycle, which shifts by 0)
     rv   = shv;
     if (rot[4]) rv = {rv[15:0], rv[31:16]};
     if (rot[3]) rv = {rv[7:0],  rv[31:8]};
@@ -264,9 +312,10 @@ module arm7_ds import arm_pkg::*; #(
     rv_before_last = rv;
     if (rot[0]) rv = {rv[0], rv[31:1]};
     fill = (sht == 2'b10) && shv[31];
+    if (LAR) fill = fill || lsn;
     // every case but RRX is the rotation, its kept bits and the fill: ROR keeps all, a shift of 32 or more none
     for (int i = 0; i < 32; i++)
-      keep[i] = (sht == 2'b11) || (!big && ((sht == 2'b00) ? 5'(i) >= shn[4:0] : 5'(31 - i) >= shn[4:0]));
+      keep[i] = ((sht == 2'b11) || (!big && ((sht == 2'b00) ? 5'(i) >= shn[4:0] : 5'(31 - i) >= shn[4:0]))) && (!LAR || kb0[i / 8]);
     // In either direction the mask boundary within an eight-bit group
     // is -rot[2:0]. Between the sampled bits, select the next sample
     // when that boundary has been crossed. Combine this with the last
@@ -292,7 +341,13 @@ module arm7_ds import arm_pkg::*; #(
     end
     if (rrx) sho_u[31] = nzcv[1];
     shc_u = nzcv[1];
-    if (i_rot) shc_u = (ins[11:8] == 4'h0) ? nzcv[1] : sho_u[31];  // the rotated immediate: bit 31 unless the rotation is 0
+    // the rotated immediate: bit 31 unless the rotation is 0. TMX: a rotation keeps every bit, so that is the rotator's own bit 31,
+    // without the mask behind it (#4403 13as: ins -> shc, -0.092 ns)
+`ifdef A7_SHC_MUT
+    if (i_rot) shc_u = (ins[11:8] == 4'h0) ? nzcv[1] : TMX ? rv[30] : sho_u[31];   // (mutant: the bit below)
+`else
+    if (i_rot) shc_u = (ins[11:8] == 4'h0) ? nzcv[1] : TMX ? rv[31] : sho_u[31];
+`endif
     else if (sht == 2'b11) begin                                   // ROR, RRX
       if (rrx) shc_u = shv[0];
       else if (!zero) shc_u = rv[31];
@@ -303,7 +358,7 @@ module arm7_ds import arm_pkg::*; #(
     end else shc_u = (sht == 2'b00) ? rv[0] : rv[31];
   end
   // a multiply's and a block's operand, and a store's offset for its base's write, stay for E's later cycles
-  wire sho_en = es == ES_0 ? !ph || e_mul || e_mull : !ph && es == ES_LAST && (e_sr || e_swp);
+  wire sho_en = es == ES_0 ? !ph || e_mul || e_mull : !ph && es == ES_LAST && (e_sr || e_swp || (LAR && e_mem));
   always_ff @(posedge clk) if (sho_en) begin sho <= sho_u; shc <= shc_u; end
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (!rst && e_irot !== ((k == K_DP || k == K_MSR) && ins[25])) $error("arm7_ds: e_irot differs from k/ins");
@@ -314,13 +369,18 @@ module arm7_ds import arm_pkg::*; #(
   logic [32:0] s33;
   logic        inva, invb, cin, arith, a_pc, a_zero, alu_c, alu_v;
   logic [2:0]  lop;
+  logic [1:0]  fsel;                                             // LOGA: what an adder cell forms: 0 a + b, 1 a & b, 2 a | b, 3 a ^ b
+  logic [31:0] adp, adq;                                         // its two inputs
+  wire         ld1 = LAR && ldl;                                 // b alone: a load's turned word
   wire  [31:0] sum = s33[31:0];
   always_comb begin
     a_pc   = e_bimm || (es == ES_0 && rn == 4'hF && k != K_TBL);
     a_zero = k == K_MRS || k == K_BX || ((e_mul || e_mull) && !ins[21]);
+    if (LOGA) a_zero = a_zero || (k == K_DP && ins[24:23] == 2'b11 && ins[21]) || ld1;      // MOV, MVN: 0 + b
     a = a_zero ? 32'h0 : a_pc ? r15 : rq;
     if (tpcal) a[1] = 1'b0;
-    b = (e_mul || es == ES_LO) ? prod_q[31:0] : e_mull ? prod_q[63:32] : sho;
+    if (MULH) b = (e_mul || e_mull) ? prod_q[31:0] : sho;                 // (prod_q: the word this step uses)
+    else      b = (e_mul || es == ES_LO) ? prod_q[31:0] : e_mull ? prod_q[63:32] : sho;
     inva = 1'b0; invb = 1'b0; cin = 1'b0; arith = 1'b0;
     case (k)
       K_DP: case (ins[24:21])
@@ -332,11 +392,28 @@ module arm7_ds import arm_pkg::*; #(
         4'h7:       begin inva = 1'b1; cin = nzcv[1]; arith = 1'b1; end   // RSC
         default: ;
       endcase
-      K_SDT, K_HW, K_BLK: begin invb = !ins[23]; cin = !ins[23]; end
+      K_SDT, K_HW, K_BLK: begin invb = !ins[23] && !(LOGA && ld1); cin = !ins[23] && !(LOGA && ld1); end
       K_MULL: cin = es == ES_LAST && mc;
       default: ;
     endcase
-    s33 = {1'b0, a ^ {32{inva}}} + {1'b0, b ^ {32{invb}}} + {32'h0, cin};
+    // LOGA: two functions of four signals a bit, three of them the same, so both fit the adder cell's own tables
+    fsel = 2'd0;
+    if (LOGA && k == K_DP) begin
+      case (ins[24:21])
+        4'h0, 4'h8, 4'hE: fsel = 2'd1;                                   // AND TST BIC
+        4'hC: fsel = 2'd2;                                               // ORR
+        4'h1, 4'h9: fsel = 2'd3;                                         // EOR TEQ
+        default: ;
+      endcase
+      if (ins[24:22] == 3'b111) invb = 1'b1;                             // BIC MVN
+    end
+    adp = b ^ {32{invb}};
+    adq = a ^ {32{inva}};
+    if (LOGA) begin
+      adp = fsel == 2'd0 ? adp : fsel == 2'd1 ? a & adp : fsel == 2'd2 ? a | adp : a ^ adp;
+      adq = fsel == 2'd0 ? adq : 32'h0;
+    end
+    s33 = {1'b0, adq} + {1'b0, adp} + {32'h0, cin};
     alu_c = arith ? s33[32] : shc;
     alu_v = ((a[31] ^ inva) == (b[31] ^ invb)) && (sum[31] != (a[31] ^ inva));
     // the result's source as three bits, decoded once from k and the opcode: each result bit is then one 6-input
@@ -357,6 +434,7 @@ module arm7_ds import arm_pkg::*; #(
     endcase
     alu = lop[2] ? (lop[1] ? (lop[0] ? sum : ~sho) : (lop[0] ? a & ~sho : sho))
                  : (lop[1] ? (lop[0] ? a | sho : a ^ sho) : (lop[0] ? a & sho : sum));
+    if (LOGA) alu = sum;
   end
 
   // ---------------------------------------------------------------- multiplier (DSP)
@@ -364,10 +442,43 @@ module arm7_ds import arm_pkg::*; #(
   // the end of E's first cycle, prod_q a clock later, for the next cycle's ph 1
   wire         mul_s = e_mull && ins[22];
   wire signed [32:0] mul_a = {mul_s && sho[31], sho}, mul_b = {mul_s && opc[31], opc};
-  always_ff @(posedge clk) begin
-    prod_q <= 64'(mul_a * mul_b);
-    if (!ph && es == ES_0) opc <= rq;
-  end
+  generate if (MULH) begin : g_mh
+    // The operands stay from E's first cycle to its last, so each word is added up in the step that uses it, in its ph 0:
+    //   product = {hh, ll} + mid * 2^16; low word: ll + mid[15:0] * 2^16; high word: hh + mid[34:16] + the low word's carry
+    logic signed [16:0] ah, bh;
+    logic        [31:0] ll;
+    logic signed [33:0] hh, hl, lh;
+    logic signed [34:0] mid;
+    logic        [31:0] pa, pb;
+    logic        [32:0] ps;
+    logic               hi, pc;          // the high word's step; the low word's carry
+    assign ah  = mul_a[32:16];
+    assign bh  = mul_b[32:16];
+    assign ll  = mul_a[15:0] * mul_b[15:0];
+    assign hh  = ah * bh;
+    assign hl  = ah * $signed({1'b0, mul_b[15:0]});
+    assign lh  = $signed({1'b0, mul_a[15:0]}) * bh;
+    assign mid = {hl[33], hl} + {lh[33], lh};
+    assign hi  = e_mull && es == ES_LAST;
+    assign pa  = hi ? hh[31:0] : ll;
+`ifdef A7_MULS_MUT
+    assign pb  = hi ? {13'd0, mid[34:16]} : {mid[15:0], 16'd0};                  // (mutant: the high word without the sign)
+`else
+    assign pb  = hi ? {{13{mid[34]}}, mid[34:16]} : {mid[15:0], 16'd0};
+`endif
+    assign ps  = {1'b0, pa} + {1'b0, pb} + 33'(hi && pc);
+    always_ff @(posedge clk) begin
+      prod_q <= {32'd0, ps[31:0]};
+`ifdef A7_MULC_MUT
+      pc <= ps[32];                                                              // (mutant: a high word that waits a clock loses it)
+`else
+      if (!hi) pc <= ps[32];                                                     // (the last step can wait for its fetch)
+`endif
+    end
+  end else begin : g_mf
+    always_ff @(posedge clk) prod_q <= 64'(mul_a * mul_b);
+  end endgenerate
+  always_ff @(posedge clk) if (!ph && es == ES_0) opc <= rq;
   // Rs, in opc from E's first ph 0: UMULL/UMLAL end early only on zeros
   wire         m_ones = !(e_mull && !ins[22]);
   wire [2:0]   mterm = (opc[31:8] == 24'h0 || (m_ones && opc[31:8] == 24'hFFFFFF)) ? 3'd1 :
@@ -380,12 +491,16 @@ module arm7_ds import arm_pkg::*; #(
   logic [1:0]  msz;
   logic        msg;
   always_comb begin
-    msz = MS_W; msg = 1'b0;
-    case (k)
-      K_SDT, K_SWP: msz = ins[22] ? MS_B : MS_W;
-      K_HW: begin msz = (ins[6:5] == 2'b10) ? MS_B : MS_H; msg = ins[6]; end
-      default: ;
-    endcase
+    // from the word's bits, not k: only SDT, HW, SWP and BLK reach a data cycle (ldv, d_be, d_wdata), and for those
+    // these are case (k)'s values (BLK: W)
+    if (ins[27])                           msz = MS_W;                                   // BLK
+    else if (ins[26] || ins[6:5] == 2'b00) msz = ins[22] ? MS_B : MS_W;                  // SDT, SWP
+`ifdef A7_MSZ_MUT
+    else                                   msz = (ins[6:5] == 2'b01) ? MS_B : MS_H;      // (mutant: LDRSB as a halfword)
+`else
+    else                                   msz = (ins[6:5] == 2'b10) ? MS_B : MS_H;      // halfword transfers
+`endif
+    msg = !ins[27] && !ins[26] && ins[6];
   end
   // the one aligner: rotate by the address, then byte / halfword; ARMv4 odd
   // halfwords: LDRSH gives the signed byte, LDRH the halfword at a-1 rotated by 8
@@ -410,7 +525,18 @@ module arm7_ds import arm_pkg::*; #(
   wire e_ldst = es == ES_MEM || es == ES_SWPW;                    // a data cycle: asked in ph 0, answered in ph 1
   assign i_req  = ph == 1'b0 && run && !halted && !x && !rst;   // (rst: the port may be out of reset already, its boot ROM not loaded)
   assign i_addr = {pc_f[31:2], 2'b00};
+  // run (a DMA holds the ARM7, nds_top run = !dma_busy[1]) stops the core at a cycle's start: a cycle begun in ph 0
+  // ends in ph 1 (go_c), and no data access starts while it is low. Without both, a load or store asked in ph 0 when
+  // run fell was asked again every clock (ph held at 0) and never committed: the port answered each ask as a new
+  // access, so its store FIFO refilled with the same store forever, kept the SRAM from the fabric and the DMA never
+  // ended (the BIOS's card DMA of the secure area at a PUSH: the firmware start-up's white screen, NDSPlay061)
+`ifdef A7_RUN_MUT
+  wire        go_c    = run;                                      // (mutant: the old stop, mid-cycle)
   assign d_req  = ph == 1'b0 && e_v && e_ldst;
+`else
+  wire        go_c    = run || ph;
+  assign d_req  = ph == 1'b0 && run && e_v && e_ldst;
+`endif
   assign d_we   = es == ES_SWPW || (es == ES_MEM && !is_load && !e_swp);
   assign d_addr = e_blk ? {addr[31:2], 2'b00} : addr;
   always_comb begin
@@ -424,7 +550,7 @@ module arm7_ds import arm_pkg::*; #(
   end
 
   // ---------------------------------------------------------------- E's control (the end of ph 1)
-  wire        pe      = ph && run && !halted;                     // the phase everything commits in
+  wire        pe      = ph && go_c && !halted;                      // the phase everything commits in
   wire        e_pass  = e_v && es == ES_0 && e_ok;
   wire        e_end   = e_v && (es != ES_0 || e_ok);              // (E's last cycle) it did not fail its condition
   wire        e_long  = e_mem || e_blk || e_mul || e_mull || e_swp || e_sr;
@@ -442,6 +568,7 @@ module arm7_ds import arm_pkg::*; #(
   wire        irq_take = irq_f || (irq && !cpsr[7]);
   wire        link    = e_pass && ((k == K_B && ins[24]) || (k == K_TBL && tk0));
   wire        ld_pc_a = es == ES_MEM && d_ok && (e_ldpc || (e_blk && is_load && br == 4'hF));   // the loaded word is the target
+  wire        ld_pc_w = !LAR || e_blk || (msz == MS_W && addr[1:0] == 2'd0);     // (LAR: as it came: an aligned word)
   wire        w_t15   = es == ES_0 && (e_sr || ((e_mem || e_blk) && !is_load));    // PC + 12 to index 15
 
   // ra0's select for the next clock (rs_q / br_q / rd_q above): a step keeps the uop and leaves ES_0 (es enters ES_MEM
@@ -453,7 +580,8 @@ module arm7_ds import arm_pkg::*; #(
   always_ff @(posedge clk)
     if (rst) begin rs_q <= e_rs0; br_q <= 1'b0; rd_q <= 1'b0; end                  // es <= ES_0, the rest kept
     else if (step) begin
-      rs_q <= 1'b0; br_q <= es_mem_n && !is_load && e_blk; rd_q <= es_mem_n && !is_load && !e_blk && e_mem;
+      rs_q <= 1'b0; br_q <= es_mem_n && !is_load && e_blk;
+      rd_q <= LAR ? e_mem || (e_swp && es == ES_SWPW && d_ok) : es_mem_n && !is_load && !e_blk && e_mem;
     end else if (adv) begin
       rs_q <= dte ? e_rs0_d : e_rs0; br_q <= 1'b0; rd_q <= 1'b0;
     end
@@ -465,7 +593,11 @@ module arm7_ds import arm_pkg::*; #(
 `endif
 
   // the fetch adder: the next fetch; the instruction after E (a link, or where an interrupt or MSR continues); an interrupt's LR
-  wire        pa_back = link || exc || msr || (!e_busy && irq_take);
+  // TMX: pc_f stays where a plain interrupt found it (x_nb), and the entry adds what is left of -1 / -2 + 2 (#4394 17asR:
+  // iflag -> irq -> irq_take -> pa_back -> the fetch adder -> the register file, -0.719 ns). The other uses of the sum
+  // (a link's or an entry's LR, MSR, a store's r15) never had the interrupt's step in a value that is written
+  logic       x_nb;
+  wire        pa_back = link || exc || msr || (!TMX && !e_busy && irq_take);
   // ... and a block's next word (addr + 4; it had its own incrementer): past E's first cycle, with E busy and no
   // entry, nothing takes the fetch adder's sum (pc_f loads it only when E is not busy, the result only in E's first
   // cycle or an entry), so there it adds 2 to addr[31:1] (pa_ad: e_busy && es != ES_0 without the condition, && !x)
@@ -475,13 +607,48 @@ module arm7_ds import arm_pkg::*; #(
   wire        pa_ad   = !x && e_v && es != ES_0 && (es == ES_LAST ? e_ldpc : es != ES_REFILL);
 `endif
   wire [31:1] pas     = (pa_ad ? addr[31:1] : pc_f) +
-                        ((pa_ad || x) ? 31'd2 : pa_back ? (tbit ? 31'h7FFF_FFFF : 31'h7FFF_FFFE) : (tbit ? 31'd1 : 31'd2));
+`ifdef A7_XNB_MUT
+                        ((pa_ad || x) ? 31'd2 :                                    // (mutant: the entry adds 2 to a held address too)
+`else
+                        ((pa_ad || (x && !(TMX && x_nb))) ? 31'd2 : (TMX && x) ? {30'd0, tbit} :
+`endif
+                          pa_back ? (tbit ? 31'h7FFF_FFFF : 31'h7FFF_FFFE) : (tbit ? 31'd1 : 31'd2));
   // the result: what the register file gets and what a branch loads
   wire        w_pa    = link || exc || x || w_t15;
   wire [31:0] w_ld    = (es == ES_MEM && (is_load || e_swp)) ? ldv : alu;
-  wire [31:0] wd_d    = w_pa ? {pas, (k == K_TBL) && !x} : w_ld;
+  // TMX: one 4:1 mux: 0 the adder, 1 the logic result, 2 a load's word, 3 the fetch adder (#4394 17asR: rs_q -> the
+  // register file -> the adder -> alu -> w_ld -> wd_d -> the register file, -1.007 ns: three LUTs behind the adder)
+  logic [31:0] lgc;                                               // alu without the adder's sum (lop 1..6)
+  always_comb
+    case (lop)
+      3'd1: lgc = a & sho;
+      3'd2: lgc = a ^ sho;
+      3'd3: lgc = a | sho;
+      3'd5: lgc = a & ~sho;
+      3'd6: lgc = ~sho;
+      default: lgc = sho;
+    endcase
+  wire         ld_w   = es == ES_MEM && (is_load || e_swp);
+  (* keep = 1 *) wire [1:0] ws;
+`ifdef A7_WS_MUT
+  assign ws[1] = TMX && (w_pa || (es == ES_MEM && is_load));             // (mutant: SWP's word is the adder's sum)
+`else
+  assign ws[1] = TMX && !W3 && (w_pa || ld_w);
+`endif
+  assign ws[0] = TMX && !W3 && (w_pa || lop != 3'd0);                             // (lop is 0 outside K_DP, so in every load)
+  // LOGA, LAR: a load's word, or the adder (LOGA 0: or the logic); the same for a branch's target
+  wire [31:0] w3      = ld_w ? (LAR ? d_rdata : ldv) : (!LOGA && (lop != 3'd0 || ld1)) ? lgc : sum;
+  wire [31:0] wd_x    = W3 ? (w_pa ? {pas, (k == K_TBL) && !x} : w3) :
+                        ws[1] ? (ws[0] ? {pas, (k == K_TBL) && !x} : ldv) : (ws[0] ? lgc : sum);
+  wire [31:0] wd_d    = TMX ? wd_x : w_pa ? {pas, (k == K_TBL) && !x} : w_ld;
+`ifndef SYNTHESIS
+  initial if (W3 && !TMX) $error("arm7_ds: LOGA and LAR need TMX");
+  always_ff @(posedge clk) if (TMX && !W3 && !rst && e_v && wd_x !== (w_pa ? {pas, (k == K_TBL) && !x} : w_ld))
+    $error("arm7_ds: result %h, the three muxes' %h (k %0d es %0d)", wd_x, w_pa ? {pas, (k == K_TBL) && !x} : w_ld, k, es);
+`endif
   wire        new_t   = (ld_pc_a ? (e_blk && ins[22] && has_spsr) : psr_rt) ? spsr_m[5] : (k == K_BX) ? sho[0] : tbit;
-  wire [31:0] tgt     = new_t ? {w_ld[31:1], 1'b0} : {w_ld[31:2], 2'b00};
+  wire [31:0] w_t     = W3 ? w3 : w_ld;
+  wire [31:0] tgt     = new_t ? {w_t[31:1], 1'b0} : {w_t[31:2], 2'b00};
   wire [4:0]  w_exc   = x ? (x_f ? M_FIQ : M_IRQ) : (k == K_SWI) ? M_SVC : M_UND;
 
   // the register file's one write, at the end of ph 1
@@ -501,18 +668,19 @@ module arm7_ds import arm_pkg::*; #(
       ES_MEM: if (d_ok) begin
         if (e_blk) rf_we = is_load ? br != 4'hF : first && ins[21];   // ARMv4 STM: the base after the first store
         else if (e_swp) rf_we = 1'b1;
-        else rf_we = is_load ? rd != 4'hF : ins[21] || !ins[24];      // a store's base after its data
+        else rf_we = is_load ? LAR || rd != 4'hF : ins[21] || !ins[24];      // a store's base after its data (LAR: r15's word waits in index 15)
       end
       ES_LO: rf_we = 1'b1;
-      ES_LAST: if (e_mul || e_mull || e_swp) rf_we = i_ok; else if (e_sr) rf_we = alu_wr && rd != 4'hF && i_ok;
+      ES_LAST: if (e_mul || e_mull || e_swp || (LAR && e_mem && is_load && rd != 4'hF)) rf_we = i_ok;
+               else if (e_sr) rf_we = alu_wr && rd != 4'hF && i_ok;
       default: ;
     endcase
     wn = rd;
-    if (x) wn = 4'd14;
-    else case (es)
+    // (an exception's entry and ES_0 of SWI / UND: rf_wa takes its bank's r14 as a constant, not wn)
+    case (es)
       ES_0: case (k)
         K_DP:  if (e_sr) wn = 4'hF;
-        K_B, K_TBL, K_SWI, K_UND: wn = 4'd14;
+        K_B, K_TBL: wn = 4'd14;
         K_SDT, K_HW, K_BLK: wn = is_load ? rn : 4'hF;         // (a store's r15 goes to index 15)
         default: ;
       endcase
@@ -524,7 +692,14 @@ module arm7_ds import arm_pkg::*; #(
   // its number is known in ph 0: only the enable waits for ph 1's condition and answers
   logic [4:0] rf_wa;
   always_ff @(posedge clk) begin
-    rf_wa <= phys_reg(wn, (x || (es == ES_0 && (k == K_SWI || k == K_UND))) ? w_exc : bmode);
+    // an exception's LR (wn 14 then): r14 of FIQ / IRQ / SVC / UND (aa-grind 2026-12-19: constants, not phys_reg of w_exc)
+    if (x || (es == ES_0 && (k == K_SWI || k == K_UND)))
+`ifdef A7_EXW_MUT
+      rf_wa <= x ? (x_f ? 5'd22 : 5'd24) : (k == K_SWI) ? 5'd30 : 5'd30;   // (mutant: SWI's LR in the UND bank)
+`else
+      rf_wa <= x ? (x_f ? 5'd22 : 5'd24) : (k == K_SWI) ? 5'd26 : 5'd30;
+`endif
+    else rf_wa <= phys_reg(wn, bmode);
     if (rf_we) rf[rf_wa] <= wd_d;
     rf_wd <= wd_d;
   end
@@ -545,8 +720,17 @@ module arm7_ds import arm_pkg::*; #(
     if (z_lo) zq <= rf_wd == 32'h0;
     if (rst) begin
       ph <= 1'b0; d_v <= 1'b0; e_v <= 1'b0; es <= ES_0; x <= 1'b0; zq <= 1'b1;
-    end else if (run && !halted) begin
+    end else if (go_c && !halted) begin
       ph <= ~ph;
+      if (LAR && step) begin
+        s_imm_q <= 1'b0; if (!e_sr) s_pass_q <= 1'b1;             // past E's first cycle the rotator gets a register's word, unshifted
+        if (es == ES_MEM && (e_mem || e_swp)) begin
+          ldl <= is_load || e_swp; rla <= addr[1:0]; lsn <= msg && d_rdata[{addr[1], addr[0] || msz == MS_H, 3'b111}];
+          // ARMv4's odd halfword: LDRSH gives the signed byte, LDRH the halfword before it turned by a byte (bytes 0 and 3)
+          kb <= {msz == MS_W || (msz == MS_H && addr[0] && !msg), msz == MS_W, msz == MS_W || (msz == MS_H && !addr[0])};
+        end
+      end
+      if (LAR && adv) begin ldl <= 1'b0; rla <= 2'd0; lsn <= 1'b0; kb <= 3'b111; end
       if (x && ph) begin
         // the entry: LR = the next instruction + 4
         x <= 1'b0;
@@ -591,6 +775,7 @@ module arm7_ds import arm_pkg::*; #(
         end else if (irq_take) begin
           // E is done; the entry next cycle, from where the program continues (pc_f: below)
           x_f <= irq_f;
+          x_nb <= d_v && !brt && !msr;                            // (a branch: tgt is there; MSR steps back itself; D empty: at the next one already)
           x <= 1'b1; d_v <= 1'b0; e_v <= 1'b0;
         end else if (brt) begin
           d_v <= 1'b0; e_v <= 1'b0;
@@ -605,9 +790,18 @@ module arm7_ds import arm_pkg::*; #(
           e_irot <= (dk == K_DP || dk == K_MSR) && d_ins[25];
           e_rs0 <= dk == K_MUL || dk == K_MULL || (dk == K_DP && !d_ins[25] && d_ins[4]);
           b_usr <= dk == K_BLK && d_ins[22] && !(d_ins[20] && d_ins[15]);
-          ra_rm <= phys_reg(d_ins[3:0], mode); ra_rs <= phys_reg(d_ins[11:8], mode); ra_rd <= phys_reg(d_ins[15:12], mode);
+          ra_rm <= phys_reg(d_ins[3:0], mode);
+`ifdef A7_RAX_MUT
+          ra_x <= phys_reg(d_ins[26] ? d_ins[15:12] : d_ins[11:8], mode);   // (mutant: a halfword store's data from Rs)
+`else
+          ra_x <= phys_reg(((d_ins[26] || (d_ins[7] && (d_ins[6] || d_ins[5]))) ? d_ins[15:12] : d_ins[11:8]) |
+                           {4{LAR && !d_ins[26] && d_ins[24] && d_ins[7] && d_ins[6:5] == 2'b00}}, mode);   // (LAR: a SWP's word is in index 15)
+`endif
+`ifndef SYNTHESIS
+          ra_rs <= phys_reg(d_ins[11:8], mode); ra_rd <= phys_reg(d_ins[15:12], mode);
+`endif
           d_v <= 1'b1;
-          d_ins <= !tbit ? i_rdata : f_kind != TK_ARM ? {f_arm[31:28], 6'h0, f_boff[22:1]} : f_arm;
+          d_ins <= !tbit ? a_ins : f_kind != TK_ARM ? {f_arm[31:28], 6'h0, f_boff[22:1]} : f_arm;
           d_tk <= tbit ? f_kind : TK_ARM;
           d_pcal <= tbit && f_pcal;
         end
@@ -625,7 +819,8 @@ module arm7_ds import arm_pkg::*; #(
 `else
   wire       pc_tgt = e_busy || brt;
 `endif
-  wire       pc_en  = rst || (run && !halted && ((x && ph) || (step && ld_pc_a) || (adv && (exc || !irq_take || brt || d_v))));
+  // (LAR: an LDR into r15 sets pc_f in its last cycle to the turned word, and before that to the word as it came only if that is the same)
+  wire       pc_en  = rst || (go_c && !halted && ((x && ph) || (step && ((ld_pc_a && ld_pc_w) || (LAR && es == ES_LAST))) || (adv && (exc || !irq_take || brt || (d_v && (!TMX || msr))))));
   wire [3:0] pc_vlo = x ? (x_f ? 4'hE : 4'hC) : (k == K_SWI) ? 4'h4 : 4'h2;
   always_ff @(posedge clk)
     if (pc_en) pc_f <= rst ? reset_pc[31:1] : pc_vec ? {hivecs ? 16'hFFFF : 16'h0, 11'h0, pc_vlo} : pc_tgt ? tgt[31:1] : pas;
@@ -639,13 +834,17 @@ module arm7_ds import arm_pkg::*; #(
 `else
   wire ad_a   = e_blk ? ins[23] : (e_swp || !ins[24]);
 `endif
+`ifdef A7_HOLD_MUT
+  wire ad_en  = !rst && step && (es == ES_0 ? (e_mem || e_swp || e_blk) : (es == ES_BLK0 || (es == ES_MEM && e_blk)));   // (mutant: a refused block load's address steps)
+`else
   wire ad_en  = !rst && step && (es == ES_0 ? (e_mem || e_swp || e_blk) : (es == ES_BLK0 || (es == ES_MEM && d_ok && e_blk)));
+`endif
   always_ff @(posedge clk) if (ad_en) addr <= ad_inc ? {pas, addr[0]} : ad_a ? a : sum;   // (ad_en && ad_inc: pa_ad)
 
   // cpsr, as the block above had it: each field takes one of reset, the SPSR (a restore), an entry's or SWI/UND's
   // values, or its computed source (the ALU's flags, z_d, an MSR's or BX's sho), by shared selects, with an enable
   // per field (z_en: Z a clock after its result, below any other write of that clock)
-  wire       cs_go  = !rst && run && !halted;
+  wire       cs_go  = !rst && go_c && !halted;
   wire       cs_e   = cs_go && adv && e_end;                                     // E's last cycle (adv: not x)
   wire       cs_x   = cs_go && x && ph;                                          // an interrupt's entry
   wire       cs_xe  = cs_x || (cs_e && exc);                                     // or SWI/UND's
@@ -697,7 +896,7 @@ module arm7_ds import arm_pkg::*; #(
   // halt: a store of 0x80 to HALTCNT, accepted (d_ok) the cycle after
   logic haltst;
   always_ff @(posedge clk) begin
-    haltst <= d_req && d_we && d_addr[31:2] == 30'h010000C0 && d_be[1] && d_wdata[15:8] == 8'h80;
+    haltst <= d_req && d_we && d_addr[31:2] == 30'h010000C0 && d_be[1] && d_wdata[15] && d_wdata[13:8] == 6'd0;   // 0x80 halt, 0xC0 sleep: the same wait here (the lid)
     if (rst) halted <= 1'b0;
     else if (haltst && d_ok) halted <= 1'b1;
     else if (wake || fiq) halted <= 1'b0;
@@ -713,7 +912,7 @@ module arm7_ds import arm_pkg::*; #(
     dbg_wa <= rf_wa;
     dbg_wd <= wd_d;
     if (adv) pc_e <= r15 - (tbit ? 32'd2 : 32'd4);
-    dpc_q <= (x && ph) ? r15 : pc_e;
+    dpc_q <= (x && ph) ? (TMX && x_nb ? r15 - (tbit ? 32'd2 : 32'd4) : r15) : pc_e;
   end
   assign dbg_pc = dpc_q;
 `else

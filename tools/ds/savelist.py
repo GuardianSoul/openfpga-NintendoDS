@@ -11,8 +11,10 @@ melonDS src/ROMList.cpp, GPL-3.0-or-later, the melonDS team).
                                          below gives every listed code its type
 
 Types are melonDS SaveMemType 0-7; NAND (8-10) and unknown (0xFF) count as
-not listed, as in the plugin (rom.rs save_type_word), and so does EEPROM
-8 KiB (2): the boot program's default after the .sav size.
+not listed, as in the plugin (rom.rs save_type_word). EEPROM 8 KiB (2) is a
+clear bit of a letter's row, or an exception where the letter has none: a
+listed game's chip, whatever the size of its .sav (flash carts pad it). So an
+unlisted game under a listed letter gets EEPROM 8 KiB too.
 
 Layout (savelist, word aligned; boot9.s reads it):
   +0   word  NX, the exceptions
@@ -20,8 +22,7 @@ Layout (savelist, word aligned; boot9.s reads it):
   +8   8 bytes: the type of each code: [0..2] the common types, [4..7] the rare
   +16  16 bytes: the first letters (NL of them)
   +32  NX words: whole game codes whose type differs from their three-letter
-       prefix's; bit 7 of bytes 1-3 holds the type (bits 0-2), type 2 meaning
-       not listed
+       prefix's; bit 7 of bytes 1-3 holds the type (bits 0-2)
   then the bitmap: bit L*1296 + c1*36 + c2 (LSB first) set for each
        three-letter prefix with a type other than 2 (c: '0'-'9' 0-9, 'A'-'Z'
        10-35; L the letter's position)
@@ -51,6 +52,12 @@ def entries():
     return {c.to_bytes(4, 'little').decode('latin1'): (t if t <= 7 else 2) for c, t in e}
 
 
+def listed8k():
+    """the list's own EEPROM 8 KiB codes (NAND and unknown ones not among them)"""
+    return {int(a, 16).to_bytes(4, 'little').decode('latin1')
+            for a, b in re.findall(r'\((0x[0-9A-F]+), (\d+)\)', SRC.read_text()) if b == '2'}
+
+
 def build():
     ent = entries()
     pre = defaultdict(dict)
@@ -65,8 +72,10 @@ def build():
     for l in {p[0] for p in fits}:
         if 4 * sum(1 for k, t in ent.items() if k[0] == l and t != 2) < 162:
             fits -= {p for p in fits if p[0] == l}
-    exc = sorted(k for k, t in ent.items() if t != (pick[k[:3]] if k[:3] in fits else 2))
     letters = sorted({p[0] for p in fits})
+    # (a listed EEPROM 8 KiB code whose letter has no row: named too, or the boot program takes it for unlisted)
+    e8 = listed8k()
+    exc = sorted(k for k, t in ent.items() if t != (pick[k[:3]] if k[:3] in fits else 2) or (k in e8 and k[0] not in letters))
     assert len(letters) <= 16
     freq = sorted(Counter(pick[p] for p in fits).items(), key=lambda x: (-x[1], x[0]))   # (no hash order)
     common = [t for t, _ in freq[:3]]
@@ -109,7 +118,7 @@ def decode(blob, code):
         x = w(32 + 4 * i)
         if x & 0x7F7F7F7F == c:
             t = (x >> 15 & 1) | (x >> 22 & 2) | (x >> 29 & 4)
-            return None if t == 2 else t
+            return t
     letters = blob[16:16 + nl].decode()
     if code[0] not in letters or ci(code[1]) is None or ci(code[2]) is None:
         return None
@@ -121,7 +130,7 @@ def decode(blob, code):
         if bit(bm * 8 + i):
             tp += 4 if (blob[tp >> 3] >> (tp & 7)) & 3 == 3 else 2
     if not bit(bm * 8 + idx):
-        return None
+        return 2
     k = (blob[tp >> 3] >> (tp & 7)) & 3
     if k == 3:
         tp += 2
@@ -143,7 +152,8 @@ def text(blob):
 
 def main():
     ent, blob = build()
-    bad = [k for k, t in ent.items() if decode(blob, k) != (None if t == 2 else t)]
+    e8 = listed8k()
+    bad = [k for k, t in ent.items() if decode(blob, k) != t and (t != 2 or k in e8)]
     if bad:
         sys.exit(f'decoder disagrees on {len(bad)} codes: {bad[:10]}')
     if '--check' in sys.argv:

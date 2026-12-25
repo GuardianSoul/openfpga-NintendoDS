@@ -28,8 +28,21 @@
 // sector's last word, as the chips' aligned erases (melonDS: 256 bytes or 64 KiB
 // from any address). ROMCTRL reads back only bits 31 and 23, and the data port
 // shows a word only while bit 23 says so (docs/ds-rules.md).
+//
+// KEY1 (the firmware start-up, Core Setting "Skip Firmware" Off, docs/results/fw-boot-20261219): with KEY1 built and `key1` set (BOOTCTL bit 8,
+// the boot program's firmware boot) the card starts as a real one does, before its KEY2 data mode: every command
+// until then is the shell's SERV's to answer (sw/scpu/cache.c card(), after melonDS NDSCart CartCommon: 9F, 00, 90,
+// 3C, then the KEY1-encrypted 1, 2, 4, A, which SERV decrypts with Blowfish). The transfer waits (R_ASK) with k1_q
+// set until SERV's answer (k1_we with k1_d[15:12] = 1): k1_d[31:30] the kind (0 ROM data, 1 chip ID, 2 zeros,
+// 3 FFh), [29:16] the ROM address's bits 15:2 (no 0x8000 redirect), [11] data mode from now on (KEY1's A). SERV
+// reads the command's eight bytes, bus order, one at a time (k1_sel, k1_byte). Off (key1 clear, or KEY1 0), the
+// card is as before.
 module nds_cart #(
-    parameter bit QFE = 1'b0        // the ROM line q in M10K, read on the falling edge (core_top_ds RAM_MOVE 2)
+    parameter bit QFE = 1'b0,       // the ROM line q in M10K, read on the falling edge (core_top_ds RAM_MOVE 2)
+    parameter bit KEY1 = 1'b0,      // the KEY1 card start through SERV (above)
+    // 1: the DS restarts without the core being loaded again (core_top_ds PWR_RESTART): the save memory was filled at the
+    // first start and holds what the game saved since, so a later start's save type fills nothing
+    parameter bit WARM = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -41,6 +54,14 @@ module nds_cart #(
     input  logic [2:0]  save_type,      // melonDS SaveMemType (0 none)
     input  logic [20:0] sv_loaded,      // bytes of the save file the shell loaded (static; docs/saves.md)
     input  logic [31:0] rom_size,
+    // KEY1 (above)
+    input  logic        key1,           // BOOTCTL bit 8: the firmware boot
+    output logic        k1_q,           // a command waits for SERV's answer
+    output wire         k1_wt,          // the card is still in its KEY1 start-up (no data mode yet): nds_ss takes no load
+    input  logic [2:0]  k1_sel,         // SERV: the command's byte k1_sel (0 first on the bus) ...
+    output logic [7:0]  k1_byte,        // ... is this
+    input  logic        k1_we,          // SERV's answer (the DS clock's firmware port, nds_rtc_fw's write 13)
+    input  logic [31:0] k1_d,
     // I/O
     input  logic        io_req,
     input  logic        io_cpu,
@@ -70,11 +91,22 @@ module nds_cart #(
     logic [7:0]  spidata;
     logic        ro_start;          // ROMCTRL bit 31 (bit 23, ro_drq: below)
     logic [39:8] cmd;               // bytes 1-4 (the address); byte 0 (the command) only as its kind:
+    // KEY1: the bytes the data mode never needs, byte 0 and bytes 5-7, and the card's data mode (KEY1's A seen)
+    logic [7:0]  k1_c0;
+    logic [23:0] k1_c57;
+    logic        k1_kd;
+`ifdef CART_K1_MUT
+    wire         k1_on = KEY1 && !k1_kd;              // (mutant: asks whatever the boot program set)
+`else
+    wire         k1_on = KEY1 && key1 && !k1_kd;
+`endif
+    wire         k1_ans = KEY1 && k1_we && k1_d[15:12] == 4'b0001;
+    assign       k1_wt = k1_on;
     logic [1:0]  cmd_k;             // ROMCTRL's transfer kind from byte 0: B7 0, B8 1, any other 2 (taken at the write)
     // the last byte's 4 KiB page (bits 28:12 of rom_size - 1; the low bits are not used): the static size's page less
     // the borrow, in a DSP block (nds_dsp_add; D1: blocks freed in gpu2d_bg)
     logic [17:0] rl_s;
-    nds_dsp_add #(.W(17)) u_rl (.clk, .a(rom_size[28:12]), .b(rom_size[11:0] == 12'd0 ? 17'h1FFFF : 17'd0), .s(rl_s));
+    // (u_rlsa below, with the save address: one DSP block, nds_dsp_add2)
     wire  [28:12] rom_l = rl_s[16:0];
 
     // chip ID as melonDS, from the card's size (the next power of two of the file, m = 2^k - 1; only its bits from
@@ -169,7 +201,9 @@ module nds_cart #(
     logic [7:0]  so_d;
     // the save address plus one: its low 18 bits in a DSP block (nds_dsp_add), the top two take the carry
     logic [18:0] sa_s;
-    nds_dsp_add #(.W(18)) u_sa1 (.clk, .a(sp_a[17:0]), .b(18'd1), .s(sa_s));
+    // (u_rlsa below, with the last page: one DSP block, nds_dsp_add2; not with the page compare, which takes rom_l:
+    // the block's inputs reach both outputs, so that pairing is a loop to timing analysis, #d55fba0a5's hang. The page
+    // compare (u_rper) takes the size, not rom_l: rom_l now feeds the chip ID alone)
 `ifdef CART_SA_MUT
     wire  [19:0] sp_a1 = {sp_a[19:18], sa_s[17:0]};                       // (mutant: the carry dropped)
 `else
@@ -177,7 +211,12 @@ module nds_cart #(
 `endif
     logic [17:0] er_a;              // erase: next word
     logic [18:0] er_a1;             // (an adder in a DSP block, nds_dsp_add: the chip is short of LABs)
-    nds_dsp_add #(.W(18)) u_er1 (.clk, .a(er_a), .b(18'd1), .s(er_a1));
+    // (the low 17 bits of each in the block, bit 17 and the carry out of it here)
+    wire  [17:0] sa_l, er_l;
+    nds_dsp_add2 #(.W0(17), .W1(17)) u_rlsa (.a0(rom_size[28:12]), .b0(rom_size[11:0] == 12'd0 ? 17'h1FFFF : 17'd0), .s0(rl_s),
+        .a1(sp_a[16:0]), .b1(17'd1), .s1(sa_l));
+    assign sa_s  = {sp_a[17] && sa_l[17], sp_a[17] ^ sa_l[17], sa_l[16:0]};
+    assign er_a1 = {er_a[17] && er_l[17], er_a[17] ^ er_l[17], er_l[16:0]};
     logic [1:0]  er_k;              //        to the end of 0 nothing, 1 the page, 2 the sector, 3 the chip
     logic [2:0]  st_q;              // save type the memory was blanked for
     // save type (melonDS SaveMemType 1-7): 1 EEPROM 512 B, 2-4 EEPROM 8/64/128 KiB,
@@ -186,6 +225,7 @@ module nds_cart #(
     logic [2:0]  sv_ab;             // address bytes
     logic [19:0] sv_mask;
     wire  [17:0] sz_w = sv_mask[19:2];
+    logic        sv_full = 1'b0;                    // WARM: the save memory is filled (kept through rst; power-on 0)
     wire  [18:0] sv_lw = sv_loaded[20:2];           // loaded words (a save file is whole words)
     // the erase's last word: every bit its range covers set
     wire         er_last = &(er_a | ~(er_k == 2'd1 ? 18'h3F : er_k == 2'd2 ? 18'h3FFF : sz_w));
@@ -202,7 +242,7 @@ module nds_cart #(
         endcase
     end
     // ---- ROM transfer
-    typedef enum logic [2:0] { R_IDLE, R_FETCH, R_FILL, R_READY, R_END } r_t;
+    typedef enum logic [2:0] { R_IDLE, R_FETCH, R_FILL, R_READY, R_END, R_ASK } r_t;
     (* syn_encoding = "compact" *) r_t rs;
     // ROMCTRL bit 23 (a word is readable): every change of rs into R_READY sets it and every one out of it clears it
     // (a transfer's start clears it too, where a case below may override rs: both or neither), so it is rs == R_READY
@@ -213,7 +253,7 @@ module nds_cart #(
 `endif
     logic [28:0] raddr;             // next word's card address (DS ROMs are at most 512 MiB)
     logic [13:0] left;              // words left
-    logic [1:0]  kind;              // 0 data, 1 chip ID, 2 zeros
+    logic [1:0]  kind;              // 0 data, 1 chip ID, 2 zeros, 3 FFh (KEY1: 9F)
     // Both counters advance on the same data-port read. The unused
     // middle bit absorbs the page offset's carry before the word count.
     wire [24:0] rom_step_in = {left, 1'b0, raddr[11:2]};
@@ -234,15 +274,25 @@ module nds_cart #(
 `else
     assign rom_step = rom_step_in + ROM_STEP_ADD;
 `endif
-    // past the file's last 4 KiB page: raddr's page + ~the last page carries out exactly when raddr's page is the
-    // greater (a + (2^17 - 1 - b) >= 2^17 iff a > b), in a DSP block (nds_dsp_add, D1)
+    // past the file's last 4 KiB page L = S - b (S = rom_size[28:12], b = rom_size[11:0] == 0, mod 2^17): raddr's page
+    // A > L. The block adds A + ~S (a + (2^17 - 1 - s) >= 2^17 iff a > s), in a DSP block (nds_dsp_add, D1), from the
+    // static size itself, not from u_rlsa's rom_l: u_rlsa's other operand is sp_a, and to timing analysis sp_a reached
+    // rs, fw and io_rdata through both blocks (NDSPlay058 #4183 / #4187 / #4188: sp_a -> u_rlsa -> u_rper -> fw,
+    // -0.665 / -0.583 / -0.586 ns, ~8.5 ns in the two blocks). For b: A >= S, i.e. A + ~S >= 2^17 - 1 (the carry, or
+    // the sum all ones); S = 0 with b (a 512 MiB file, or none) has L = 2^17 - 1, which no page passes
     logic [17:0] rp_s;
+    wire         r_b = rom_size[11:0] == 12'd0;
+    wire         r_z = r_b && !rl_s[17];               // (S = 0 with b: u_rlsa's S + 2^17 - 1 does not carry; one block, as raddr's)
 `ifdef CART_D1_MUT
-    nds_dsp_add #(.W(17)) u_rp (.clk, .a(raddr[28:12]), .b(rom_l), .s(rp_s));   // (mutant: the page not inverted)
+    nds_dsp_add2 #(.W0(17), .W1(17)) u_rper (.a0(raddr[28:12]), .b0(rom_size[28:12]), .s0(rp_s), .a1(er_a[16:0]), .b1(17'd1), .s1(er_l));   // (mutant: the page not inverted)
 `else
-    nds_dsp_add #(.W(17)) u_rp (.clk, .a(raddr[28:12]), .b(~rom_l), .s(rp_s));
+    nds_dsp_add2 #(.W0(17), .W1(17)) u_rper (.a0(raddr[28:12]), .b0(~rom_size[28:12]), .s0(rp_s), .a1(er_a[16:0]), .b1(17'd1), .s1(er_l));   // (with the erase address)
 `endif
-    wire         r_past = rp_s[17];
+`ifdef CART_PAST_MUT
+    wire         r_past = !r_z && rp_s[17];                                       // (mutant: the last page itself past)
+`else
+    wire         r_past = !r_z && (rp_s[17] || (r_b && &rp_s[16:0]));
+`endif
     // the 16-byte line, written as it arrives and read ahead combinationally
     // (MLAB: one write port, one asynchronous read)
     logic [1:0]  fw;
@@ -255,6 +305,7 @@ module nds_cart #(
         irq <= 1'b0;
         if (rst) begin
             rs <= R_IDLE; ro_start <= 1'b0; spc <= 16'h8000; cmd <= 32'd0; cmd_k <= 2'd2;
+            k1_q <= 1'b0; k1_kd <= 1'b0; k1_c0 <= 8'd0;   // (byte 0 zero until a command: SERV's start-up read of SLOTS shares it)
         end else begin
             // register writes
             if (wr) case (io_reg)
@@ -279,17 +330,29 @@ module nds_cart #(
                         left <= n;
                         kind <= cmd_k;
                         rs <= n == 14'd0 ? R_END : R_FETCH;
+                        if (k1_on) begin rs <= R_ASK; k1_q <= 1'b1; end   // (SERV gives the kind and the address)
                     end
                 end
                 3'd2: begin
                     if (io_be[0]) cmd_k <= io_wdata[7:0] == 8'hB7 ? 2'd0 : io_wdata[7:0] == 8'hB8 ? 2'd1 : 2'd2;
+                    if (KEY1 && io_be[0]) k1_c0 <= io_wdata[7:0];
                     for (int b = 1; b < 4; b++) if (io_be[b]) cmd[b*8 +: 8] <= io_wdata[b*8 +: 8];
                 end
-                3'd3: if (io_be[0]) cmd[39:32] <= io_wdata[7:0];
+                3'd3: begin
+                    if (io_be[0]) cmd[39:32] <= io_wdata[7:0];
+                    if (KEY1) for (int b = 1; b < 4; b++) if (io_be[b]) k1_c57[(b-1)*8 +: 8] <= io_wdata[b*8 +: 8];
+                end
                 default: ;
             endcase
 
             case (rs)
+                R_ASK: if (k1_ans) begin
+                    kind <= k1_d[31:30];
+                    raddr <= {13'd0, k1_d[29:16], 2'b00};
+                    k1_kd <= k1_d[11];
+                    k1_q <= 1'b0;
+                    rs <= left == 14'd0 ? R_END : R_FETCH;
+                end
                 R_FETCH: begin
                     if (kind != 2'd0 || r_past) begin
                         rs <= R_READY;
@@ -353,10 +416,15 @@ module nds_cart #(
             // a new save type: the chip starts blank (all 0xFF) after the bytes of
             // the loaded save file, as melonDS (a file shorter than the chip is
             // padded with 0xFF; none at all is a blank chip)
+            if (WARM && st_q != 3'd0 && er_k == 2'd0) sv_full <= 1'b1;   // (the fill's end: no game has run yet)
             if (save_type != st_q) begin
                 st_q <= save_type;
                 if (save_type != 3'd0) begin
-                    if (|(sv_lw & ~{1'b0, sz_w})) er_k <= 2'd0;   // (sz_w is 2^k - 1)
+`ifdef CART_WARM_MUT
+                    if (|(sv_lw & ~{1'b0, sz_w})) er_k <= 2'd0;   // (mutant: every start fills)
+`else
+                    if ((|(sv_lw & ~{1'b0, sz_w})) || (WARM && sv_full)) er_k <= 2'd0;   // (sz_w is 2^k - 1)
+`endif
                     else begin er_a <= sv_lw[17:0]; er_k <= 2'd3; end
                 end
             end
@@ -462,6 +530,12 @@ module nds_cart #(
     assign sv_be    = sv_er ? 4'hF : 4'b0001 << sp_a[1:0];
     assign sv_wdata = sv_er ? 32'hFFFF_FFFF : {4{so_d}};
     assign drq     = ro_drq;
+    // KEY1: the command's bytes for SERV, in bus order
+    always_comb case (k1_sel)
+        3'd0: k1_byte = k1_c0;          3'd1: k1_byte = cmd[15:8];      3'd2: k1_byte = cmd[23:16];
+        3'd3: k1_byte = cmd[31:24];     3'd4: k1_byte = cmd[39:32];     3'd5: k1_byte = k1_c57[7:0];
+        3'd6: k1_byte = k1_c57[15:8];   default: k1_byte = k1_c57[23:16];
+    endcase
     assign cr_req  = rs == R_FETCH && kind == 2'd0 && !r_past;
     assign cr_addr = {3'd0, raddr[28:4]};
 
@@ -476,7 +550,8 @@ module nds_cart #(
             3'd0: r = {8'd0, (spicnt[15] && spicnt[13] && !spicnt[7]) ? spidata : 8'd0, spicnt};
 `endif
             3'd1: r = {ro_start, 7'd0, ro_drq, 23'd0};
-            3'd4: r = kind == 2'd0 ? (r_past ? 32'hFFFF_FFFF : q_rd) : kind == 2'd1 ? {1'b0, dsi, 13'd0, chip_id} : 32'd0;
+            3'd4: r = kind == 2'd0 ? (r_past ? 32'hFFFF_FFFF : q_rd) : kind == 2'd1 ? {1'b0, dsi, 13'd0, chip_id} :
+                      KEY1 && kind[0] ? 32'hFFFF_FFFF : 32'd0;
             default: r = 32'd0;
         endcase
         io_rdata <= r;

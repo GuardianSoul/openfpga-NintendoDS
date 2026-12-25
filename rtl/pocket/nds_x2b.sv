@@ -25,7 +25,7 @@ endmodule
 // taken); a read's words follow on s_rvalid (one clk_sys pulse each, s_rdata
 // with it). s_req must drop the cycle after s_ack (the DS core's ports do).
 // clk_bus side: c_valid held until c_ready, r_valid per word.
-module nds_x2b #(parameter integer AW = 24) (
+module nds_x2b #(parameter integer AW = 24, parameter bit HOLD = 1'b0) (   // HOLD: no new request while c_use (nds_cart_scpu QA)
     input wire clk_sys, clk_bus, reset,      // reset on clk_bus
     input wire take,
     input wire s_req, s_we, s_quad,
@@ -39,6 +39,7 @@ module nds_x2b #(parameter integer AW = 24) (
     output reg [AW-1:0] c_addr = 0,
     output reg [31:0] c_wdata = 0,
     output reg [3:0] c_be = 0,
+    input wire c_use,                        // the client still uses c_addr
     input wire c_ready, r_valid,
     input wire [31:0] r_data
 );
@@ -49,7 +50,7 @@ module nds_x2b #(parameter integer AW = 24) (
         else if (wait_b) wait_b <= 0;               // s_req drops while the ack is taken
         else if (c_valid) begin
             if (c_ready) begin c_valid <= 0; ack_b <= 1; wait_b <= 1; end
-        end else if (s_req) begin
+        end else if (s_req && !(HOLD && c_use)) begin   // (never both in a run: nds_cart asks again after the last word)
             c_valid <= 1; c_write <= s_we; c_quad <= s_quad; c_addr <= s_addr; c_wdata <= s_wdata; c_be <= s_be;
         end
     end
@@ -205,7 +206,8 @@ endmodule
 
 // The DS core's VRAM port onto an nds_x2b: single words pass through; a
 // 32-byte block read becomes two quad reads (acknowledged to the core with
-// the first; its eight words follow in order).
+// the first; its eight words follow in order), or with OCT one 8-word read
+// from the block's first word (wrapping in the block at the SDRAM port).
 module nds_vm_split #(
     parameter [23:0] BASE_W = 24'h0,
     parameter bit OCT = 0                    // the client reads 32 bytes per quad request (nds_sdram OCT)
@@ -231,7 +233,16 @@ module nds_vm_split #(
     assign s_req   = vm_req || second;
     assign s_we    = vm_we && !vm_blk;
     assign s_quad  = vm_blk;
-    assign s_addr  = BASE_W + (vm_blk ? {5'd0, vm_addr[20:5], second, 2'b00} : {5'd0, vm_addr});
+    // OCT: the one 8-word read keeps its first word (vm_addr[4:2]: nds_vram's critical word for a 3D texture block,
+    // G3D_TCWF; the SDRAM port wraps the read within the block, nds_sdram_bus WRAP). It was aligned to word 0 (and the
+    // word dropped) since the 2D engine's CWF went: the 3D cache then filed beats 0-3 as its first beat on, and every
+    // miss not at beat 0 stored its block rotated (NDSDevCOP2/2b: textures garbled, C.O.P. #3932/#3933). Every other
+    // block read (the read line, the prefetch, 2D blocks) starts at word 0
+`ifdef VM_SPLIT_CWF_MUT
+    assign s_addr  = BASE_W + (vm_blk ? {5'd0, vm_addr[20:5], second, 2'b00} : {5'd0, vm_addr});   // (mutant: the word dropped)
+`else
+    assign s_addr  = BASE_W + (vm_blk ? (OCT ? {5'd0, vm_addr[20:2]} : {5'd0, vm_addr[20:5], second, 2'b00}) : {5'd0, vm_addr});
+`endif
     assign s_wdata = vm_wdata;
     assign s_be    = vm_be;
     assign vm_ack  = s_ack && !second;
@@ -243,7 +254,7 @@ endmodule
 // an nds_x2b.
 module nds_sr_port (
     input wire clk, reset,
-    input wire sr_req,
+    input wire sr_req, sr_we,               // (a write, nds_spi FWR: taken is done)
     input wire [1:0] sr_sel,
     input wire [19:2] sr_addr,
     output wire sr_ack,
@@ -256,12 +267,16 @@ module nds_sr_port (
     reg pend = 0;
     always @(posedge clk)
         if (reset) pend <= 0;
-        else if (s_ack) pend <= 1;
+`ifdef SR_WACK_MUT
+        else if (s_ack) pend <= 1;              // (mutant: a write waits for a word, so the next request never goes out)
+`else
+        else if (s_ack) pend <= !sr_we;
+`endif
         else if (s_rvalid) pend <= 0;
     assign s_req    = sr_req && !pend;
     // BIOS9, BIOS7, firmware at SDRAM bytes 0x0800000 + sel * 1 MiB (Phase 1 layout)
     assign s_addr   = 24'h20_0000 + {4'd0, sr_sel, sr_addr};
-    assign sr_ack   = s_rvalid;
+    assign sr_ack   = s_rvalid || (s_ack && sr_we);
     assign sr_rdata = s_rdata;
 endmodule
 

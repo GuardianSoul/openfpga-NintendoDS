@@ -267,3 +267,106 @@ module sys_ram_w32r4 #(
     end
 `endif
 endmodule
+
+// 40 bits in four 10-bit lanes with their own enables: one x40 M10K with its byte enables (sound_fifo_ram's form,
+// which Quartus infers; a wider row with 10-bit lanes does not)
+module sys_ram_l10 #(
+    parameter int AW = 3
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [3:0]    be,
+    input  logic [AW-1:0] waddr,
+    input  logic [39:0]   wdata,
+    input  logic [AW-1:0] raddr,
+    output logic [39:0]   rdata
+);
+    (* ramstyle = "M10K" *) logic [3:0][9:0] mem [0:(1<<AW)-1];
+    initial for (int i = 0; i < (1<<AW); i++) mem[i] = '0;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            if (be[0]) mem[waddr][0] <= wdata[9:0];
+            if (be[1]) mem[waddr][1] <= wdata[19:10];
+            if (be[2]) mem[waddr][2] <= wdata[29:20];
+            if (be[3]) mem[waddr][3] <= wdata[39:30];
+        end
+        rdata <= mem[raddr];
+    end
+endmodule
+
+// Written WW bits wide, read WR bits wide, bits counted from word 0's bit 0 (little-endian): sys_math1's dividend (32 in, 1 out) and quotient
+// (1 in, 32 out). One M10K, no select before or after it. A read of a word written at the same edge gives the old data. Quartus gets altsyncram
+// directly, as for sys_ram_w32r4.
+`ifdef ALTERA_RESERVED_QIS
+`ifndef SYS_RAM_BEH
+`define SYS_RAM_MIX_ALT
+`endif
+`endif
+module sys_ram_mix #(
+    parameter int WW = 32, WR = 1,
+    parameter int AB = 6                    // address bits of a single bit: 1 << AB bits in all
+) (
+    input  logic                       clk,
+    input  logic                       we,
+    input  logic [AB-$clog2(WW)-1:0]   waddr,
+    input  logic [WW-1:0]              wdata,
+    input  logic [AB-$clog2(WR)-1:0]   raddr,
+    output logic [WR-1:0]              rdata
+);
+`ifdef SYS_RAM_MIX_ALT
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (WW),
+        .widthad_a                          (AB - $clog2(WW)),
+        .numwords_a                         ((1 << AB) / WW),
+        .width_b                            (WR),
+        .widthad_b                          (AB - $clog2(WR)),
+        .numwords_b                         ((1 << AB) / WR),
+        .width_byteena_a                    (1),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .clock_enable_input_a               ("BYPASS"),
+        .clock_enable_input_b               ("BYPASS"),
+        .clock_enable_output_b              ("BYPASS"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk),
+        .address_a (waddr),
+        .data_a    (wdata),
+        .wren_a    (we),
+        .address_b (raddr),
+        .q_b       (rdata)
+    );
+`else
+    logic [(1<<AB)-1:0] mem = '0;
+    always_ff @(posedge clk) begin
+        if (we) mem[AB'(waddr) * WW +: WW] <= wdata;
+        rdata <= mem[AB'(raddr) * WR +: WR];
+    end
+`endif
+endmodule
+
+// 32-bit words, four of them, with contents from the start (sys_math1's divisor halves and constants)
+module sys_ram4i #(
+    parameter logic [31:0] I0 = 32'd0, I1 = 32'd0, I2 = 32'd0, I3 = 32'd0
+) (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [1:0]  waddr,
+    input  logic [31:0] wdata,
+    input  logic [1:0]  raddr,
+    output logic [31:0] rdata
+);
+    (* ramstyle = "M10K" *) logic [31:0] mem [0:3];
+    initial begin mem[0] = I0; mem[1] = I1; mem[2] = I2; mem[3] = I3; end
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+        rdata <= mem[raddr];
+    end
+endmodule

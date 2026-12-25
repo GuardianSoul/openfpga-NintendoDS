@@ -224,10 +224,10 @@ package arm_pkg;
     k = 3'd0; c = 4'hE;                                   // TK_ARM, always
     case (hw[15:13])
       3'b101: if (hw[12] && hw[11:8] != 4'b0000 && hw[10:9] != 2'b10 && hw[11:8] != 4'b1110) begin
-                k = 3'd5; c = 4'h0;                       // TK_UND, arm 0
+                k = 3'd5;                                 // TK_UND, always (arm_thumb's arm[31:28] E)
               end
       3'b110: if (hw[12]) begin
-                if (hw[11:8] == 4'hE)      begin k = 3'd5; c = 4'h0; end   // TK_UND
+                if (hw[11:8] == 4'hE)      k = 3'd5;                       // TK_UND, always
                 else if (hw[11:8] != 4'hF) begin k = 3'd1; c = hw[11:8]; end // B<cond>
               end
       3'b111: case (hw[12:11])
@@ -293,7 +293,7 @@ package arm_pkg;
       4'd6:  cls = C_SDT;
       4'd7:  cls = C_BLK;
       4'd8:  cls = C_SWI;
-      4'd9:  begin cls = C_UND; kind = 3'd5; cond = (&hw[14:13]) ? 4'he : 4'h0; end
+      4'd9:  begin cls = C_UND; kind = 3'd5; end                 // TK_UND: always (as thumb_top)
       4'd10: begin
         cls = C_TBR;
         kind = 3'd1;

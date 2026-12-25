@@ -229,6 +229,8 @@ struct Rtl
 struct Stats
 {
     u64 lines = 0, px = 0, bad = 0, capw = 0, capbad = 0, refbad = 0, reflines = 0;
+    u64 pix = 0;                        // every line's pixels and capture writes without their clocks (two builds of other speed)
+    void pmix(u64 v) { pix = (pix ^ v) * 0x100000001B3ull; pix ^= pix >> 29; }
     u32 bg_max = 0, obj_max = 0;
     u64 bg_sum = 0, obj_sum = 0;
 };
@@ -276,8 +278,9 @@ static bool run_segment(const Segment& seg, int lat, int dcyc, int maxq, int jit
                 }
                 rtl.m->vram_wr = 1; rtl.m->w_v = 1; rtl.m->w_arm7 = 0; rtl.m->w_view = view;
                 rtl.m->w_vbl = i > 0 && s_line_of(sp) == 0; rtl.m->w_chg = 0;
+                if (c.view == -2) { rtl.m->w_v = 0; rtl.m->w_view = 0; rtl.m->w_chg = 1; }   // a VRAMCNT change: another bank's data
                 rtl.tick();
-                rtl.m->vram_wr = 0; rtl.m->w_v = 0;
+                rtl.m->vram_wr = 0; rtl.m->w_v = 0; rtl.m->w_chg = 0;
             }
         const LineState& s = sp.st;
         bool fresh = i == 0 || seg.steps[i - 1].st.line + 1 != s.line;
@@ -306,6 +309,9 @@ static bool run_segment(const Segment& seg, int lat, int dcyc, int maxq, int jit
                     s.e[1].dispcnt, s.e[1].bgcnt[0], s.e[1].bgcnt[1], s.e[1].bgcnt[2], s.e[1].bgcnt[3]);
         st.bg_max = std::max(st.bg_max, bgc); st.bg_sum += bgc;
         if (s.line < 191) { st.obj_max = std::max(st.obj_max, objc); st.obj_sum += objc; }
+        for (int e = 0; e < 2; e++)
+            for (int x = 0; x < 256; x++) st.pmix(rtl.got[e][x] ? rtl.px[e][x] : ~0ull);
+        for (auto& c : rtl.cap) st.pmix((u64)c.addr << 16 | c.data);
         u32 nbad = 0;
         for (int e = 0; e < 2; e++)
             for (int x = 0; x < 256; x++)
@@ -356,7 +362,7 @@ static bool run_segment(const Segment& seg, int lat, int dcyc, int maxq, int jit
            st.bg_max, (unsigned long long)(st.lines ? st.bg_sum / st.lines : 0), st.obj_max,
            (unsigned long long)(st.lines ? st.obj_sum / st.lines : 0), (unsigned long long)rtl.fills,
            (unsigned long long)rtl.bg_stall, (unsigned long long)rtl.obj_stall);
-    printf("  out %016llx", (unsigned long long)rtl.ohash);
+    printf("  out %016llx  pix %016llx", (unsigned long long)rtl.ohash, (unsigned long long)st.pix);
     if (st.reflines) printf("  vs melonDS run: %llu/%llu px differ", (unsigned long long)st.refbad, (unsigned long long)st.reflines * 512);
     if (firstbad >= 0) printf("  first bad line %d", firstbad);
     printf("\n");

@@ -21,7 +21,7 @@ module tb_bport_stab;
     nds_bport_share x_share (.clk(clk_bus), .reset, .a_valid, .a_write, .a_quad, .a_addr, .a_wdata, .a_be,
         .a_ready, .a_rvalid, .b_valid, .b_addr, .b_ready, .b_rvalid,
         .c_valid(sh_valid), .c_write(sh_write), .c_quad(sh_quad), .c_addr(sh_addr), .c_wdata(sh_wdata), .c_be(sh_be),
-        .c_ready(sh_ready), .r_valid(sh_rvalid));
+        .c_ready(sh_ready), .r_valid(sh_rvalid), .b_own());
     wire m_valid, m_we;
     wire [23:0] m_addr;
     wire [3:0] m_n, m_be;

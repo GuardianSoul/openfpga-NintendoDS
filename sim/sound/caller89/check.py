@@ -8,7 +8,7 @@ subprocess.run([sys.executable,'sim/sound/pipeline76/prepare.py',str(out)],cwd=r
 subprocess.run([sys.executable,'sim/sound/caller89/prepare.py',str(out/'generated')],cwd=root,check=True)
 v='build/tools/oss-cad-suite/bin/verilator';snap=root/'sim/sound/caller89/inputs'
 old=[out/'old'/('old_'+n) for n in ['sound_ram.sv','sound_event_timers.sv','sound.sv','sound_job_pipe.sv','sound_pipe_group.sv']]
-common=[root/'rtl/ds/nds_dsp_add.sv']+[root/'rtl/sound'/n for n in ['sound_ram.sv','sound_event_timers.sv','sound_job_pipe.sv','sound_pipe_group.sv','sound.sv','sound_compact_engine.sv','sound_compact_scalar.sv','sound_compact_lane.sv','sound_compact_fifo.sv','sound_compact_weight.sv','sound_compact_group.sv']]
+common=[root/'rtl/ds/nds_dsp_add.sv', 'rtl/ds/nds_dsp_add2.sv']+[root/'rtl/sound'/n for n in ['sound_ram.sv','sound_event_timers.sv','sound_job_pipe.sv','sound_pipe_group.sv','sound.sv','sound_compact_engine.sv','sound_compact_scalar.sv','sound_compact_lane.sv','sound_compact_fifo.sv','sound_compact_weight.sv','sound_compact_group.sv']]
 files=old+common+[snap/n for n in ['nds_ram.sv','gpu2d_ram.sv','nds_fabric.sv','nds_io.sv']]+list((out/'generated').glob('*.sv'))+[root/'sim/sound/caller89/tb_caller.sv']
 cmd=[v,'--binary','--timing','--assert','--threads','1','-j','1','-O2','-Wno-fatal','-Wno-PINMISSING','-Wno-WIDTHEXPAND','-Wno-WIDTHTRUNC','-I'+str(out/'old'),'-I'+str(root/'rtl/sound'),'--top-module','tb_caller89','--Mdir',str(out/'obj')]+[str(p) for p in files]
 (out/'command.json').write_text(json.dumps(cmd,indent=2)+'\n')

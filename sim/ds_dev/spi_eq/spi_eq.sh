@@ -10,7 +10,7 @@ git show "$ref:rtl/ds/nds_spi.sv" | sed 's/^module nds_spi\b/module nds_spi_ref/
 pass=0
 for s in $(seq 1 "$seeds"); do
     verilator --binary --timing -j 8 -O2 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL  -GSEED="$s" -GOPS="${OPS:-60000}" -GHALF="${HALF:-0}" ${DEF:+"+define+$DEF"} --top-module tb_spi_eq \
-        --Mdir "$out/obj$s" "$src" "$out/ref.sv" rtl/ds/nds_dsp_add.sv sim/ds_dev/spi_eq/tb_spi_eq.sv > "$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
+        --Mdir "$out/obj$s" "$src" "$out/ref.sv" rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv sim/ds_dev/spi_eq/tb_spi_eq.sv > "$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
     "$out/obj$s/Vtb_spi_eq" | grep -E '^(PASS|FAIL)' | tail -4 | tee "$out/run$s.log" | tail -1 | grep -q '^PASS' && pass=$((pass + 1)) || cat "$out/run$s.log"
     rm -rf "$out/obj$s"
 done

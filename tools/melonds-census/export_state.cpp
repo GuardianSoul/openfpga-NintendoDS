@@ -307,3 +307,79 @@ void ExportState(NDS* nds, const std::string& dir, int vcount, bool runtime)
     if (runtime) { ExportRuntime(*nds, dir, vcount); ExportRuntimeHistory(*nds, dir, vcount); ExportRuntimeAtomic(*nds,dir,vcount); runtimeGuard->verify(); }
     fprintf(stderr, "export-state: %s (vcount %u)\n", dir.c_str(), vcount >= 0 ? (u32)vcount : (u32)gpu.VCount);
 }
+
+// --lid-transplant 1 (census.cpp): a sleeping game moved into a fresh machine with nothing but what a program on the two
+// CPUs could have saved: ExportState's memories, register writes (through the new machine's own bus) and CPU registers.
+// skip: 1 no 3D registers, 2 no sound registers, 4 no 2D registers, 8 no timer counts (what each part is needed for)
+void TransplantSleep(NDS* o, NDS* n, const std::string& dir, u32 skip)
+{
+    ExportState(o, dir, -1, false);
+    memcpy(n->MainRAM, o->MainRAM, 0x400000); memcpy(n->SharedWRAM, o->SharedWRAM, 0x8000); memcpy(n->ARM7WRAM, o->ARM7WRAM, 0x10000);
+    memcpy(n->ARM9.ITCM, o->ARM9.ITCM, ITCMPhysicalSize); memcpy(n->ARM9.DTCM, o->ARM9.DTCM, DTCMPhysicalSize);
+    static const u32 vsz[9] = {128, 128, 128, 128, 64, 16, 16, 32, 16};
+    n->ARM9Write16(0x04000304, 0x820F);      // both 2D engines on: palette and OAM take writes
+    for (int i = 0; i < 9; i++) memcpy(n->GPU.VRAM[i], o->GPU.VRAM[i], vsz[i] << 10);
+    memcpy(n->GPU.Palette, o->GPU.Palette, 2048); memcpy(n->GPU.OAM, o->GPU.OAM, 2048);
+    n->GPU.PaletteDirty = 0xF; n->GPU.OAMDirty = 3;
+    memset(&n->GPU.VRAMDirty, 0xFF, sizeof n->GPU.VRAMDirty);
+    if (o->NDSCartSlot.GetSaveMemory()) n->NDSCartSlot.SetSaveMemory(o->NDSCartSlot.GetSaveMemory(), o->NDSCartSlot.GetSaveMemoryLength());
+    static const u32 cp15[] = {0x200, 0x201, 0x300, 0x502, 0x503, 0x600, 0x610, 0x620, 0x630, 0x640, 0x650, 0x660, 0x670, 0x910, 0x911, 0x100};
+    for (u32 id : cp15) n->ARM9.CP15Write(id, o->ARM9.CP15Read(id));
+    for (int cpu = 1; cpu >= 0; cpu--)       // the ARM9 last: it hands the cart over
+    {
+        std::ifstream f(dir + (cpu ? "/io7.txt" : "/io9.txt")); std::string op;
+        while (f >> op)
+        {
+            u32 a = 0, v = 0;
+            f >> std::hex >> a; if (op != "fifo") f >> v;
+            u32 r = a & 0xFFFF;
+            if ((skip & 1) && !cpu && ((r >= 0x330 && r < 0x3C0) || (r >= 0x440 && r < 0x600))) continue;
+            // one group of the 3D settings at a time: 32 the drawing registers (toon, edge, fog, clear), 64 the matrices and stacks,
+            // 128 lights, materials and shininess, 256 the viewport, 512 polygon and texture attributes and colour
+            if (!cpu && (((skip & 32) && r >= 0x330 && r < 0x3C0) || ((skip & 64) && r >= 0x440 && r < 0x480) || ((skip & 128) && r >= 0x4C0 && r < 0x4D4) ||
+                         ((skip & 256) && r == 0x580) || ((skip & 512) && r >= 0x480 && r < 0x4B0))) continue;
+            if ((skip & 2) && cpu && r >= 0x400 && r < 0x520) continue;
+            if ((skip & 4) && !cpu && ((r >= 8 && r < 0x60) || (r >= 0x1008 && r < 0x1060))) continue;
+            if (!cpu && r == 0x304) continue;       // POWCNT1 last: a unit that is off takes no writes, and games turn some off to sleep
+            n->CurCPU = cpu;
+            if (op == "w8") { if (cpu) n->ARM7Write8(a, v); else n->ARM9Write8(a, v); }
+            else if (op == "w16") { if (cpu) n->ARM7Write16(a, v); else n->ARM9Write16(a, v); }
+            else if (op == "w32") { if (cpu) n->ARM7Write32(a, v); else n->ARM9Write32(a, v);
+                if (!cpu && r >= 0x400 && r < 0x600) { n->GPU.GPU3D.Timestamp = 0; n->ARM9Timestamp = 1ull << 30; n->GPU.GPU3D.Run(); n->ARM9Timestamp = 0; n->GPU.GPU3D.Timestamp = 0; } }
+            else if (op == "fifo") { if (cpu) n->ARM7Write32(0x04000188, a); else n->ARM9Write32(0x04000188, a); }
+        }
+    }
+    // the timers' counts: readable (TMxCNT_L); a program starts each with its count as the reload, then writes the reload back
+    if (!(skip & 8)) for (int t = 0; t < 8; t++) if (o->Timers[t].Cnt & 0x80)
+    {
+        u32 a = 0x04000100 + 4 * (t & 3); u16 cnt = o->Timers[t].Cnt & 0xC7, now = o->Timers[t].Counter >> 10;
+        auto w = [&](u32 ad, u16 v) { if (t < 4) n->ARM9Write16(ad, v); else n->ARM7Write16(ad, v); };
+        n->CurCPU = t >> 2; w(a + 2, 0); w(a, now); w(a + 2, cnt); w(a, o->Timers[t].Reload);
+    }
+    // 16: also the last 3D picture's polygon and vertex memory, which no program can read
+    if (skip & 16)
+    {
+        GPU3D &g = o->GPU.GPU3D, &h = n->GPU.GPU3D;
+        memcpy(h.VertexRAM, g.VertexRAM, sizeof g.VertexRAM); memcpy(h.PolygonRAM, g.PolygonRAM, sizeof g.PolygonRAM);
+        for (auto& p : h.PolygonRAM) for (auto& v : p.Vertices) if (v >= g.VertexRAM && v < g.VertexRAM + std::size(g.VertexRAM)) v = h.VertexRAM + (v - g.VertexRAM);
+        h.RenderNumPolygons = g.RenderNumPolygons;
+        for (u32 i = 0; i < g.RenderNumPolygons; i++) h.RenderPolygonRAM[i] = h.PolygonRAM + (g.RenderPolygonRAM[i] - g.PolygonRAM);
+        h.RenderDispCnt = g.RenderDispCnt; h.RenderAlphaRef = g.RenderAlphaRef; h.RenderClearAttr1 = g.RenderClearAttr1; h.RenderClearAttr2 = g.RenderClearAttr2;
+        h.RenderFogColor = g.RenderFogColor; h.RenderFogOffset = g.RenderFogOffset; h.RenderFogShift = g.RenderFogShift;
+        memcpy(h.RenderEdgeTable, g.RenderEdgeTable, sizeof g.RenderEdgeTable); memcpy(h.RenderToonTable, g.RenderToonTable, sizeof g.RenderToonTable);
+        memcpy(h.RenderFogDensityTable, g.RenderFogDensityTable, sizeof g.RenderFogDensityTable);
+    }
+    n->ARM9Write16(0x04000304, o->PowerControl9);
+    // the CPUs where they stopped (a program would load these last and jump)
+    for (int c = 0; c < 2; c++)
+    {
+        ARM& x = c ? (ARM&)o->ARM7 : (ARM&)o->ARM9; ARM& y = c ? (ARM&)n->ARM7 : (ARM&)n->ARM9;
+        memcpy(y.R, x.R, sizeof x.R); y.CPSR = x.CPSR; memcpy(y.R_FIQ, x.R_FIQ, sizeof x.R_FIQ); memcpy(y.R_SVC, x.R_SVC, sizeof x.R_SVC);
+        memcpy(y.R_ABT, x.R_ABT, sizeof x.R_ABT); memcpy(y.R_IRQ, x.R_IRQ, sizeof x.R_IRQ); memcpy(y.R_UND, x.R_UND, sizeof x.R_UND);
+        bool th = x.CPSR & 0x20; y.R[15] = 0xFF000000; y.JumpTo((x.R[15] - (th ? 2 : 4)) | th); y.Halted = x.Halted;
+        n->IF[c] = o->IF[c];
+    }
+    n->KeyInput = o->KeyInput;
+    n->GPU.StartFrame();                     // the screens' clock (a powered DS's always runs)
+    n->CPUStop = CPUStop_Sleep;
+}

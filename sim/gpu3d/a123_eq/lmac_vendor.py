@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gpu3d_lmac's altera_mult_add instance under Intel's own simulation model (altera_lnsim.sv, extracted as
 openfpga-PlayStation scripts/run_mdec_idct_mac.py does), against tb_lmac.sv's reference; plus mutants of the instance that
-must fail.   sim/gpu3d/a123_eq/lmac_vendor.py OUTDIR [tb_lmac.sv | tb_lmac4.sv]"""
+must fail.   sim/gpu3d/a123_eq/lmac_vendor.py OUTDIR [tb_lmac.sv | tb_lmac4.sv | tb_lane32.sv]"""
 import re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
@@ -17,7 +17,7 @@ for m in re.finditer(r'(?m)^module\s+(\w+)\b', text):
 ram = (ROOT/'rtl/gpu3d/gpu3d_ram.sv').read_text()
 lmac = re.search(r'(?ms)^module gpu3d_lmac\b.*?^endmodule', ram)[0]
 lmac2 = re.search(r'(?ms)^module gpu3d_lmac2\b.*?^endmodule', ram)[0]
-both = lmac + '\n' + lmac2
+both = '\n'.join([lmac, lmac2] + [re.search(r'(?ms)^module %s\b.*?^endmodule' % m, ram)[0] for m in ('gpu3d_lmacu', 'gpu3d_lane32')])
 tb = sys.argv[2] if len(sys.argv) > 2 else 'tb_lmac.sv'
 cases = [('positive', both), ('sload-off', both.replace('.sload_accum(!ld)', '.sload_accum(1\'b1)')),
          ('preload', both.replace('.loadconst_value(63)', '.loadconst_value(43)')),

@@ -47,7 +47,11 @@ module tb_vram;
 `endif
     // TB_PFS=1 (with TB_PF=1): VR_PFS, the prefetch's sets by line bit 5 with the read line in an M10K (RB_M10K)
     nds_vram #(.VR_RDB(`TB_PF || `TB_HITB), .VR_CWF(`TB_PF || `TB_HITB), .VR_PF(`TB_PF), .VR_HITB(`TB_HITB), .VR_YIELD(`TB_HITB),
-               .VR_PFS(`TB_PFS), .RB_M10K(`TB_PFS)) dut (.clk, .rst, .vramcnt,
+               .VR_PFS(`TB_PFS), .RB_M10K(`TB_PFS)
+`ifdef TB_BF
+               , .VR_BF(`TB_BF)     // (blocks in flight: the external memory below takes new requests while it streams)
+`endif
+               ) dut (.clk, .rst, .vramcnt,
         .c_req, .c_cpu(1'b0), .c_dma, .c_we, .c_addr, .c_be, .c_wdata, .c_ack, .c_rdata,
         .g_req, .g_blk, .g_ack, .g_rvalid, .g_rdata,
         .cap_we(1'b0), .cap_addr(18'd0), .cap_data(16'd0), .cap_ready(),
@@ -158,6 +162,8 @@ module tb_vram;
         else if (!sv_req && $urandom % 200 == 0) sv_req <= 1;
     end
 
+    integer bw_max = 0;                     // the most block words due at once (8 a block in flight)
+    always @(posedge clk) if (int'(dut.bw_left) > bw_max) bw_max = int'(dut.bw_left);
     initial begin
         void'($urandom(seed));
         for (int i = 0; i < (1 << 19); i++) mem[i] = $urandom;
@@ -166,7 +172,7 @@ module tb_vram;
         rst = 0;
         wait (g_done == n_blocks || $time > 64'd200_000_000);
         repeat (50) @(posedge clk);
-        $display("blocks %0d, CPU accesses %0d, errors %0d, prefetches %0d", g_done, c_done, errors, n_pf);
+        $display("blocks %0d, CPU accesses %0d, errors %0d, prefetches %0d, block words due at most %0d", g_done, c_done, errors, n_pf, bw_max);
         if (g_done != n_blocks) $display("stuck: st %0d bw_left %0d g_req %b c_req %b sv_req %b q %0d left %0d exp %0d", dut.st, dut.bw_left, g_req, c_req, sv_req, q_addr.size(), cur_left, g_exp.size());
         if (errors == 0 && g_done == n_blocks) $display("TEST PASSED"); else $display("TEST FAILED");
         $finish;

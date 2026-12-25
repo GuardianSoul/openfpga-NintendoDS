@@ -5,7 +5,16 @@ module gpu3d_div4 #(
     parameter int NW = 32,
     parameter int DW = 25,
     parameter int QB = 10,
-    parameter int SPC = 2            // radix-2 steps per clock (QB a multiple of SPC)
+    parameter int SPC = 2,           // radix-2 steps per clock (QB a multiple of SPC)
+    // MQ: the quotient bits shift into the numerator register as its bits move out (one QB-bit register, not
+    // two); q is valid once done (it holds the numerator's low bits while busy)
+    parameter bit MQ = 0,
+    // DH: den holds from start until done (the caller's register): no copy of it is kept
+    parameter bit DH = 0,
+    // NH (with MQ, NW == QB): num holds from start until done too: each step brings its bit down from num by the
+    // step counter, and only the quotient's low QL bits are kept (q's bits above them read 0)
+    parameter bit NH = 0,
+    parameter int QL = QB
 ) (
     input  logic          clk,
     input  logic          rst,
@@ -17,9 +26,27 @@ module gpu3d_div4 #(
     output logic [QB-1:0] q,
     output logic [DW-1:0] r
 );
-    logic [DW-1:0] d;
-    logic [QB-1:0] n_lo;             // numerator bits still to bring down
-    logic [5:0]    cnt;
+    logic [DW-1:0] d_r;
+    wire  [DW-1:0] d = DH ? den : d_r;
+    localparam int NL = NH ? QL : QB;
+    logic [NL-1:0] n_lo;             // numerator bits still to bring down (MQ: and the quotient's so far; NH: the quotient's)
+    logic [QB-1:0] q_r;
+    // the step counter as wide as QB / SPC needs (aa-grind 2026-12-19: was 6 bits for 5 and 16)
+`ifdef G3D_D4CW_MUT
+    localparam int CW = $clog2(QB / SPC + 1) - 1;    // (mutant: one bit short)
+`else
+    localparam int CW = $clog2(QB / SPC + 1);
+`endif
+    logic [CW-1:0] cnt;
+    assign q = MQ ? QB'(n_lo) : q_r;
+    // NH: the numerator bit of step i in the clock the counter reads c (c = QB / SPC first): num[SPC * c - 1 - i]
+    function automatic nbit(input [NW-1:0] nn, input [CW-1:0] c, input int i);
+`ifdef G3D_D4NH_MUT
+        nbit = nn[(SPC * int'(c) - i) % NW];                // (mutant: one bit late)
+`else
+        nbit = nn[SPC * int'(c) - 1 - i];
+`endif
+    endfunction
 
     function automatic [DW:0] step(input [DW-1:0] rem, input b, input [DW-1:0] dd);
         // {quotient bit, new remainder}
@@ -35,11 +62,11 @@ module gpu3d_div4 #(
         if (rst) busy <= 1'b0;
         else if (start) begin
             busy <= 1'b1;
-            d    <= den;
+            d_r  <= den;
             r    <= DW'(num >> QB);
-            n_lo <= num[QB-1:0];
-            q    <= '0;
-            cnt  <= 6'(QB / SPC);
+            n_lo <= NH ? '0 : NL'(num[QB-1:0]);
+            q_r  <= '0;
+            cnt  <= CW'(QB / SPC);
 `ifndef SYNTHESIS
             if (den == 0) $error("gpu3d_div4: divide by zero");
             if ((num >> QB) >= NW'(den)) $error("gpu3d_div4: quotient overflow num=%h den=%h", num, den);
@@ -47,21 +74,30 @@ module gpu3d_div4 #(
         end else if (busy) begin
             logic [DW:0] s;
             logic [DW-1:0] rr;
-            logic [QB-1:0] qq, nn;
-            rr = r; qq = q; nn = n_lo;
+            logic [QB-1:0] qq;
+            logic [NL-1:0] nn;
+            rr = r; qq = q_r; nn = n_lo;
             for (int i = 0; i < SPC; i++) begin
-                s  = step(rr, nn[QB-1], d);
+                s  = step(rr, NH ? nbit(num, cnt, i) : nn[NL-1], d);
                 rr = s[DW-1:0];
                 qq = {qq[QB-2:0], s[DW]};
-                nn = {nn[QB-2:0], 1'b0};
+                nn = NL'({nn, MQ ? s[DW] : 1'b0});
             end
             r    <= rr;
-            q    <= qq;
+            q_r  <= qq;
             n_lo <= nn;
-            cnt  <= cnt - 6'd1;
-            if (cnt == 6'd1) begin busy <= 1'b0; done <= 1'b1; end
+            cnt  <= cnt - CW'(1);
+            if (cnt == CW'(1)) begin busy <= 1'b0; done <= 1'b1; end
         end
     end
+`ifndef SYNTHESIS
+    logic [NW-1:0] nh_num;
+    always_ff @(posedge clk) if (NH) begin
+        if (start) nh_num <= num;
+        else if (!rst && busy && num != nh_num) $error("gpu3d_div4 NH: num %h changed while busy (was %h)", num, nh_num);
+    end
+    initial if (NH && (!MQ || NW != QB || QL > QB)) $error("gpu3d_div4: NH needs MQ, NW == QB and QL <= QB");
+`endif
 endmodule
 
 // floor(2^26 / n) for n = 1..512 (addr = n - 1), registered read: one
@@ -160,6 +196,7 @@ endmodule
 // underestimates, so (mn * R) >> 26 is floor(256 * mn / dn) or one less
 module gpu3d_frecip (
     input  logic        clk,
+    input  logic        en,            // 0: q holds (the read port's clock enable)
     input  logic [9:0]  addr,
     output logic [10:0] q
 );
@@ -168,7 +205,7 @@ module gpu3d_frecip (
     logic [8:0] rom [0:1023];
     logic [8:0] q9;
     initial for (int i = 0; i < 1024; i++) rom[i] = 9'((64'd1 << 20) / 64'(1024 + i + 1));
-    always_ff @(posedge clk) q9 <= rom[addr];
+    always_ff @(posedge clk) if (en) q9 <= rom[addr];
     assign q = {2'b01, q9};
 endmodule
 
@@ -222,4 +259,43 @@ module gpu3d_div4m (
             if (cnt == 5'd1) busy <= 1'b0;
         end
     end
+endmodule
+
+// An unsigned product in a DSP block (Quartus multstyle on the module)
+(* multstyle = "dsp" *)
+module gpu3d_muld #(
+    parameter int AW = 8,
+    parameter int BW = 8
+) (
+    input  logic [AW-1:0]    a,
+    input  logic [BW-1:0]    b,
+    output logic [AW+BW-1:0] p
+);
+    assign p = (AW+BW)'(a) * (AW+BW)'(b);
+endmodule
+
+// Two alpha-blend channels in one "sum of two 18x18" DSP block (gpu3d_raster's plot blend). A channel's blend is
+// src * sf + dst * df with sf + df = 32 (sf = alpha + 1, df = 31 - alpha), at most 63 * 32: 11 bits. With the two
+// sources 12 bits apart in one 18-bit operand, and the two destinations the same way in the other, the block's
+// one sum src_pack * sf + dst_pack * df holds channel 0's sum in bits 11:0 and channel 1's in bits 23:12, with no
+// carry between them: the blended values (a sum's bits 10:5) are bits 10:5 and 22:17
+(* multstyle = "dsp" *)
+module gpu3d_blend2 (
+    input  logic [5:0] s0, d0,      // channel 0: source, destination
+    input  logic [5:0] s1, d1,      // channel 1
+    input  logic [5:0] sf,          // the source's weight, alpha + 1
+    input  logic [4:0] df,          // the destination's, 31 - alpha
+    output logic [5:0] o0, o1
+);
+    logic [17:0] sp, dp;
+    logic [23:0] sum;
+    assign sp  = {s1, 6'd0, s0};
+    assign dp  = {d1, 6'd0, d0};
+    assign sum = 24'(sp) * 24'(sf) + 24'(dp) * 24'(df);
+    assign o0  = sum[10:5];
+`ifdef G3D_BL2_MUT
+    assign o1  = sum[21:16];        // (mutant: channel 1 taken a bit low)
+`else
+    assign o1  = sum[22:17];
+`endif
 endmodule

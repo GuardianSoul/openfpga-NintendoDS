@@ -10,7 +10,7 @@ out=build/b8_eq; rm -rf "$out"; mkdir -p "$out"
 git show "$ref:rtl/pocket/nds_psram.sv" | sed -E 's/^module nds_psram\b/module old_nds_psram/' > "$out/old.sv"
 cp rtl/pocket/nds_psram.sv "$out/new.sv"
 [ -z "${MUTATE_EXPR:-}" ] || sed -i -e "$MUTATE_EXPR" "$out/new.sv"
-verilator --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+tools/verilator-locked --binary --timing -O2 -j 8 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
     --top-module tb_b8_eq --Mdir "$out/obj" rtl/mem/psx_pq_psram.sv "$out/old.sv" "$out/new.sv" \
     sim/phase1/cram_model.sv sim/phase1/sim_prims.sv sim/pocket/psram_eq/tb_b8_eq.sv > "$out/build.log" 2>&1 \
     || { grep -E "%Error" "$out/build.log" | head >&2; exit 2; }

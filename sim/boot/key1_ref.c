@@ -190,6 +190,11 @@ int main(int argc, char **argv)
         secure_area_encrypt(enc, gamecode, table);
 
     spit(argv[3], "enc.bin", enc, 0x800);
+    {   /* key1_fw (the firmware start-up): the level-2 keys SERV decrypts the card's commands with */
+        static key1_t k2;
+        init_keycode(&k2, table, gamecode, 2, 2);
+        spit(argv[3], "keys2.bin", k2.kb, sizeof k2.kb);
+    }
     spit(argv[3], "raw.bin", raw, 0x800);
     memcpy(out, enc, 0x800);
     int enc_ret = secure_area_decrypt(out, gamecode, table);

@@ -1,20 +1,29 @@
 """The Pocket's About page for the core (info.txt): one text for test cards (package.py) and releases
-(package_release.py). One line per paragraph, ASCII: the Pocket wraps it itself."""
+(package_release.py). One line per paragraph, ASCII: the Pocket wraps it itself. Keep it short: a long page lags when
+scrolled to its end (2026-12-21, at about 1,550 characters); the details are in the README."""
 
-ABOUT = """Nintendo DS core for Analogue Pocket by {author}.
+ABOUT = """Nintendo DS core by {author}.
 
-You need your own DS BIOS and firmware (bios9.bin, bios7.bin and firmware.bin) and your own .nds games, all in Assets/nds/common. Games start directly, without the DS menu.
+Put your own bios9.bin, bios7.bin, firmware.bin and .nds games in Assets/nds/common. Saves are in Saves/nds/common.
 
-Saves go to Saves/nds/common about a second after the game saves, and again when you quit through the Pocket menu.
+Starts in the DS menu, or in the game with Skip Firmware on.
+Supports save states and sleep.
+Cheats: use the Cheat Manager core
+GBA slot: Insert Slot 2 in Core Settings
 
-SELECT + L or R changes the screen layout: both screens, top only or bottom only. SELECT + L + R goes back to both screens.
+SELECT + L or R: change the screens
+SELECT + L + R: show both screens
+SELECT + A, B, X or Y: touch mode (D-Pad moves, A touches)
 
-Screen Mode in Core Settings adds the gap between the screens, Picture in Picture, or a rotated picture. In Picture in Picture, SELECT + L or R moves the small screen to another corner, and SELECT + L + R hides it or brings it back.
+Focused Screen and Picture in Picture
+SELECT + L or R: swap the screens
+SELECT + L + R: hide or show the small screen
 
-SELECT + A, B, X or Y turns touch mode on or off. In touch mode the D-Pad moves the cursor and A touches. The other buttons can touch too, or draw a circle, a swipe or a rub: see Touch in Core Settings.
+Picture in Picture only
+SELECT + D-Pad: move the small screen
+SELECT + START: change its transparency
 
-Touch: Mark Points gives each touch button its own fixed spot. Turn it on and close the menu, then move the cursor and press the button to mark its spot, or START to skip it. Turn it off to remove the spots.
-
-Setup, controls and source: {repo}. The core is GPL-3.0-or-later; see the licenses folder.
+Guide, source and GPL-3.0 license:
+{repo}
 """
-assert ABOUT.isascii()
+assert ABOUT.isascii() and len(ABOUT) <= 800

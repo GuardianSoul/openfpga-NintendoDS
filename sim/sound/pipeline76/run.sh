@@ -11,7 +11,7 @@ fi
 v=${VERILATOR:-build/tools/oss-cad-suite/bin/verilator}
 "$v" --binary --timing --assert -j 1 -O2 -Wno-fatal -Wno-PINMISSING -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
     -I"$root/rtl/sound" --top-module tb_job_pipe --Mdir "$out/obj" \
-    "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/sound/sound_ram.sv" \
+    "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/ds/nds_dsp_add2.sv" "$root/rtl/sound/sound_ram.sv" \
     "$root/rtl/sound/sound_event_timers.sv" "$root/rtl/sound/sound.sv" \
     "$out/job.sv" "$root/sim/sound/pipeline76/tb_job_pipe.sv" >"$out/build.log" 2>&1
 "$out/obj/Vtb_job_pipe" >"$out/run.log" 2>&1

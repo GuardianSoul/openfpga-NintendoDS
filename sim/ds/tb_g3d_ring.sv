@@ -10,12 +10,17 @@
 //   +wack0=1: a write word is taken the clock it is offered (the core's write FIFO: rg_go is
 //   combinational), random gaps; else a clock after
 //   +wlag=W (a written word reaches the memory 1..W clocks later; rg_wdrained when none is on its way)
+//   +busy=1: another client (the bottom screen) keeps words in the same write FIFO, so rg_wdrained is hardly ever set;
+//   +busy=N: ... offering a word one clock in N (1: in 4). +wslow=N: a word leaves it one clock in N at most (writes as slow as the lines)
+//   256 words at most, two leave it a clock at most. The FIFO's counts (rg_wfill, rg_wpcnt) see a pop 3 clocks late
+//   +cut=N: the display starts a new frame in the middle of a line's read, about every N lines, and shows it 4 lines later (a read's blocks are then on the way: nds_g3d_ring drop)
+//   -GRA=1: the ring asks one block ahead; the SDRAM takes a request while the last one's words are still due (two at most)
 //   -GLLR=1: the raster's four line buffers (lb: the clear colour, then a
 //   line's pixels drawn left to right over its render time) behind the ll_*
 //   port (refused one clock in four, as the final pass takes it); a late line
 //   the ring copied must read back as drawn so far: a prefix of the line's
 //   pixels, the clear colour after it
-module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bit RPRI = 0, parameter bit NX2 = 0, parameter bit TR3 = 0, parameter bit WYLD = 0);
+module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bit RPRI = 0, parameter bit NX2 = 0, parameter bit TR3 = 0, parameter bit WYLD = 0, parameter bit FENCE = 0, parameter bit NDQ = 0, parameter bit RA = 0, parameter bit FGI = 0, parameter bit RING3 = 0, parameter bit CS = 0, parameter int LEAD = 46, parameter int RH_AT = 0);
     localparam int LS = TR3 ? 3 : 4;      // the raster's line buffer slots (TR3: line mod 3)
     logic clk = 0;
     always #5 clk = !clk;
@@ -31,6 +36,9 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     logic [23:0] rg_waddr, rg_raddr;
     logic [31:0] rg_wdata, rg_rdata = 0;
     logic        rg_wdrained;
+    logic [8:0]  rg_wfill, rg_wpcnt, wcnt = 0, pcnt = 0, pq1 = 0, pq2 = 0, pq3 = 0;
+    int          wslow = 0, busy = 0, sinced = 0, maxd = 0;          // clocks since rg_wdrained, the most
+    assign rg_wpcnt = pq3; assign rg_wfill = wcnt - pq3;
     logic        rg_hurry;              // (RH_AT 0 here: never set)
     logic        l3d_have;
     logic [3:0]  st_busy;
@@ -63,7 +71,20 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     // YLAG (-GYLAG=2): the producer is the final pass, YLAG lines behind the
     // line the store streams (y_lim gates y + YLAG, up to 191), and it holds
     // each pixel while its line's staging slot is still full (st_busy)
-    nds_g3d_ring #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD)) dut (.*);
+    nds_g3d_ring #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD), .FENCE(FENCE), .RING3(RING3), .COPY_SHARE(CS), .LEAD(LEAD), .RH_AT(RH_AT), .NDQ(NDQ), .RA(RA), .FGI(FGI)) dut (.*);
+    // -GNDQ=1: the ring without it beside it, on the same inputs: every output the same on every clock (an address or word while it counts)
+    generate if (NDQ) begin : g_ref
+        logic r_wreq, r_rreq, r_hurry, r_have, r_llrd; logic [23:0] r_wa, r_ra; logic [31:0] r_wd; logic [22:0] r_q; logic [8:0] r_yl; logic [3:0] r_sb; logic [1:0] r_ls; logic [7:0] r_lx;
+        nds_g3d_ring #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD), .FENCE(FENCE), .RING3(RING3), .COPY_SHARE(CS), .LEAD(LEAD), .RH_AT(RH_AT), .RA(RA), .FGI(FGI)) rf (.*,
+            .rg_wreq(r_wreq), .rg_waddr(r_wa), .rg_wdata(r_wd), .rg_rreq(r_rreq), .rg_raddr(r_ra), .rg_hurry(r_hurry), .l3d_rdata(r_q), .l3d_have(r_have), .y_lim(r_yl), .st_busy(r_sb), .ll_rd(r_llrd), .ll_slot(r_ls), .ll_x(r_lx));
+        longint nc = 0; int nd = 0, nw = 0, nr = 0, ncp = 0; logic cpq = 0;
+        always @(negedge clk) if (!rst) begin
+            nc++; if (rg_wreq && rg_wack) nw++; if (rg_rreq && rg_rack) nr++; cpq <= rf.est == 3'd5; if (rf.est == 3'd5 && !cpq) ncp++;
+            if (r_wreq !== rg_wreq || r_rreq !== rg_rreq || r_hurry !== rg_hurry || r_have !== l3d_have || r_yl !== y_lim || r_sb !== st_busy || r_llrd !== ll_rd || r_q !== l3d_rdata
+                || (rg_wreq && (r_wa !== rg_waddr || r_wd !== rg_wdata)) || (rg_rreq && r_ra !== rg_raddr) || (ll_rd && (r_ls !== ll_slot || r_lx !== ll_x))) nd++;
+        end
+        final $display("beside the old ring: %0d clocks, %0d words written, %0d blocks read, %0d copies: %0d clocks differ", nc, nw, nr, ncp, nd);
+    end endgenerate
 
     function automatic logic [22:0] pix(input int f, input int y, input int x);
         logic [31:0] h = 32'(f) * 32'h9E3779B1 ^ 32'(y) * 32'h85EBCA6B ^ 32'(x) * 32'hC2B2AE35;
@@ -85,6 +106,8 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
         void'($value$plusargs("wlag=%d", wlag));
         void'($value$plusargs("wfix=%d", wfix));
         void'($value$plusargs("wack0=%d", wack0));
+        void'($value$plusargs("busy=%d", busy));
+        void'($value$plusargs("wslow=%d", wslow));
         void'($value$plusargs("skip=%d", skip));     // the display skips a line's composition, one in N (a late 2D line)     // ... or exactly this many     // writes reach the memory up to this many clocks late
         void'($urandom(seed));
     end
@@ -100,9 +123,17 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     // drained: no write waiting to reach the memory (a clock late, as the Pocket's)
     logic wrnd = 0;
     always @(posedge clk) if (wack0 != 0) wrnd <= $urandom % 3 != 0;   // (no draw when off: the seeds' streams stay)
-    assign rg_wack = wack0 != 0 ? rg_wreq && wrnd : wack_r;
+    assign rg_wack = wack0 != 0 ? rg_wreq && wrnd && wfree : wack_r;
+    logic wfree = 1;
+    always @(posedge clk) begin
+        wfree <= busy == 0 || wq_t.size() < 250;
+        pq1 <= pcnt; pq2 <= pq1; pq3 <= pq2;
+        sinced <= rst || rg_wdrained ? 0 : sinced + 1; if (sinced > maxd) maxd <= sinced;
+    end
     always @(posedge clk) rg_wdrained <= wq_t.size() == 0 && !rg_wack;
-    int          sm_st = 0, sm_cnt = 0, sm_k = 0;
+    int          cuts2 = 0, cut_n = 0; logic cut_h = 0;      // +cut: a frame cut short with two block reads out: the second one's words come only once the new frame's lines are read
+    int          sm_st = 0, sm_cnt = 0, sm_k = 0, rq_w = 0, ahead = 0;
+    logic [23:0] rq_a [$];
     logic [23:0] sm_a;
     always @(posedge clk) begin
         wack_r <= 0; rg_rack <= 0; rg_rvalid <= 0;
@@ -115,11 +146,32 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
                 wq_t.push_back(cyc + 1 + (wfix > 0 ? wfix : $urandom % wlag));
                 if (rg_waddr[2:0] == 3'd7) wblk++;
             end
-            while (wq_t.size() > 0 && wq_t[0] <= cyc) begin
+            if (busy != 0 && !rg_wack && wq_t.size() < 250 && (wq_t.size() < 3 || $urandom % (busy == 1 ? 4 : busy) == 0)) begin
+                wq_a.push_back(-1); wq_d.push_back(32'd0); wq_t.push_back(cyc + 1 + $urandom % wlag); wcnt <= wcnt + 9'd1;
+            end
+            if (rg_wack) wcnt <= wcnt + 9'd1;
+            for (int k = 0; (busy == 0 || k < 2) && (wslow == 0 || (k == 0 && $urandom % wslow == 0)) && wq_t.size() > 0 && wq_t[0] <= cyc; k++) begin
+                pcnt = pcnt + 9'd1;
                 mem[wq_a[0]] = wq_d[0]; void'(wq_a.pop_front()); void'(wq_d.pop_front()); void'(wq_t.pop_front());
             end
             if (wack0 == 0 && rg_wreq && !wack_r && $urandom % 3 != 0) wack_r <= 1;
-            case (sm_st)
+            if (RA) begin
+                // a request is taken after a random wait, at most two whose words are due; the words in order, with gaps,
+                // two clocks after the request was taken at the soonest (so the words before the requests here)
+                if (sm_cnt > 0) sm_cnt <= sm_cnt - 1;
+                else if (rq_a.size() > 0 && !(rg_rack && rq_a.size() == 1) && (sm_k != 0 || $urandom % 2 == 0)) begin
+                    rg_rvalid <= 1; rg_rdata <= mem.exists(int'(rq_a[0]) + sm_k) ? mem[int'(rq_a[0]) + sm_k] : 32'hDEADBEEF;
+                    foreach (wq_a[i]) if (wq_a[i] == int'(rq_a[0]) + sm_k) begin stale++; break; end
+                    if (sm_k == 7) begin sm_k <= 0; void'(rq_a.pop_front()); if ($urandom % 4 == 0) sm_cnt <= $urandom % 40; end else sm_k <= sm_k + 1;
+                    if ($urandom % 4 == 0) sm_cnt <= $urandom % 3;
+                    if (sm_k == 7 && cut_h) begin sm_cnt <= 30000; cut_h <= 0; end
+                end
+                if (cut_n != cuts2) begin cut_n <= cuts2; cut_h <= 1; end
+                if (rq_w > 0) rq_w <= rq_w - 1;
+                else if (rg_rreq && !rg_rack && rq_a.size() < 2) begin
+                    rg_rack <= 1; if (rq_a.size() > 0) ahead++; rq_a.push_back(rg_raddr); rblk++; rq_w <= $urandom % 4 == 0 ? $urandom % 60 : $urandom % 6;
+                end
+            end else case (sm_st)
                 0: if (rg_rreq && !rg_rack) begin sm_cnt <= 1 + $urandom % 30; sm_st <= 1; end
                 1: if (sm_cnt > 1) sm_cnt <= sm_cnt - 1;
                    else begin rg_rack <= 1; sm_a <= rg_raddr; sm_k <= 0; rblk++; sm_cnt <= 8 + $urandom % 20; sm_st <= 3; end
@@ -134,7 +186,9 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     end
 
     // display
-    int vline = 200, vpos = 0, frame = 0;
+    int vline = 200, vpos = 0, frame = 0, cut = 0, cuta = 0, cuts = 0, cutw = 0;      // +cuta=1: cuts at any clock, not only in a read's words
+    initial begin void'($value$plusargs("cut=%d", cut)); void'($value$plusargs("cuta=%d", cuta)); end
+    always @(posedge clk) if (!rst && frame_go && dut.est == 3'd0 && (dut.st_full[dut.wdone[1:0]] && !(dut.RPRI && dut.r_pend) || dut.cp_ok || dut.rd_ok)) cutw++;    // a frame start in the clock an operation begins (FGI)
     int sweep_x = -1, sweep_d = 0;
     bit sweep_ok, sweep_p;
     bit sk;
@@ -142,6 +196,9 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     always @(posedge clk) if (!rst) begin
         l3d_go <= 0; frame_go <= 0;
         vpos++;
+        if (cut > 0 && vline > 12 && vline < 190 && vpos > 300 && (cuta != 0 || dut.est == 3'd4) && $urandom % (cut * 600) == 0) begin      // (in a block's words)
+            vline = 259; vpos = 0; frame_go <= 1; frame++; cuts++; if (rq_a.size() > 1) cuts2++;
+        end
         if (vpos == 4260) begin
             vpos = 0;
             vline = vline == 262 ? 0 : vline + 1;
@@ -237,7 +294,10 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
             end
         end
         if (WYLD) $display("WYLD: %0d line writes paused for the needed line's read, %0d copies", yields, copies);
+        if (cut > 0) $display("cut: %0d frames cut short, %0d with two block reads on the way, %0d in the clock an operation begins", cuts, cuts2, cutw);
+        if (RA) $display("RA: %0d of the block reads taken while another's words were due", ahead);
         if (LLR) $display("LLR: %0d late lines copied as drawn so far (%0d pixels drawn of %0d)", part, part_px, part * 256);
+        if (busy != 0) $display("busy: %0d clocks at most without rg_wdrained", maxd);
         $display("tb_g3d_ring: %0d frames, %0d lines checked, %0d late, %0d block writes, %0d block reads, %0d restarts, %0d words read before their write landed: %0d errors",
                  frames, checked, late, wblk, rblk, restarts, stale, errs);
         if (errs || stale || checked == 0) begin $display("FAIL"); $fatal(1); end

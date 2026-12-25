@@ -6,14 +6,14 @@
 GEOM_BUILD ?= build/geom
 GEOM_G     ?=                        # extra -G parameters (e.g. -GDIV_R4=1; use with GEOM_BUILD=...)
 GEOM_RTL   := rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_ram.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv \
-              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
+              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mfn.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
               rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv
-# GEOM_DSCLIP 0: gpu3d_gxeng's clipper rules as the core has them since the plan-next section 18 relax (DS_STRIPCLIP,
-# DS_FARREJ, DS_CLIPRED 0, melonDS's clipping), against a census build with melonDS's clipping (tools/melonds-census/
-# build.sh MELONDS_CLIP=1); 1: the DS's rules (-G...=1) against the census build
-GEOM_DSCLIP ?= 0
+# GEOM_DSCLIP 1: gpu3d_gxeng's clipper rules are the DS's (DS_STRIPCLIP, DS_FARREJ, DS_CLIPRED 1, the default again
+# since geo9; 0 from the plan-next section 18 relax to geo8), against the census build; 0: melonDS's clipping (-G...=0)
+# against a census build with it (tools/melonds-census/build.sh MELONDS_CLIP=1)
+GEOM_DSCLIP ?= 1
 GEOM_MELON ?= build/census-melonds$(if $(filter 0,$(GEOM_DSCLIP)),-mclip,)
-GEOM_DSG   := $(if $(filter 1,$(GEOM_DSCLIP)),-GDS_STRIPCLIP=1 -GDS_FARREJ=1 -GDS_CLIPRED=1,)
+GEOM_DSG   := $(if $(filter 0,$(GEOM_DSCLIP)),-GDS_STRIPCLIP=0 -GDS_FARREJ=0 -GDS_CLIPRED=0,)
 GEOM_USORT ?= 1                       # gpu3d_geom USORT: 1 sorts in the engine's microcode, 0 gpu3d_gxsort (obj-gxsort)
 GEOM_LUNIT ?= 0                       # gpu3d_geom LUNIT: 1 adds the lighting unit gpu3d_gxlight (obj-lu)
 GEOM_SPILL ?= 0                       # gpu3d_geom SPILL with a behavioural SDRAM (SP_SIM) and SP_ON=GEOM_SPON (obj...-sp)
@@ -30,7 +30,7 @@ GEOM_TRACE ?= build/census/kh358/gx.bin
 
 .PHONY: geom-ucode test-geom geom-trace
 
-rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
+rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
 	$(PYTHON) tools/gxasm/ucode.py
 
 # register-file addresses for the test bench (written with the control store)

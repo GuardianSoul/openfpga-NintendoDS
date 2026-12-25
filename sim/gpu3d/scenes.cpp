@@ -527,6 +527,8 @@ std::vector<Scene> builtin_scenes()
         v.push_back(random_scene("fog", 81, (1 << 7) | (1 << 3) | (6 << 8), 80, f));
         v.push_back(random_scene("fog_alpha_only", 82, (1 << 7) | (1 << 6) | (1 << 3) | (3 << 8), 80, f));
         v.push_back(random_scene("fog_aa", 83, (1 << 7) | (1 << 4) | (1 << 3) | (10 << 8), 80, f));
+        // AA with alpha-only fog: the lower layer's fog on alpha alone (gpu3d_fpass F_4's colour half held)
+        v.push_back(random_scene("fog_alpha_aa", 79, (1 << 7) | (1 << 6) | (1 << 4) | (1 << 3) | (3 << 8), 80, f));
         v.push_back(random_scene("fog_wrap", 84, (1 << 7) | (15 << 8), 80, f));
         for (uint32_t sh : {0u, 2u, 5u, 9u, 12u})
             v.push_back(fog_edge_scene("fog_edges_s" + std::to_string(sh), sh, 85 + sh));

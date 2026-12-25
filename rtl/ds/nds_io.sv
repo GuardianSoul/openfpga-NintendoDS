@@ -17,7 +17,25 @@
 //            state, save types, the APF's date and time)
 module nds_io #(
     parameter bit CART_EARLY = 0,
-    parameter bit DISP_EARLY = 0     // fabric presents the address before io_pre
+    parameter bit DISP_EARLY = 0,    // fabric presents the address before io_pre
+    // 1: 0x04000F10 (the ROM's size) and 0x04000F14 ("NDSP") read 0: nothing reads them (docs/results/room-cuts-20261223)
+    parameter bit NO_ID = 0,
+    // A7P: the requests to the devices only the ARM7 has come from io_pre: the fabric's holds behind io_req (a word waiting for the 3D
+    // engine, a parked read) are the ARM9's alone (timing: #4419 nds_gpu3d g_busy -> io_req -> nds_spi, -1.014 ns)
+    parameter bit A7P = 0,
+    // PWC: pow2d, POWCNT1's two 2D enable bits for nds_disp, are a second pair of registers with the same input, enable and reset, so
+    // that they can lie at the 2D unit (timing: powcnt1[1] -> nds_disp_refs' MLABs, #4394 -0.659 ns; 0: wires to powcnt1)
+    parameter bit PWC = 0,
+    // MR_X: the mirror of the CPU-written registers (mr below) lies in nds_sys's register RAM (its RG1): the mr*_o ports give the
+    // word, its bytes and masks and the live bits, and a D_MISC read's answer comes whole on sys_rdata
+    parameter bit MR_X = 0,
+    // RDZ (docs/results/room-io-rdz-20261224): io_rdata is 0 but in io_ack's clock, and so is every device's word outside its own answer
+    // (nds_sys and nds_spi RDZ, nds_top's sound word; nds_disp's and nds_cart's always were), so the words meet in an OR without the
+    // choice among them, and the fabric takes them without a gate: io_rdata is nds_sys's, nds_disp's and the sound engine's word, its upper
+    // half also the card's and SPI's; io_rdlo the lower half of the others. The clock's word stays what it is and keeps a gate here; the 3D
+    // engine's meets the others in the fabric (gx_on with gxp_rdata, which is that word), a WiFi read's halves partly too (nds_top wf_vr).
+    // sys_rd: a read of one of nds_sys's words is at the port (early: from io_pre)
+    parameter bit RDZ = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -36,6 +54,13 @@ module nds_io #(
     // blocks outside: select strobes (address/data are the fabric's)
     output logic        sys_req,
     input  logic [31:0] sys_rdata,
+    output logic        sys_rd,         // RDZ: a read of a word that nds_sys answers
+    output logic        mrs_o,          // MR_X: the access is one of this block's own registers (from the held address, no strobe)
+    output logic        mrr_o,          // MR_X: io_req on such a register
+    output logic [3:0]  mri_o,          // MR_X: the mirror's word (15: none)
+    output logic [3:0]  mrb_o,          // MR_X: the bytes a write changes (0 for a word that is no mirror word)
+    output logic [31:0] mrm_o,          // MR_X: the bits it keeps (all ones for a word that is no mirror word, so for nds_sys's own)
+    output logic [31:0] mrv_o,          // MR_X: the live bits a read ORs in, at the request
     output logic        disp_req,
     input  logic [31:0] disp_rdata,
     output logic        cart_req,
@@ -63,6 +88,9 @@ module nds_io #(
     output logic        wf_req,         // the WiFi block (ARM7 0x04800000+): answered with wf_ack
     input  logic        wf_ack,
     input  logic [31:0] wf_rdata,
+    output logic        wf_on,          // RDZ: io_ack's clock of a WiFi access
+    output logic        gx_on,          // RDZ: io_ack's clock of an access to the 3D engine
+    output logic [15:0] io_rdlo,        // RDZ: the card's, SPI's, the clock's and WiFi's lower half
     output logic [15:0] disp3dcnt_o,
     output logic [13:0] tsc_kx, tsc_ky,  // touch calibration for nds_spi (0xF08: {ky, kx}, unsigned 6.8; boot7 tscal)
     output logic [13:0] tsc_ox, tsc_oy,  // (0xF0C: {oy, ox}, signed); reset k 16.0, o 8: raw = pixel * 16 + 8
@@ -72,19 +100,26 @@ module nds_io #(
     input  logic        lid_closed,
     input  logic [31:0] rom_size,
     input  logic        mem_dirty,      // main RAM / VRAM power up random (the boot program clears them)
+    input  logic        fw_boot,        // the firmware start-up, Core Setting "Skip Firmware" Off (the boot program starts the BIOS)
     input  logic [7:0]  save_info,      // from the shell, static: {tables valid, type, .sav size valid, type}
     input  logic        rtc_valid,      // the APF's date and time (BCD 0xYYYYMMDD, 0x00HHMMSS), static once valid:
     input  logic [31:0] rtc_date,       // read by the boot program, which sets the RTC from them (nds_rtc)
     input  logic [31:0] rtc_time,
     input  logic [1:0]  vramstat,
+    input  logic        vr_busy,        // nds_vram wb_busy: acked VRAM writes still wait for their bank (VRAMCNT held)
     // register outputs
     output logic [15:0] powcnt1,
+    output logic [1:0]  pow2d,           // {powcnt1[9], powcnt1[1]}
     output logic [1:0]  powcnt2,
     output wire         exmem_o,        // EXMEMCNT bit 11: the ARM7 has the card slot
+    output logic        exmem_g7,       // EXMEMCNT bit 7: the ARM7 has the GBA slot (nds_gbaslot)
+    output logic [4:0]  exmem_tm,       // EXMEMCNT bits 4:0: the GBA slot's times (the ARM9's register)
     output logic [1:0]  wramcnt,
     output logic [71:0] vramcnt,
     output logic        vramcnt_chg,    // a clock with vramcnt just changed
     output logic [31:0] bootctl,
+    output logic        post9,                  // the ARM9's POSTFLG bit 0: set by the boot program just before the game, or by the BIOS
+    input  logic [6:0]  ss_rd,          // nds_ss's status
     output logic        halt7,          // pulse: HALTCNT written (halt not modelled)
     output logic        irq_key9,
     output logic        irq_key7,
@@ -123,6 +158,7 @@ module nds_io #(
         end
     end
     assign sys_req  = io_req && dev == D_SYS;
+    assign sys_rd   = io_pre && !io_we && (dev == D_SYS || dev == D_MISC);
     generate if (DISP_EARLY) begin : g_disp_early
         // A display access cannot hit the posted or parked GX holds.
         // Decode the address before io_pre, as for the cartridge route.
@@ -141,12 +177,23 @@ module nds_io #(
     // Cartridge addresses cannot hit either of the fabric's GX holds.
     assign cart_req = CART_EARLY ? io_pre && io_cart_hit : io_req && dev == D_CART;
     assign cart_reg = CART_EARLY ? io_cart_reg : creg;
-    assign spi_req  = io_req && dev == D_SPI;
-    assign rtc_req  = io_req && dev == D_RTC;
+    wire   req7     = A7P ? io_pre : io_req;
+    assign spi_req  = req7 && dev == D_SPI;
+    assign rtc_req  = req7 && dev == D_RTC;
+`ifndef ALTERA_RESERVED_QIS
+    int n_a7p = 0, n_hold = 0;
+    always_ff @(posedge clk) if (!rst && A7P) begin
+        if ({spi_req, rtc_req, snd_req, wf_req, gx_req} !== ({5{io_req}} & {dev == D_SPI, dev == D_RTC, dev == D_SND, dev == D_WIFI, dev == D_GX}))
+            $error("nds_io A7P: request %b%b%b%b%b, io_req %b, io_pre %b, address %h", spi_req, rtc_req, snd_req, wf_req, gx_req, io_req, io_pre, {io_addr, 2'b00});
+        if (spi_req || rtc_req || snd_req || wf_req) n_a7p++;
+        if (io_pre && !io_req) n_hold++;
+    end
+`endif
 
     // ---------------------------------------------------------------- misc registers
     logic [15:0] keycnt9, keycnt7;
     logic [1:0]  postflg9;
+    assign post9 = postflg9[0];
     logic        postflg7;
     logic [7:0]  vcnt [9];
     logic [31:0] disp3dcnt;
@@ -179,9 +226,13 @@ module nds_io #(
     nds_sdp_ram #(.AW(7)) u_snd (.clk, .we(snd_we), .waddr(wa[6:0]), .wdata(io_wdata),
         .raddr(wa[6:0]), .rdata(snd_q));
     logic snd_stub_q, snd_cnt_q;
-    assign snd_req = io_req && dev == D_SND;
+    assign snd_req = req7 && dev == D_SND;
+`ifdef IO_A7P_MUT
+    assign gx_req  = req7 && dev == D_GX;               // (mutant: the 3D engine's too, past the hold)
+`else
     assign gx_req  = io_req && dev == D_GX;
-    assign wf_req  = io_req && dev == D_WIFI;
+`endif
+    assign wf_req  = req7 && dev == D_WIFI;
 
     // keys
     wire [9:0] keyin  = ~keys[9:0];
@@ -193,6 +244,37 @@ module nds_io #(
         return kc[15] ? (sel == kc[9:0] && kc[9:0] != 10'd0) : (sel != 10'd0);
     endfunction
     logic kirq9_q, kirq7_q;
+    // An ARM9 write to VRAMCNT (0x240-0x24F) while nds_vram still holds acked writes (vr_busy) waits, unanswered and
+    // not applied (vc_wait), until they have found their banks: on the DS they landed when the bus took them, under the
+    // VRAMCNT of their time. The fabric holds the request (io_*) until io_ack. At most the queue's words (VR_WBQ + 2)
+    logic vc_wait;
+    wire  vc_reg = a9 && wa[11:2] == 10'h024;                       // (0x240-0x24F: the three VRAMCNT words)
+`ifdef NDSIO_VCHOLD_MUT
+    wire  vc_hold = 1'b0;                                           // (mutant: applied at once)
+`else
+    wire  vc_hold = vc_reg && vr_busy;
+`endif
+    wire  misc_w = wr ? !vc_hold : vc_wait && !vr_busy;
+
+    generate if (PWC) begin : g_pwc
+        (* preserve, dont_merge *) logic [1:0] pw_c = 2'd0;
+        always_ff @(posedge clk)
+            if (rst) pw_c <= 2'd0;
+            else if (misc_w && dev == D_MISC && wa[11:0] == 12'h0C1 && a9) begin    // (as powcnt1 below)
+                if (io_be[0]) pw_c[0] <= io_wdata[1];
+`ifdef NDSIO_PWC_MUT
+                if (io_be[0]) pw_c[1] <= io_wdata[9];                               // (mutant: the other byte's enable)
+`else
+                if (io_be[1]) pw_c[1] <= io_wdata[9];
+`endif
+            end
+        assign pow2d = pw_c;
+        // synthesis translate_off
+        always_ff @(posedge clk) if (!rst && pw_c != {powcnt1[9], powcnt1[1]}) $error("nds_io PWC: pow2d %b, powcnt1 %h", pw_c, powcnt1);
+        // synthesis translate_on
+    end else begin : g_pww
+        assign pow2d = {powcnt1[9], powcnt1[1]};
+    end endgenerate
 
     always_ff @(posedge clk) begin
         halt7 <= 1'b0;
@@ -200,7 +282,7 @@ module nds_io #(
         if (rst) begin
             keycnt9 <= 16'd0; keycnt7 <= 16'd0;
             postflg9 <= 2'd0; postflg7 <= 1'b0;
-            powcnt1 <= 16'd0; powcnt2 <= 2'd0; exmem_o7 <= 1'b0; wramcnt <= 2'd0;
+            powcnt1 <= 16'd0; powcnt2 <= 2'd0; exmem_o7 <= 1'b0; exmem_g7 <= 1'b0; exmem_tm <= 5'd0; wramcnt <= 2'd0;
             bootctl <= 32'd0;
             tsc_kx <= 14'h1000; tsc_ky <= 14'h1000; tsc_ox <= 14'd8; tsc_oy <= 14'd8;
             disp3dcnt <= 32'd0; gx_irqmode <= 2'd0;
@@ -211,7 +293,7 @@ module nds_io #(
             kirq7_q <= key_irq(keycnt7);
             if (gx_ovf) disp3dcnt[13] <= 1'b1;
             if (gx_udf) disp3dcnt[12] <= 1'b1;
-            if (wr && dev == D_MISC) begin
+            if (misc_w && dev == D_MISC) begin
                 if (wa[11:0] == 12'h04C) begin                    // 0x130 KEYCNT (high half)
                     if (a9) begin
                         if (io_be[2]) keycnt9[7:0]  <= io_wdata[23:16];
@@ -225,6 +307,7 @@ module nds_io #(
                 // 0x204 EXMEMCNT: bit 11 here, the rest only reads back (the mirror holds the ARM9's; the ARM7
                 // reads them too, its own GBA-slot timing bits are not kept)
                 if (a9 && wa[11:0] == 12'h081 && io_be[1]) exmem_o7 <= io_wdata[11];
+                if (a9 && wa[11:0] == 12'h081 && io_be[0]) begin exmem_g7 <= io_wdata[7]; exmem_tm <= io_wdata[4:0]; end
                 if (a9 && wa[11:0] == 12'h090)                    // 0x240 VRAMCNT_A-D
                     for (int b = 0; b < 4; b++) if (io_be[b]) begin
                         vcnt[b] <= io_wdata[b*8 +: 8] & vmask(b);
@@ -247,6 +330,9 @@ module nds_io #(
                     end else begin
                         if (io_be[0] && io_wdata[0]) postflg7 <= 1'b1;
                         if (io_be[1]) halt7 <= 1'b1;
+`ifdef VERILATOR
+                        if (io_be[1] && io_wdata[15:8] == 8'hC0) $display("SLEEP: HALTCNT 0xC0, lid %0d", lid_closed);
+`endif
                     end
                 end
                 if (wa[11:0] == 12'h0C1) begin                    // 0x304 POWCNT
@@ -317,6 +403,7 @@ module nds_io #(
     // at 1 (its write data is not used), so a data bit that every written byte keeps needs no mask
     logic [3:0]  mr_be;
     logic [31:0] mr_mk;
+    logic [31:0] misc_r;            // the live bits (below)
     always_comb begin
         mr_be = io_be; mr_mk = 32'hFFFF_FFFF;
         case (mr_i)
@@ -336,7 +423,17 @@ module nds_io #(
             default: ;
         endcase
     end
-    wire         mr_we = wr && dev == D_MISC && mr_hit;
+    assign mrs_o = dev == D_MISC;
+    assign mrr_o = io_req && dev == D_MISC;
+    assign mri_o = mr_i;
+`ifdef IO_MRX_MISS_MUT
+    assign mrb_o = mr_be;                                    // (mutant: a write to a word outside the mirror lands in the miss word)
+`else
+    assign mrb_o = mr_be & {4{mr_hit}};
+`endif
+    assign mrm_o = mr_mk;
+    assign mrv_o = misc_r;
+    wire         mr_we = !MR_X && wr && dev == D_MISC && mr_hit;    // (MR_X: this RAM is never written and never read, so it drops out)
     (* ramstyle = "M10K" *) logic [3:0][7:0] mr [0:15];
     initial for (int i = 0; i < 16; i++) mr[i] = 32'd0;
     logic [31:0] mr_q;
@@ -350,30 +447,44 @@ module nds_io #(
         end
         if (io_req) mr_q <= mr[mr_i];
     end
-    // the rest
-    logic [31:0] misc_r;
+    // the rest: the words' addresses are all different, so at most one term is on and their OR is the old
+    // if/else chain's word, where the chain's priority put each later compare behind every earlier one
     always_comb begin
         misc_r = 32'd0;
-        if (wa[11:0] == 12'h04C) misc_r = {16'd0, 6'd0, keyin};
-        else if (!a9 && wa[11:0] == 12'h04D) misc_r = {8'd0, extkey, 16'd0};
-        else if (!a9 && wa[11:0] == 12'h090) misc_r = {16'd0, 6'd0, wramcnt, 6'd0, vramstat};
-        else if (wa[11:0] == 12'h0C0) misc_r = a9 ? {30'd0, postflg9} : {31'd0, postflg7};
-        else if (a9 && wa[11:0] == 12'h018) misc_r = disp3dcnt;
+        if (wa[11:0] == 12'h04C) misc_r |= {16'd0, 6'd0, keyin};
+        if (!a9 && wa[11:0] == 12'h04D) misc_r |= {8'd0, extkey, 16'd0};
+        if (!a9 && wa[11:0] == 12'h090) misc_r |= {16'd0, 6'd0, wramcnt, 6'd0, vramstat};
+        if (wa[11:0] == 12'h0C0) misc_r |= a9 ? {30'd0, postflg9} : {31'd0, postflg7};
+        if (a9 && wa[11:0] == 12'h018) misc_r |= disp3dcnt;
         // GXSTAT: FIFO empty and under half, engine idle, stack levels 0
         // (only the stub's: with gx_real, 0x600 is D_GX's and misc_r's word never reaches io_rdata; fog room)
 `ifndef IO_GXS_MUT
-        else if (a9 && !gx_real && wa[11:0] == 12'h180) misc_r = {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
+        if (a9 && !gx_real && wa[11:0] == 12'h180) misc_r |= {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
 `else   // mutant (simulation): the stub's GXSTAT word with the real engine
-        else if (a9 && gx_real && wa[11:0] == 12'h180) misc_r = {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
+        if (a9 && gx_real && wa[11:0] == 12'h180) misc_r |= {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
 `endif
-        else if (wa[11:0] == 12'h3C4) misc_r = rom_size;
-        else if (wa[11:0] == 12'h3C5) misc_r = 32'h5053_444E;     // "NDSP"
-        else if (wa[11:0] == 12'h3C6) misc_r = {31'd0, mem_dirty};  // 0xF18
-        else if (wa[11:0] == 12'h3C7) misc_r = {24'd0, save_info};  // 0xF1C (docs/saves.md)
-        else if (wa[11:0] == 12'h3C8) misc_r = rtc_date;            // 0xF20
-        else if (wa[11:0] == 12'h3C9) misc_r = {rtc_valid, 7'd0, rtc_time[23:0]};   // 0xF24
+        if (!NO_ID && wa[11:0] == 12'h3C4) misc_r |= rom_size;
+        if (!NO_ID && wa[11:0] == 12'h3C5) misc_r |= 32'h5053_444E;     // "NDSP"
+`ifdef IO_NOID_MUT
+        if (NO_ID && wa[11:0] == 12'h3C6) misc_r |= 32'h5053_444E;      // (mutant: the word beside them changed)
+`endif
+        if (wa[11:0] == 12'h3C6) misc_r |= {30'd0, fw_boot, mem_dirty};  // 0xF18
+        // 0xF1C: [7:0] the shell's save information (docs/saves.md: the boot ROM's save type), [20:16] nds_ss's status
+        // (the save states' program, sw/savestate/ss.h S_*). One word: two decodes of it left save_info unreachable
+        if (wa[11:0] == 12'h3C7) misc_r |= {9'd0, ss_rd, 8'd0, save_info};
+`ifdef IO_MISC_OR_MUT
+        if (wa[11:0] == 12'h3C7) misc_r |= rtc_date;            // (mutant: 0xF20's word decoded at 0xF1C too)
+`else
+        if (wa[11:0] == 12'h3C8) misc_r |= rtc_date;            // 0xF20
+`endif
+        if (wa[11:0] == 12'h3C9) misc_r |= {rtc_valid, 7'd0, rtc_time[23:0]};   // 0xF24
     end
 
+`ifndef ALTERA_RESERVED_QIS
+    // simulation, +idchk: a program that reads one of the two words (NO_ID on or off)
+    always_ff @(posedge clk) if ($test$plusargs("idchk") && !rst && io_req && !io_we && dev == D_MISC && (wa[11:0] == 12'h3C4 || wa[11:0] == 12'h3C5))
+        $error("nds_io: the ARM%0d reads 0x04000F%h, a word NO_ID drops", a9 ? 9 : 7, {wa[5:0], 2'b00});
+`endif
     // ---------------------------------------------------------------- answer
     dev_t        dev_q;
     logic [31:0] misc_q;
@@ -382,7 +493,7 @@ module nds_io #(
     logic        snd_stub, snd_cnt;
     always_ff @(posedge clk) begin
         io_ack <= 1'b0;
-        if (rst) begin dev_q <= D_NONE; snd_wait <= 1'b0; gx_wait <= 1'b0; gxp_done <= 1'b0; end
+        if (rst) begin dev_q <= D_NONE; snd_wait <= 1'b0; gx_wait <= 1'b0; gxp_done <= 1'b0; vc_wait <= 1'b0; end
         else begin
             if (io_req) begin
                 dev_q <= dev;
@@ -391,9 +502,11 @@ module nds_io #(
                 snd_cnt  <= wa[1:0] == 2'd0;               // SOUNDxCNT word (channel stride 16 bytes)
                 if (dev == D_SND || dev == D_WIFI) snd_wait <= 1'b1;
                 else if (dev == D_GX) gx_wait <= 1'b1;
+                else if (io_we && dev == D_MISC && vc_hold) vc_wait <= 1'b1;
                 else io_ack <= 1'b1;
             end
             if (snd_wait && (dev_q == D_WIFI ? wf_ack : snd_ack)) begin snd_wait <= 1'b0; io_ack <= 1'b1; end
+            if (vc_wait && !vr_busy) begin vc_wait <= 1'b0; io_ack <= 1'b1; end
             // the geometry engine: its own wait, so a parked read's answer (gx_park) goes to gxp_done while other
             // devices are answered; unparked as before (dev_q is still D_GX: no other request came meanwhile)
             gxp_done <= 1'b0;
@@ -413,8 +526,29 @@ module nds_io #(
 `else
     assign gxp_rdata = gx_rdata;
 `endif
+    // RDZ: the gates of the words that are not 0 by themselves. (gxp_done's word is taken from gx_rdata directly)
+`ifdef IO_RDZ_GX_MUT
+    assign gx_on = RDZ && dev_q == D_GX;                                    // (mutant: the engine's last word stays on io_rdata)
+`else
+    assign gx_on = RDZ && io_ack && dev_q == D_GX;
+`endif
+    wire  on_rtc = io_ack && dev_q == D_RTC;
+    assign wf_on = RDZ && io_ack && dev_q == D_WIFI;
+    wire  on_mi = io_ack && dev_q == D_MISC && (snd_stub || !MR_X);         // (nds_io's own word: never with MR_X and the real sound)
+    // one cell a bit: the display's word (three signals above, five below), the sound engine's and above the card's and SPI's
+    wire  [31:0] rd_b;
+    generate if (RDZ) begin : g_rdz
+        (* keep = 1 *) wire [31:0] rd_k;
+        assign rd_k = disp_rdata | snd_rdata | {cart_rdata[31:16] | spi_rdata[31:16], 16'd0};
+        assign rd_b = rd_k;
+    end else begin : g_nrdz
+        assign rd_b = 32'd0;
+    end endgenerate
+    // (wf_rdata: nds_top's, 0 but in wf_on's clock; the clock's word is a byte)
+    assign io_rdlo = RDZ ? cart_rdata[15:0] | spi_rdata[15:0] | ({16{on_rtc}} & rtc_rdata[15:0]) | wf_rdata[15:0] : 16'd0;
     always_comb begin
-        unique case (dev_q)
+        if (RDZ) io_rdata = sys_rdata | rd_b | ({32{on_mi}} & (snd_stub ? (snd_cnt ? {1'b0, snd_q[30:0]} : snd_q) : misc_q | mr_q));
+        else unique case (dev_q)
             D_SYS:  io_rdata = sys_rdata;
             D_DISP: io_rdata = disp_rdata;
             D_CART: io_rdata = cart_rdata;
@@ -423,8 +557,18 @@ module nds_io #(
             D_SND:  io_rdata = snd_rdata;
             D_GX:   io_rdata = gx_rdata;
             D_WIFI: io_rdata = wf_rdata;
-            D_MISC: io_rdata = snd_stub ? (snd_cnt ? {1'b0, snd_q[30:0]} : snd_q) : misc_q | mr_q;
+            D_MISC: io_rdata = snd_stub ? (snd_cnt ? {1'b0, snd_q[30:0]} : snd_q) : MR_X ? sys_rdata : misc_q | mr_q;
             default: io_rdata = 32'd0;
         endcase
     end
+    // synthesis translate_off
+    // (a request that the fabric holds back, io_pre without io_req, already shows nds_sys's word: it loads nothing then; nds_fabric checks that)
+    logic rz_held; always_ff @(posedge clk) rz_held <= io_pre && !io_req;
+    always_ff @(posedge clk) if (RDZ && !rst && !io_ack && ((rz_held ? 32'd0 : sys_rdata) | disp_rdata | cart_rdata | spi_rdata) != 32'd0)
+        $error("nds_io RDZ: a device's word is not 0 outside its answer (nds_sys %08x, nds_disp %08x, nds_cart %08x, nds_spi %08x)", sys_rdata, disp_rdata, cart_rdata, spi_rdata);
+    always_ff @(posedge clk) if (RDZ && !rst && (wf_rdata[31:16] != 16'd0 || rtc_rdata[31:16] != 16'd0 || (!wf_on && wf_rdata != 32'd0)))
+        $error("nds_io RDZ: a word outside the half that is wired (WiFi %08x, clock %08x)", wf_rdata, rtc_rdata);
+    always_ff @(posedge clk) if (RDZ && !rst && snd_rdata != 32'd0 && dev_q != D_SND) $error("nds_io RDZ: the sound engine's word %08x stays on (device %0d)", snd_rdata, dev_q);
+    always_ff @(posedge clk) if (MR_X && !rst && io_req && dev == D_SYS && mr_mk != '1) $error("nds_io MR_X: a word of nds_sys's is masked (%08x)", mr_mk);
+    // synthesis translate_on
 endmodule

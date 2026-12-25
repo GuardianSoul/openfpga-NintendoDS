@@ -10,7 +10,7 @@ ref=${1:-HEAD}; seeds=${2:-6}; reqs=${3:-3000}; mut=${4:-}
 out=build/bw_eq${mut:+_$mut}; rm -rf "$out"; mkdir -p "$out"
 git show "$ref:rtl/pocket/nds_psram.sv" | sed -E 's/\bmodule nds_psram\b/module old_nds_psram/; s/\bnds_pq_psram2\b/old_nds_pq_psram2/g;
     s/\bmodule nds_pq_cap\b/module old_nds_pq_cap/; s/\bnds_pq_cap (chip[01])/old_nds_pq_cap \1/g' > "$out/old.sv"
-nice -n 10 verilator --binary --timing -O2 -j 3 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
+nice -n 10 tools/verilator-locked --binary --timing -O2 -j 3 -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-MULTIDRIVEN \
     --top-module tb_bw -GSTREAM=1 -GCWF=1 -GBW_EARLY=1 -GSBW=${SBW:-1} -DBW_REF ${mut:+-D$mut} --Mdir "$out/obj" \
     rtl/mem/psx_pq_psram.sv rtl/pocket/nds_psram.sv "$out/old.sv" sim/phase1/cram_model.sv sim/phase1/sim_prims.sv \
     sim/pocket/psram_eq/tb_h1_eq.sv sim/pocket/psram_eq/tb_bw.sv > "$out/build.log" 2>&1 || { grep -E "%Error" "$out/build.log" | head >&2; exit 2; }

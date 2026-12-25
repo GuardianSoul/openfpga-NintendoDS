@@ -5,8 +5,9 @@
 // the port turns to the other client only when its owner requests nothing and has no read words still due
 // (words can come before a request's c_ready, so they are counted per request: + n at its c_ready, - 1 a
 // word). B waits while A is busy; A waits for B's single reads only while the save is read back.
+// BLOW = 1: while b_low is up (the save's ring runs low) A begins no new request; one the port has seen ends as it would.
 `default_nettype none
-module nds_bport_share (
+module nds_bport_share #(parameter bit BLOW = 0) (
     input wire clk, reset,
     // client A
     input wire a_valid, a_write, a_quad,
@@ -23,13 +24,22 @@ module nds_bport_share (
     output wire [23:0] c_addr,
     output wire [31:0] c_wdata,
     output wire [3:0] c_be,
-    input wire c_ready, r_valid
+    input wire c_ready, r_valid,
+    input wire b_low,                       // (BLOW) a register
+    output wire b_own                       // B's request is the port's (before the port sees it, until its word is back)
 );
     reg own_b = 0;                          // B owns the port
     reg signed [4:0] due = 0;               // read words still due to the owner
-    wire idle_a = !a_valid && due == 0 && !c_ready;
+    reg a_in = 0;                           // (BLOW) A's request is at the port: it stays there until its c_ready
+`ifdef SHARE_LOW_MUT
+    wire a_go = a_valid && !(BLOW && b_low);                    // (mutant: a request the port has seen is withdrawn)
+`else
+    wire a_go = a_valid && !(BLOW && b_low && !a_in);
+`endif
+    wire idle_a = !a_go && due == 0 && !c_ready;
     wire idle_b = !b_valid && due == 0 && !c_ready;
     always @(posedge clk) begin
+        a_in <= BLOW && !reset && !own_b && a_go && !c_ready;
         if (reset) begin own_b <= 0; due <= 0; end
         else begin
             due <= due + (c_ready && !c_write ? (own_b ? 5'sd1 : a_quad ? 5'sd4 : 5'sd1) : 5'sd0) - (r_valid ? 5'sd1 : 5'sd0);
@@ -37,7 +47,8 @@ module nds_bport_share (
             else if (own_b && idle_b) own_b <= 0;
         end
     end
-    assign c_valid = own_b ? b_valid : a_valid;
+    assign b_own = own_b;
+    assign c_valid = own_b ? b_valid : a_go;
     assign c_write = own_b ? 1'b0 : a_write;
     assign c_quad = own_b ? 1'b0 : a_quad;
     assign c_addr = own_b ? b_addr : a_addr;
