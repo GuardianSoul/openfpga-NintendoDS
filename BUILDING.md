@@ -9,8 +9,6 @@
   the Makefile looks in `build/tools/oss-cad-suite/bin`, or set `TOOLS=`)
 - For the boot program and the CPU test images: clang, ld.lld and
   llvm-objcopy
-- For the DS test programs in `sw/hwref` (optional): devkitPro's devkitARM,
-  libnds and calico
 - For the plugin in `tools/pocket-plugin` (optional): Rust with the
   `wasm32-wasip1` target
 
@@ -69,7 +67,7 @@ of how each part was checked, but may need their paths adjusted.
 | `rtl/pocket`, `rtl/mem`, `rtl/apf`, `rtl/serv` | The Pocket side: top level, memory controllers, video, audio, controls, data slots, and the shell CPU |
 | `sw/boot`, `sw/scpu`, `sw/savestate` | The boot program, the shell CPU's firmware and the save state program |
 | `sw/cheats` | The cheat program |
-| `sw/hwref`, `tools/hwref` | Test programs for a real DS and their analysis tools |
+| `tools/hwref` | Analysis tools for the [DS test programs](https://github.com/GuardianSoul/nds-hardware-tests), which have their own repository |
 | `sim/` | Testbenches, golden models and equivalence checks |
 | `tools/` | The melonDS census, packaging, settings, plugin and analysis tools |
 | `scripts/` | Build scripts |

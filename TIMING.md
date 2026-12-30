@@ -1,6 +1,6 @@
 # Timing: the Pocket core against a real DS
 
-0.6.0 test build (Pocket build #4517, source 5836ec8c0) against a real DS, with the same test ROM (`hwref.nds`, `sw/hwref`). The 0.5.6 column is the 0.5.6 release build (#4122), the same test. Each probe times its operation with the console's own timers. On the Pocket the results go into the game save (the core has no flashcart SD) and are decoded with `tools/hwref/sav_extract.py`.
+0.6.0 test build (Pocket build #4517, source 5836ec8c0) against a real DS, with the same test ROM (`hwref.nds`; its parts are in [nds-hardware-tests](https://github.com/GuardianSoul/nds-hardware-tests)). The 0.5.6 column is the 0.5.6 release build (#4122), the same test. Each probe times its operation with the console's own timers. On the Pocket the results go into the game save (the core has no flashcart SD) and are decoded with `tools/hwref/sav_extract.py`.
 
 0.6.0 itself is a later build (#4558). After this run, a memory path and the way the 2D engine keeps its tiles changed. Those changes are not in these figures.
 

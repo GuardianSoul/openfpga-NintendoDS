@@ -9,6 +9,10 @@ itself (both CPUs, the memory system, the 2D and 3D engines, sound and the
 other hardware) was written from scratch for this core, against
 [measurements of a real DS](TIMING.md).
 
+**Developers:** the test ROMs behind those measurements and the results from a
+real DS are in [nds-hardware-tests](https://github.com/GuardianSoul/nds-hardware-tests),
+for use with any DS core or emulator.
+
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/guardiansoul7)
 
 > **Status (0.6.0):** Many games boot and play, with sound, saves and all of the
@@ -367,6 +371,17 @@ row in [TIMING.md](TIMING.md). The main differences as of 0.6.0:
 - The display mode that shows a picture straight from main memory is missing. No
   game is known to use it.
 
+## Hardware tests for developers
+
+[nds-hardware-tests](https://github.com/GuardianSoul/nds-hardware-tests) has the
+programs that measured the DS for this core, ready to run on a flashcart, in an
+emulator or on another core:
+
+- 34 test ROMs with their source: CPU and memory timing, caches, DMA, 2D, 3D
+  and sound
+- what a real DS gave for them, and a script that compares your run with it
+- the rules those results show
+
 ## Building from source
 
 See [BUILDING.md](BUILDING.md).
@@ -386,7 +401,9 @@ DS and tested builds on a Pocket. Review the code with that origin in mind.
 **Real hardware first.** The target is the DS hardware, including its
 timing, not an emulator's shortcuts:
 
-- The test programs in `sw/hwref` time and check the DS's behavior:
+- The test programs in
+  [nds-hardware-tests](https://github.com/GuardianSoul/nds-hardware-tests)
+  time and check the DS's behavior:
   instruction and memory costs, caches, DMA, the geometry and 3D engines,
   the 2D engine, sound and more.
 - They ran on a DS and a DS Lite from a SuperCard DSTWO and saved their

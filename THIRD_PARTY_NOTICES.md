@@ -122,7 +122,6 @@ because of that closeness the core is GPL-3.0-or-later, the same license.
 | `tools/melonds-census` | A patched build of melonDS (pinned submodule `references/melonDS`) with observer hooks and DS-measured rule patches | GPL-3.0-or-later |
 | `sim/gpu2d/golden2d.cpp`, `sim/gpu3d/golden.cpp`, `sim/*/melonds_shim/`, `sim/sys/golden_sys.h` | Golden models built on or copied from melonDS | GPL-3.0-or-later |
 | `tools/pocket-plugin` | Pocket Sync / pupdate plugin. Its game list is generated from melonDS's `ROMList.cpp`; its Rust crates are listed in its own `THIRD_PARTY_LICENSES.md` | GPL-3.0-or-later |
-| `sw/hwref` | DS test programs, built with devkitARM, libnds and calico from [devkitPro](https://devkitpro.org) (not included) | This project's code: GPL-3.0-or-later |
 | `make fetch-tests` | Downloads the CPU test ROM sources jsmolka/gba-tests, destoer/armwrestler-gba-fixed and RockPolish/rockwrestler at pinned revisions into `local-assets/` (not included) | Their own licenses |
 
 ## References
@@ -131,7 +130,7 @@ Used to design and check the core. None of their code is in it.
 
 | Project | Authors | License | Used for |
 |---|---|---|---|
-| A real Nintendo DS and DS Lite | — | — | The ground truth: the test programs in `sw/hwref` measured timing and behavior on real hardware, run from a SuperCard DSTWO |
+| A real Nintendo DS and DS Lite | — | — | The ground truth: the [test programs](https://github.com/GuardianSoul/nds-hardware-tests) measured timing and behavior on real hardware, run from a SuperCard DSTWO |
 | [GBATEK](https://problemkaputt.de/gbatek.htm) | Martin Korth | Documentation | DS hardware reference, including KEY1 |
 | [GBA_MiSTer](https://github.com/MiSTer-devel/GBA_MiSTer) | Robert Peip (FPGAzumSpass) and contributors | GPL-2.0 | Its ARM7, 2D, DMA, timer and sound blocks were synthesized for the Pocket's chip to estimate what the DS's blocks of the same kind would cost: the first area budget |
 | [Nitro_DarkSide](https://github.com/MiSTfits-devel/Nitro_DarkSide) | MiSTfits-devel contributors | GPL-3.0 | A MiSTer DS core without 3D. Its published fits (about 41,500 ALMs) showed how much denser a Pocket DS had to be, and shaped the sound engine and memory layout. The OBJ line-buffer idea came from the MiSTer cores |
