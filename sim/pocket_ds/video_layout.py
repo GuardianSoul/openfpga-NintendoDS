@@ -21,10 +21,10 @@ MUT = [("{~d[7], d[6:1]}", "{d[7], d[6:1]}"),                                   
        ("live_eng = gen_layout == 2'd2 || big_b", "live_eng = gen_layout == 2'd2"),  # Large Bottom shows the top screen large
        ("S21 && s21b_l ? 13'd1543", "S21 && s21_l ? 13'd1543"),                     # Large Top's short lines 1,544 again: its tail at VS
        ("(lead_line && !(lt_lead && h))", "lead_line"),                               # Large Top: DS line 2's second half's HS back (579 HS)
-       ("s21_l && (obuf || (lt_lead && !h))", "s21_l && obuf"),                       # Large Top: VS and the lead line slow again
+       ("(s21_l && (obuf || (lt_lead && !h)))", "(s21_l && obuf)"),                       # Large Top: VS and the lead line slow again
        ("dbl_l ? d[10:9] == 2'd0 :", "dbl_l ? !d[9] :"),                              # the fast lead half line's DE again at its end
        ("wire top_l = new_px_line ? swap : sw_held;", "wire top_l = top_a;"),
-       ("(obuf || pic_line || black) && !(pad_now && !pad_q)", "(obuf || pic_line || black)"),   # every pad out: switches odd (963)
+       ("(obuf || pic_line || black) && !(pad_now && !pad_s)", "(obuf || pic_line || black)"),   # every pad out: switches odd (963)
        ("wire ld = lead_line && !h && !obuf;", "wire ld = lead_line && !h;"),        # the lead VS inside Large Bottom's last short line
        ("if (t_first) pad_q <= dpar;", "if (t_first) pad_q <= 1'b1;")]               # (the same, by the latch)           # the game's screen swap taken per frame, not per line
 os.environ['PATH'] += ':' + str(Path.cwd() / 'build/tools/oss-cad-suite/bin')

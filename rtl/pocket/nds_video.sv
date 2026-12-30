@@ -320,12 +320,13 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000, parameter bit VID2X = 0
     // the next canvas's settings are taken: in the second half of the pad line, or as the canvas layout starts (or ends)
     wire cv_take = (line_start && vcount == 2 && !(cv_l && cv_g)) || (cv_l && !act && pad_line && h);
     reg dpar = 0, pad_q = 0;                                 // (the output's, below)
+    wire pad_s = t_first ? dpar : pad_q;                     // (from the line's first clock on: its HS is there)
     // the canvas's lines: from its lead line's VS to its pad line. A canvas that started before DS line 0 stops there when
     // the layout changes away, at an even number of lines (EVEN_LINES, below)
 `ifdef NDS_VIDEO_CUT_MUT
     wire pic_line = cv_l ? act && !lead_line && !pad_line : live_line;      // (mutant: it runs into the next layout)
 `else
-    wire pic_line = cv_l ? act && !lead_line && !pad_line && (cv_g || pad_q) : live_line;
+    wire pic_line = cv_l ? act && !lead_line && !pad_line && (cv_g || pad_s) : live_line;
 `endif
     wire pip_vis = pip_l && pic_line;
     wire pip_fetch = pip_l && t_first && qy_in;
@@ -381,7 +382,9 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000, parameter bit VID2X = 0
     // (k FF), and its second half without HS: the frame starts as Large Bottom's and has one HS per DE line (NDSPlay060b:
     // 579 HS for 578 DE lines, VS and the lead slow, and the first line still flickered on the Pocket)
     wire lt_lead = S21 && s21_l && !s21b_l && dl == 2;
-    wire fast = VID2X && S21 && s21_l && (obuf || (lt_lead && !h));
+    // (a canvas's lead line too, and one HS per DE line below: it had up to 620 HS for its 462 DE lines, and on the Pocket the right
+    // half of its first row could stay red, seen on dark screens)
+    wire fast = VID2X && S21 && ((s21_l && (obuf || (lt_lead && !h))) || (cv_l && lead_line && !h && !obuf));
     wire [1:0] m = dl[1:0] + 2'd1;          // the picture line dl - 3's low bits
     // d, the output pixel: one subtraction, from t's pixel clocks, for every kind of line. Wide enough that its top bits
     // are the DE window, so no compares: 256 pixels from clock 400 of a DS line, 240 of a short one (16 with the gap), and
@@ -409,14 +412,14 @@ module nds_video #(parameter [23:0] BUF_W = 24'h38_0000, parameter bit VID2X = 0
 `ifdef NDS_VIDEO_PAD_MUT
     wire show = obuf || pic_line || black;             // (mutant: every pad line out)
 `else
-    wire show = (obuf || pic_line || black) && !(pad_now && !pad_q);   // this line has DE, and the slot word after it
+    wire show = (obuf || pic_line || black) && !(pad_now && !pad_s);   // this line has DE, and the slot word after it
 `endif
     always @(posedge clk) if (t_first) pad_q <= dpar;
     // the lead line's VS waits for a run of short lines to end (Large Bottom's run reaches DS line 2: a switch from it put
     // the next layout's VS inside its last line, and another at that line's end)
     wire ld = lead_line && !h && !obuf;
     wire de0 = show && win;
-    wire hs0 = pc == (ld || vs_k ? 11'd4 : 11'd0) && (obuf || layout != 0 || live_line || (lead_line && !(lt_lead && h)));
+    wire hs0 = pc == (ld || vs_k ? 11'd4 : 11'd0) && (cv_l ? show : obuf || layout != 0 || live_line || (lead_line && !(lt_lead && h)));    // (a canvas: one HS per DE line)
     wire vs0 = (ld || vs_k) && pc == 0;
     wire slot0 = show && d[7:0] == 0 && d[10:8] == (dbl_l ? 3'd2 : 3'd1);
     // a Picture in Picture pixel (or the marks'): columns 0-255, 256-511 or, in the middle, 128-383

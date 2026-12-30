@@ -26,7 +26,7 @@ module tb_pip;
         .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .line_start, .vcount, .swap, .frame_pulse(fp), .w_req, .w_addr, .w_data, .w_ack, .w_hot,
         .r_req, .r_addr, .r_ack, .r_rvalid, .r_rdata, .underruns(under), .layout(lay), .rgb, .de, .hs, .vs, .skip);
     integer cyc = 0, hc = 0, vc = 262, frames = 0, left = 0, wait_r = 0, wait_w = 0, i, at = 100, hold = 5, since = 0, errs = 0, vph = 0;
-    integer canv_n = 0, canv_f = 0, odd_n = 0, ivals = 0, len_bad = 0, pix_bad = 0, seen = 0, cards = 0, per_bad = 0, slow = 0, long_n = 0, chk [0:79], hid [0:1], moved [0:7], noshow = 0, miss = 0, leak = 0;
+    integer hs_bad = 0, canv_n = 0, canv_f = 0, odd_n = 0, ivals = 0, len_bad = 0, pix_bad = 0, seen = 0, cards = 0, per_bad = 0, slow = 0, long_n = 0, chk [0:79], hid [0:1], moved [0:7], noshow = 0, miss = 0, leak = 0;
     reg fire = 0, canv = 0, shown = 0, mark = 0, big = 0; reg [2:0] place = 0, al = 0;
     reg [6:0] comb = 0;                     // every place, transparency and large screen, each shown from hidden
     // the settings' history: {canvas, marks, small screen (or the marks' picture), place, transparency (4: 100%)} from cycle ct on
@@ -124,6 +124,7 @@ module tb_pip;
                         if (row + 1 != 462) begin len_bad++; if (len_bad < 8) $display("LEN from DS frame %0d: %0d DE lines", fr_vs, row + 1); end
                         if (cyc - vs_cyc > 290 * 4260) if (vs_vc < 10 && vc > 200 && vc < 240) long_n++; else begin slow++; if (slow < 8) $display("SLOW from DS frame %0d line %0d: %0d DS lines to the next VS", fr_vs, vs_vc, (cyc - vs_cyc) / 4260); end
                         check();
+                        if (hs_n != row + 1) begin hs_bad++; if (hs_bad < 4) $display("HS from DS frame %0d: %0d HS for %0d DE lines", fr_vs, hs_n, row + 1); end
                     end else was_hid = 0;
                 end
                 vs_cyc = cyc; vs_vc = vc; fr_vs = frames; vs_canv = canv && frames > canv_f ? canv_n : -1; row = -1; hs_n = 0; wbad = 0; w0 = de_end;
@@ -204,8 +205,8 @@ module tb_pip;
     endtask
     task report();
         count();
-        $display("%s: %0d canvases checked, every one while the layout was on (%0d with the marks, %0d + %0d hidden, %0d without the small screen after the marks; %0d of 80 places x transparencies x large screens from hidden and 8 places before not seen), %0d wrong pixels, %0d with a wrong width or slot, %0d of a wrong length, %0d late lines, %0d late canvases (%0d from a bottom to a top place), %0d settings left; %0d VS intervals, %0d odd; outputs %h",
-            pix_bad == 0 && len_bad == 0 && odd_n == 0 && under == 0 && per_bad == 0 && slow == 0 && leak == 0 && seen > 50 && cards > 2 && hid[0] > 2 && hid[1] > 2 && miss == 0 ? "PIP PASS" : "PIP FAIL",
-            seen, cards, hid[0], hid[1], noshow, miss, pix_bad, per_bad, len_bad, under, slow, long_n, leak, ivals, odd_n, sum);
+        $display("%s: %0d canvases checked, every one while the layout was on (%0d with the marks, %0d + %0d hidden, %0d without the small screen after the marks; %0d of 80 places x transparencies x large screens from hidden and 8 places before not seen), %0d wrong pixels, %0d with a wrong width or slot, %0d of a wrong length, %0d late lines, %0d late canvases (%0d from a bottom to a top place), %0d settings left; %0d canvases without one HS per DE line; %0d VS intervals, %0d odd; outputs %h",
+            pix_bad == 0 && len_bad == 0 && odd_n == 0 && under == 0 && per_bad == 0 && slow == 0 && leak == 0 && hs_bad == 0 && seen > 50 && cards > 2 && hid[0] > 2 && hid[1] > 2 && miss == 0 ? "PIP PASS" : "PIP FAIL",
+            seen, cards, hid[0], hid[1], noshow, miss, pix_bad, per_bad, len_bad, under, slow, long_n, leak, hs_bad, ivals, odd_n, sum);
     endtask
 endmodule

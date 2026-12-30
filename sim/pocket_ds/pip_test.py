@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Picture in Picture's canvas (tb_pip.sv): passes on the tree's nds_video.sv, fails on each planted bug.
     sim/pocket_ds/pip_test.py [--no-mutants | --only-mutants] [--only=TEXT] [--dump DIR] [+ph=N]
-A planted bug counts as caught only if its run ends with a report of wrong pixels, widths, lengths, late lines or odd
-intervals, canvases that come late or settings left in another layout (200 frames, then 900 and the walk through what those
+A planted bug counts as caught only if its run ends with a report of wrong pixels, widths, lengths, HS counts, late lines or odd
+intervals, canvases that come late or settings left in another layout (200 frames in two phases of the pixel clock, then 900 and the walk through what those
 left unseen), and the clean source reports none of them over the same frames."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,10 @@ MUT = [  # (what it breaks, today's text, the planted bug)
     ("bottom starts a line early", "p_top ? 9'd227 : 9'd136", "p_top ? 9'd227 : 9'd135"),
     ("top starts a line late", "p_top ? 9'd227 : 9'd136", "p_top ? 9'd228 : 9'd136"),
     ("the marks start as the left place", "!cv_g || card_l ? 9'd2 :", "!cv_g ? 9'd2 :"),
-    ("a cut canvas runs on: an odd interval", "&& (cv_g || pad_q) : live_line", ": live_line"),
+    ("a cut canvas runs on: an odd interval", "&& (cv_g || pad_s) : live_line", ": live_line"),
+    # one HS per DE line (the red half row, 2026-12-29)
+    ("an HS on every line, shown or not", "(cv_l ? show : obuf ||", "(obuf ||"),
+    ("the pad line without its HS", "wire pad_s = t_first ? dpar : pad_q;", "wire pad_s = pad_q;"),
     ("the bottom places a frame old", "fpar ^ (cv_g && !card_l && !p_mid)", "fpar ^ (cv_g && !card_l && p_top)"),
     ("bottom and top from the other buffer", "fpar ^ (cv_g && !card_l && !p_mid)", "fpar"),
     ("the canvas never ends for the place", "if (reset || !cv_l || pad_line) act", "if (reset || !cv_l) act"),
@@ -86,7 +89,7 @@ ONLY = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--only=')
 MUT = [m for m in MUT if ONLY in m[0] + m[1]]; SAME = [m for m in SAME if ONLY in m[0] + m[1]]
 if '--dump' in sys.argv: args.append('+dump=' + sys.argv[sys.argv.index('--dump') + 1])
 SUM = re.compile(r'outputs ([0-9a-f]{8})')
-REP = re.compile(r'PIP (?:PASS|FAIL): .*? (\d+) wrong pixels, (\d+) with a wrong width or slot, (\d+) of a wrong length, (\d+) late lines, (\d+) late canvases .*?(\d+) settings left; (\d+) VS intervals, (\d+) odd')
+REP = re.compile(r'PIP (?:PASS|FAIL): .*? (\d+) wrong pixels, (\d+) with a wrong width or slot, (\d+) of a wrong length, (\d+) late lines, (\d+) late canvases .*?(\d+) settings left; (\d+) canvases without one HS per DE line; (\d+) VS intervals, (\d+) odd')
 
 
 def build(src, d):
@@ -97,7 +100,8 @@ def build(src, d):
     return d
 
 
-RUNS = {200: ['+frames=200', '+walk=0'], 900: ['+frames=900']}     # (900: and the walk)
+RUNS = {200: ['+frames=200', '+walk=0'], 'ph 3, 200': ['+frames=200', '+walk=0', '+ph=3'], 900: ['+frames=900']}     # (900: and the walk; ph 3: the pixel clock's
+# phase in which a line's HS is taken in its first clock)
 def go(d, a=()): return subprocess.run(['nice', '-n', '10', str(d / 'obj/Vtb_pip'), *a], capture_output=True, text=True).stdout
 
 
@@ -105,11 +109,11 @@ def faults(o):
     m = REP.search(o)
     if not m: return None                       # no report: neither clean nor caught
     n = [int(x) for x in m.groups()]
-    return ', '.join(f'{v} {k}' for v, k in zip(n[:6] + n[7:], ('pixels', 'widths/slots', 'lengths', 'late lines', 'late canvases', 'settings left', 'odd')) if v)
+    return ', '.join(f'{v} {k}' for v, k in zip(n[:7] + n[8:], ('pixels', 'widths/slots', 'lengths', 'late lines', 'late canvases', 'settings left', 'HS counts', 'odd')) if v)
 
 
 def mutant(d):
-    for f in (200, 900):
+    for f in RUNS:
         w = faults(go(d, RUNS[f]))
         if w is None: return False, f'no report at {f} frames'
         if w: return True, f'{f} frames: {w}'
@@ -121,8 +125,8 @@ for _, a, _ in MUT + SAME: assert good.count(a) == 1, (good.count(a), a)
 g = build(good, D / 'good')
 if '--only-mutants' not in sys.argv: out = go(g, args); print(out[-1500:], flush=True); bad = 'PIP PASS' not in out
 if not bad and '--no-mutants' not in sys.argv:
-    with ThreadPoolExecutor(2) as ex: outs = [ex.submit(go, g, RUNS[f]) for f in (200, 900)]
-    for f, o in zip((200, 900), outs):
+    with ThreadPoolExecutor(2) as ex: outs = [ex.submit(go, g, RUNS[f]) for f in RUNS]
+    for f, o in zip(RUNS, outs):
         o = o.result(); print(o[-1500:]); bad |= f == 900 and 'PIP PASS' not in o; w = faults(o); ref = SUM.findall(o); print(f'clean, {f} frames: {w if w else "no report" if w is None else "nothing wrong"}', flush=True); bad |= w != ''
     if bad: sys.exit('the clean source is not clean: the planted bugs prove nothing')
     n = 0

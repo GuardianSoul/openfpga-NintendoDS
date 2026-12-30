@@ -39,7 +39,7 @@ MUT_NEW = [("wire ph = VID2X ? ph2 && vt_s :", "wire ph = VID2X ? ph2 && !vt_s :
 # with -GSAME=1 (the old side the same parameters, a REF that has them): STK_FLIP's copy of the top screen from the live RAM
 MUT_SAME = [("S21 && s21b_l ? 13'd1543", "S21 ? 13'd1543"),                           # the stacked short lines 1,544 too
             ("s21_l && (obuf || (lt_lead && !h))", "(s21_l && obuf || dl == 2 && !h)"),  # Large Top's fast lead line in every layout
-            ("&& !(pad_now && !pad_q)", "&& !(pad_now && pad_q)"),                     # the even-interval pad gate inverted
+            ("&& !(pad_now && !pad_s)", "&& !(pad_now && pad_s)"),                     # the even-interval pad gate inverted
             ("if (w_rd_d) w_hold", "if (w_rd) w_hold"),                                 # the even pixel held a clock early
             ("{w_line[1:0], wi, !w_rd}", "{w_line[1:0], wi, w_rd}"),                      # the pair's order
             ("wsel && !(STK_FLIP && sflip_g && !px_scr)", "wsel")]                        # the top screen into the stage too
