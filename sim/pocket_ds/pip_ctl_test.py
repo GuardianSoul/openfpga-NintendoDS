@@ -27,8 +27,11 @@ MUT = [("wire dp_go = |dpc && !dpc_q;", "wire dp_go = |dpc;"), ("pip_on && !pip_
        ("pip_pos <= 3'd1; pip_alpha <= 0;", "pip_pos <= 3'd0; pip_alpha <= 0;")]
 D = ROOT / 'build/pip_ctl'; good = (ROOT / 'rtl/pocket/nds_controls.sv').read_text(); pad = (ROOT / 'rtl/pocket/psx_pocket_pad_combo.sv').read_text()
 # ... in the pad: the soft reset kept from the game, by one shoulder let through; START given to the game when SELECT comes up first; a tap of SELECT after it
-PAD = [("keys_cpu[L1]&keys_cpu[R1]", "1'b0"), ("keys_cpu[L1]&keys_cpu[R1]", "(keys_cpu[L1]|keys_cpu[R1])"), ("(dpad_held|start_kept);\n            keys", "1'b0;\n            keys"), ("(|keys_cpu[3:0]|start)", "(|keys_cpu[3:0])"),
-       ("start_pass=start&(!dpad_combo_enable|", "start_pass=start&(1'b1|")]
+PAD = [("keys_cpu[L1]&keys_cpu[R1]", "1'b0"), ("keys_cpu[L1]&keys_cpu[R1]", "(keys_cpu[L1]|keys_cpu[R1])"), ("(dpad_held|start_kept);\n            keys", "1'b0;\n            keys"), ("(|dpad_c|start)", "(|dpad_c)"),
+       ("start_pass=start&(!dpad_combo_enable|", "start_pass=start&(1'b1|"),
+       # held from before SELECT: taken from the game, a combo all the same, for good
+       ("held_back[3]|early[1]", "held_back[3]"), ("held_back[5]|early[3]", "held_back[5]"), ("held_back[4]|early[2]", "held_back[4]"), ("held_back[2]|early[0]", "held_back[2]"), ("{4{!dpad_held}}|early_d", "{4{!dpad_held}}"),
+       ("keys&~{early,2'b00};", "keys;"), ("keys_cpu[3:0]&~early_d;", "keys_cpu[3:0];"), ("early<=keys[5:2]&(early|", "early<=(early|keys[5:2])&(early|")]
 
 
 def run(src, n, p=pad):

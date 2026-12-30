@@ -61,6 +61,11 @@ module tb_pip_ctl;
         k(SEL, 1); k(RT, 1); ck("Focused: SELECT + Right the game's", ds[RT], 1); k(RT, 0); k(START, 1); ck("Focused: SELECT + START the game's", {ds[START], ds[SEL]}, 3); k(L, 1); k(R, 1); ck("Focused: the soft reset reaches the game", {ds[START], ds[SEL], ds[L], ds[R]}, 4'hF);
         k(R, 0); k(L, 0); k(START, 0); k(SEL, 0); w(20); ck("... and does nothing here", {show, big, pos, alpha}, {2'b00, 3'd1, 3'd0});
         lr; ck("Focused: L + R shows both again", {show, big, layout}, {2'b10, 2'd0}); off = 1; w(20); lr; c(L); ck("Focused, Screen Toggle Off: nothing", {show, big}, 2'b10); off = 0; foc = 0;
+        // held from before SELECT: the game's, and no combo
+        on = 1; foc = 0; reset = 1; w(20); reset = 0; w(20);
+        for (i = A; i < A + 4; i++) begin k(i, 1); k(SEL, 1); w(900); ck("a face button held, then SELECT: still the game's", {ds[i], touch}, 2'b10); k(L, 1); k(L, 0); w(20); ck("... SELECT + L swaps under it", {ds[i], big, touch}, 3'b110); k(i, 0); k(i, 1); w(20); ck("... pressed anew: a combo, the game doesn't see it", {ds[i], touch}, 2'b01); k(i, 0); k(SEL, 0); w(20); c(A); if (big) c(L); ck("... all back", {big, touch}, 0); end
+        for (i = 0; i < 4; i++) begin k(i, 1); k(SEL, 1); w(900); ck("a direction held, then SELECT: still the game's, no step", {ds[i], pos}, {1'b1, 3'd1}); k(L, 1); k(L, 0); w(20); ck("... swaps under it", {ds[i], big, pos}, {2'b11, 3'd1}); k(i, 0); k(SEL, 0); w(20); c(L); end
+        k(L, 1); k(SEL, 1); w(20); ck("L first, then SELECT: a combo still", ds[L], 0); k(L, 0); k(SEL, 0); w(20); ck("... it swaps", big, 1); c(R);
         reset = 1; w(20); reset = 0; w(20); ck("a reset: bottom center again, solid", {alpha, pos}, 1);
         $display("%s: %0d checks, %0d wrong", bad == 0 ? "PIPCTL PASS" : "PIPCTL FAIL", n, bad); $finish;
     end

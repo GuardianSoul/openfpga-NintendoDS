@@ -24,6 +24,8 @@
 // dpad_pass (NDS_Pocket 2026-12-24): the D-pad is no combo now and reaches the game, so a direction pressed under SELECT (or in the
 // same frame) lets SELECT through at once, not after the hold window: games and cheats with SELECT + the D-pad. A direction held from
 // before SELECT (walking) does not, nor one after a combo: SELECT + L and the others stay combos.
+// A, B, X, Y and the D-pad held from before SELECT stay the game's until they come up (early): the car keeps going while SELECT + L
+// is pressed, and is no combo. L and R are one in either order.
 module psx_pocket_pad #(
     // (NDS_Pocket: in DS frames, not openfpga-PlayStation's 2^25, 2^22, 2^20 clocks: at clk_bus's 33.5 MHz the same times within a frame)
     parameter HOLD_BITS=6,  // 2^6 frames: 1.07 s, time to reach L/R/Y/A
@@ -44,6 +46,7 @@ module psx_pocket_pad #(
     localparam A=4,B=5,X=6,Y=7,L1=8,R1=9,L2=10,R2=11,L3=12,R3=13,SELECT=14;
     (* async_reg="true" *) reg [15:0] keys_meta=0,keys_cpu=0;
     reg [3:0] dpad_d=0;
+    reg [3:0] early=0,early_d=0;          // B, X, A, Y and the D-pad: down since before SELECT
     reg held=0,combo=0,passed=0,tap=0,start_kept=0;
     reg [HOLD_BITS-1:0] timer=0;
     wire select=keys_cpu[SELECT];
@@ -52,16 +55,19 @@ module psx_pocket_pad #(
     wire enabled=|combo_enable|dpad_combo_enable;
     wire modifier=select&!passed&enabled;
     wire [5:0] keys={keys_cpu[B],keys_cpu[X],keys_cpu[A],keys_cpu[Y],keys_cpu[R1],keys_cpu[L1]};
-    wire combo_key=|(keys&combo_enable)|((|keys_cpu[3:0]|start)&dpad_combo_enable);
+    wire [5:0] keys_c=keys&~{early,2'b00};                                 // the ones that can be combos
+    wire [3:0] dpad_c=keys_cpu[3:0]&~early_d;
+    wire combo_key=|(keys_c&combo_enable)|((|dpad_c|start)&dpad_combo_enable);
     wire start_pass=start&(!dpad_combo_enable|keys_cpu[L1]&keys_cpu[R1]);  // the combos end
     wire dpad_go=dpad_pass&|(keys_cpu[3:0]&~dpad_d)&!combo_key;            // a direction just pressed
     wire dpad_held=dpad_combo_enable&modifier;
     wire [5:0] held_back=combo_enable&{6{modifier}};
     always @(posedge clk1x or negedge reset_n) begin
         if(!reset_n) begin
-            keys_meta<=0;keys_cpu<=0;held<=0;combo<=0;passed<=0;tap<=0;timer<=0;start_kept<=0;dpad_d<=0;
+            keys_meta<=0;keys_cpu<=0;held<=0;combo<=0;passed<=0;tap<=0;timer<=0;start_kept<=0;dpad_d<=0;early<=0;early_d<=0;
         end else begin
             dpad_d<=keys_cpu[3:0];
+            early<=keys[5:2]&(early|{4{!select}});early_d<=keys_cpu[3:0]&(early_d|{4{!select}});
             start_kept<=start&!passed&(dpad_held|start_kept);
             keys_meta<=apf_keys;keys_cpu<=keys_meta;held<=select;
             if(select&!held) begin
@@ -83,14 +89,14 @@ module psx_pocket_pad #(
             end
         end
     end
-    assign combos=keys&held_back;
-    assign dpad_combos=keys_cpu[3:0]&{4{dpad_held}};
+    assign combos=keys_c&held_back;
+    assign dpad_combos=dpad_c&{4{dpad_held}};
     assign docked=keys_cpu[R3:L2];
-    assign buttons[3:0]=keys_cpu[3:0]&{4{!dpad_held}};
-    assign buttons[A]=keys_cpu[A]&!held_back[3];
-    assign buttons[B]=keys_cpu[B]&!held_back[5];
-    assign buttons[X]=keys_cpu[X]&!held_back[4];
-    assign buttons[Y]=keys_cpu[Y]&!held_back[2];
+    assign buttons[3:0]=keys_cpu[3:0]&({4{!dpad_held}}|early_d);
+    assign buttons[A]=keys_cpu[A]&(!held_back[3]|early[1]);
+    assign buttons[B]=keys_cpu[B]&(!held_back[5]|early[3]);
+    assign buttons[X]=keys_cpu[X]&(!held_back[4]|early[2]);
+    assign buttons[Y]=keys_cpu[Y]&(!held_back[2]|early[0]);
     assign buttons[L1]=keys_cpu[L1]&!held_back[0];
     assign buttons[R1]=keys_cpu[R1]&!held_back[1];
     assign buttons[L2]=keys_cpu[L2]|combos[0];
