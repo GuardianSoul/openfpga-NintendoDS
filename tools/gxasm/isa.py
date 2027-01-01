@@ -129,8 +129,9 @@ SLICE_N = [("xl", 2), ("md", 2), ("uh", 2), ("ps", 4), ("y", 17), ("acc", 3), ("
 NPS = ["ZERO", "VW", "Z2", "Z3", "LA0", "LA1", "LA2", "LA3", "LN", "CS", "OCM", "Z11", "SCT", "SBL", "SNX", "SYB"]
 # its conditions, at codes whose own ones it never tests: bits of R (of the word before last), of the matrix mode and the read's selector
 # (SEL: bit xarg[4:2], 5: any of its bits 10-5), SNX's end mark, no vertex outside a plane (OCMZ), the 1-dot test's switch (ZDC) and the
-# finish unit's verdict (ZDR), and the polygon or vertex list full (PVF); SIMP, the most polygons' way in one test: OCMZ, ZDC and not PVF
-NCOND = {"R0": 0, "R12": 1, "R13": 2, "R16": 3, "SEL": 4, "MB0": 5, "MB1": 6, "SEND": 7, "OCMZ": 8, "ZDC": 9, "ZDR": 12, "PVF": 14, "SIMP": 16}
+# finish unit's verdict (ZDR), and the polygon or vertex list full (PVF); SIMP, the most polygons' way in one test: OCMZ, ZDC and not PVF; FILL: Fill Screen is on and
+# the projection has a perspective
+NCOND = {"R0": 0, "R12": 1, "R13": 2, "R16": 3, "SEL": 4, "MB0": 5, "MB1": 6, "SEND": 7, "OCMZ": 8, "ZDC": 9, "ZDR": 12, "PVF": 14, "SIMP": 16, "FILL": 22}
 
 DQB = {10: 0, 16: 1, 32: 2, 64: 3}
 # DV: the (div, dqb) pairs a word may use, by code (gpu3d_gxeng decodes it): none, D64 with 10/16/32/64

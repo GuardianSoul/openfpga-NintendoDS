@@ -19,16 +19,27 @@ SRCS = ['rtl/pocket/nds_cdc.sv', 'rtl/pocket/psx_pocket_pad_combo.sv', 'rtl/pock
 # (file, old, new): each must make the test fail
 F = 'rtl/pocket/nds_controls.sv'
 MUTANTS = [
-    ('rtl/pocket/nds_controls.sv', "wire c_touch = |combos[5:2];", "wire c_touch = combos[3];"),
-    # the two SELECT switches (#746): A/B/X/Y combos always off; L/R never off; A/B/X/Y never off; the switches crossed
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{1'b0}}, {2{!combo_sel[0]}}})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{!combo_sel[1]}}, 2'b11})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({6'b111111} & {{4{1'b1}}, {2{!combo_sel[0]}}})"),
-    ('rtl/pocket/nds_controls.sv', ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})",
-     ".combo_enable({{4{!combo_sel[0]}}, {2{!combo_sel[1]}}})"),
+    # Blow leaves the cursor hidden (it shows as a microphone meanwhile, 2026-12-28)
+    (F, "&& (shown || blow);", "&& shown;"),
+    # Blow: another code; in any mode; in Mark Points; draws a gesture; the button kept by the game (in the shared line below)
+    (F, "assign g_blow[gi] = gest[4 * gi + 3] && gest[4 * gi];", "assign g_blow[gi] = gest[4 * gi + 3];"),
+    (F, "assign g_blow[gi] = gest[4 * gi + 3] && gest[4 * gi];", "assign g_blow[gi] = gest[4 * gi];"),
+    (F, "blow <= !reset && touch && !setup && |(fb & g_blow);", "blow <= !reset && !setup && |(fb & g_blow);"),
+    (F, "blow <= !reset && touch && !setup && |(fb & g_blow);", "blow <= !reset && touch && |(fb & g_blow);"),
+    (F, "!= 4'd1 && !g_blow[gi];", "!= 4'd1;"),
+    (F, "assign g_on[gi] = gest[4 * gi +: 4] != 4'd0 || setup;", "assign g_on[gi] = gest[4 * gi +: 4] != 4'd0 && !g_blow[gi] || setup;"),
+    ('rtl/pocket/nds_controls.sv', "wire c_touch = combos[3];", "wire c_touch = combos[2];"),
+    # the two SELECT switches (#746): SELECT + A always off; L/R never off; SELECT + A never off; the switches crossed. All four face buttons again
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}})",
+     ".combo_enable({4'b0000, {2{!combo_sel[0]}}})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}})",
+     ".combo_enable({2'b00, !combo_sel[1], 1'b0, 2'b11})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}})",
+     ".combo_enable({4'b0010, {2{!combo_sel[0]}}})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}})",
+     ".combo_enable({2'b00, !combo_sel[0], 1'b0, {2{!combo_sel[1]}}})"),
+    ('rtl/pocket/nds_controls.sv', ".combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}})",
+     ".combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}})"),
     ('rtl/pocket/nds_controls.sv', "assign pen = touch && (g_vis || |(fb & g_pen)) || pen_ana;",
      "assign pen = touch && g_vis || pen_ana;"),
     # gestures (A/B/X/Y in Touch Mode): Button held back; a circle that doesn't repeat while held; an 80 px
@@ -109,6 +120,10 @@ MUTANTS = [
     # the shoulders: L and R acting while held; the pair read as a step
     (F, "wire act_p = sh_go && sh == 2'b01;", "wire act_p = sh == 2'b01;"),
     (F, "wire act_r = sh_go && sh == 2'b11;", "wire act_r = 1'b0;"),
+    # SELECT + L + R's way back: none (as before 2026-12-28); always the top screen; out of Mark Points too
+    (F, "else if (act_r) layout <= layout != 2'd0 || setup ? 2'd0 : one_bot ? 2'd2 : 2'd1;", "else if (act_r) layout <= 2'd0;"),
+    (F, "else if (act_r) layout <= layout != 2'd0 || setup ? 2'd0 : one_bot ? 2'd2 : 2'd1;", "else if (act_r) layout <= layout != 2'd0 || setup ? 2'd0 : 2'd1;"),
+    (F, "else if (act_r) layout <= layout != 2'd0 || setup ? 2'd0 : one_bot ? 2'd2 : 2'd1;", "else if (act_r) layout <= layout != 2'd0 ? 2'd0 : one_bot ? 2'd2 : 2'd1;"),
     (F, "sh <= reset || !sh_held ? 2'd0 : sh | combos[1:0];", "sh <= reset || !sh_held ? 2'd0 : combos[1:0];"),
     # Picture in Picture (the buttons in full: pip_ctl_test.py): no swap; no hide; Left and Right crossed; the transparency
     # wrapping; steps while hidden; a step in Focused Screen

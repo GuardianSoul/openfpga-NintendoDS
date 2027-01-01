@@ -37,6 +37,7 @@ module core_top #(
     parameter [31:0] MS_CLOCKS = 32'd74250,
     parameter [31:0] MS_BUS_CLOCKS = 32'd33514
 ) (
+    input wire [18:0] cnt74,   // apf_top's count (core_top_ds's; not used here)
     input wire clk_74a,
     input wire clk_74b,
     inout  wire [7:0] cart_tran_bank2,

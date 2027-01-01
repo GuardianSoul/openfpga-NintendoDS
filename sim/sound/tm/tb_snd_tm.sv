@@ -81,7 +81,7 @@ module tb_snd_tm #(parameter integer TM = 31, parameter bit CAP_DS = 1, paramete
                 rd = {1'(r(4) != 0), 2'(r(4)), 2'(r(3)), 3'(r(8)), 1'b0, 7'(r(128)), 1'(r(2)), 5'd0, 2'(r(4)), 1'b0, 7'(64 + r(64))};
                 if (rs == 1) ra[1] = r(4) != 0; else if (rs == 0) ra[1:0] = r(3) != 0 ? 2'd3 : 2'(r(4));
             end else if (k < 65) begin ra = {1'b0, 4'(c), 4'd4}; rd = {8'h02, 24'($urandom) & 24'h3F_FFFC}; rs = 2; end
-            else if (k < 75) begin ra = {1'b0, 4'(c), 4'd8}; rd = {13'd0, 3'(r(4)), 16'hFFFF - 16'(100 + r(1500))}; rs = 2; end
+            else if (k < 75) begin ra = {1'b0, 4'(c), 4'd8}; rd = {16'(r(2) != 0 ? 8 + r(24) : r(4)), 16'hFFFF - 16'(100 + r(1500))}; rs = 2; end      // (loop starts of 8 words and more, too: bits 15:3)
             else if (k < 85) begin ra = {1'b0, 4'(c), 4'd12}; rd = 32'(calm != 0 ? 1 + r(12) : r(24)); rs = 2; end      // short samples: one-shots end soon
             else if (k < 90) begin ra = 9'h100; rd = {16'd0, 1'(r(10) != 0), 1'b0, 2'(r(4)), 4'(r(16)), 1'b0, 7'(r(128))}; rs = 2; end
             else if (k < 93) begin ra = 9'h108; rs = 1; rd = {2{1'(r(2)), 3'd0, 4'(r(16)), 1'(r(2)), 3'd0, 4'(r(16))}}; end

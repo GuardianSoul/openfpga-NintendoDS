@@ -26,7 +26,7 @@ module tb_spi_eq #(parameter int SEED = 1, parameter int OPS = 200000, parameter
     nds_spi_ref u_ref (.clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd_a), .irq(irq_a), .pwr_off(off_a),
         .fw_req(freq_a), .fw_addr(fa_a), .fw_ack(fack_a), .fw_rdata(fd_a), .pen, .tx, .ty,
         .kx, .ky, .ox, .oy, .pen_down(pd_a));
-    nds_spi u_new (.clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd_b), .irq(irq_b), .pwr_off(off_b),
+    nds_spi u_new (.boot(1'b0), .clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd_b), .irq(irq_b), .pwr_off(off_b),
         .fw_req(freq_b), .fw_addr(fa_b), .fw_half(HALF != 0), .fw_ack(fack_b), .fw_rdata(fd_b), .pen, .tx, .ty,
         .kx(kx[13:0]), .ky(ky[13:0]), .ox(ox[13:0]), .oy(oy[13:0]), .pen_down(pd_b));
     function automatic logic [31:0] fw_word(input logic [17:2] a);

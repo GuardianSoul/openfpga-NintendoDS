@@ -30,7 +30,8 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     // 1 (with B8): a block read's words go out on s_rvalid as they arrive
     // (a word count crosses to clk_sys, Gray-coded through two flops),
     // instead of after the whole burst is in and done_t has crossed
-    // (docs/psram-ds.md "STREAM"); 0: as before
+    // (docs/psram-ds.md "STREAM"); 0: as before. Bit 1: a 16-byte read's 4 words too;
+    // bits 2, 3, 4: one synchronizer flop, no RD state, no register behind the counters (1 clk_sys, 1 and 1 clk_mem less each)
     parameter integer STREAM = 0,
     // 1: a block read starts at its first word (s_addr[2:0], the ARM9's missed word: nds_fabric A9_CWF), and the
     // chips burst 8 words wrapping at the 32-byte line (BCR wrap on, length 8): critical word first
@@ -56,6 +57,10 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     // Single-word and byte writes stay asynchronous (mixed mode, as the card's sync reads with async writes).
     // No profile loads, timeouts or clk_mem measurement (PSB's). 0: the controller as before
     parameter integer SBW = 0,
+    // BWM (SBW without PSB, where swq is the block words' only reader): 1: the words lie in an M10K instead of the bwd MLAB, written on clk_sys and
+    // read on clk_mem at sw_kn: its address register takes swq's place, so a word comes out on the same clk_mem as from swq. The memory has another
+    // name than bwd on purpose: build_ds.sh gives what leaves bwd two clocks, and here the way from the memory to the chips has one
+    parameter integer BWM = 0,
     parameter integer SBW_LC = 6,
     // SBW alone (no PSB): when a burst write goes to the chips. 0: with its last word, as before. 1: with its first. 2: with its request,
     // a clock before that. s_wnext takes a word every clock from the clock after the request on, whoever writes (no client can hold one
@@ -111,6 +116,13 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     // bwd[0] too (wi is 0 then): no b_wdata and no 32-bit select in front of the chips
     reg bw_c = 0;
     reg [2:0] bw_k = 0;
+    localparam bit BMK = BWM != 0 && BW != 0 && SBP && !ABW;
+`ifdef ALTERA_RESERVED_QIS
+    localparam bit BWO = !BMK;               // bwd and swq go with BWM (in simulation they stay, to compare)
+`else
+    localparam bit BWO = 1'b1;
+    initial if (BWM != 0 && !BMK) $fatal(1, "nds_psram: BWM needs BW and SBW without PSB");
+`endif
     (* ramstyle = "MLAB, no_rw_check" *) reg [31:0] bwd [0:7];
     reg b_n8w = 0;                           // BW: the request is a block write (8 words from bwd)
     reg b_w4 = 0;                            // BW: ... of 4 words (held from the request, read by the mem side)
@@ -157,8 +169,13 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     reg strm = 0;
     reg [3:0] wc_g = 0;                      // mem side (below)
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *) reg [3:0] wc_s1 = 0, wc_s2 = 0;
-    wire [3:0] wc_b = {wc_s2[3], wc_s2[3] ^ wc_s2[2], wc_s2[3] ^ wc_s2[2] ^ wc_s2[1], wc_s2[3] ^ wc_s2[2] ^ wc_s2[1] ^ wc_s2[0]};
+    // STREAM bit 2: the count from the first flop. clk_mem and clk_sys are one PLL's (3:2) and the path between them is timed
+    // (build_ds.sh), so the second flop only costs a clock
+    wire [3:0] wc_x = (STREAM & 4) != 0 ? wc_s1 : wc_s2;
+    wire [3:0] wc_b = {wc_x[3], wc_x[3] ^ wc_x[2], wc_x[3] ^ wc_x[2] ^ wc_x[1], wc_x[3] ^ wc_x[2] ^ wc_x[1] ^ wc_x[0]};
     wire st_on = STREAM != 0 && B8 != 0;
+    localparam bit S4 = (STREAM & 2) != 0 && B8 != 0;
+    reg [2:0] sk = 0;                        // S4: the word of this request handed out next (tot is no multiple of 8 then)
     always @(posedge clk_sys) begin
         s_ack <= 0; s_rvalid <= 0; s_done <= 0;
         if (st_on) begin wc_s1 <= wc_g; wc_s2 <= wc_s1; end
@@ -172,6 +189,7 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
                     b_write <= 1'b1; b_n8 <= 1'b0; b_n8w <= 1'b1; b_be <= 4'hF; b_sbw <= 1'b1;
                 end
             end else if (!busy && !bw_c && s_req && !s_ack && out_n == 0 && !blk && !strm && s_n8) begin
+                sk <= 3'd0;
                 blk <= B8 == 0; half <= 0; b_write <= 1'b0; b_n8 <= B8 != 0; strm <= st_on;
                 // (BW: a block write before left b_n8w set: its chip_addr would take wi, not the critical word)
 `ifndef PSRAM_BWR_MUT
@@ -189,6 +207,7 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
             end else if (!busy && !bw_c && s_req && !s_ack && out_n == 0 && !blk && !strm) begin
                 busy <= 1; s_ack <= 1; req_t <= !req_t;
                 b_write <= s_we; b_n8 <= 1'b0; b_n8w <= 1'b0;
+                strm <= S4 && !s_we; sk <= 3'd0;
                 if (s_we) begin if (BW == 0) b_wdata <= s_wdata; b_be <= s_be; end
                 b_word <= s_we ? s_addr[BWW-1:0] : {s_addr[BWW-1:2], 2'b00};
                 if (PSB != 0) b_cfg <= 1'b0;
@@ -212,13 +231,17 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
             if (busy && done_t != done_seen) begin
                 done_seen <= done_t; busy <= 0;
                 if (PSB != 0) begin s_done <= 1'b1; s_mclk <= m_clk; s_to <= m_to; end
-                if (!b_write && !(st_on && b_n8)) begin out_n <= b_n8 ? 4'd8 : 4'd4; out_k <= 3'd0; end
+                if (!b_write && !(st_on && b_n8) && !S4) begin out_n <= b_n8 ? 4'd8 : 4'd4; out_k <= 3'd0; end
             end
             // STREAM: word tot of the block once the mem side's count is past it
             if (strm && tot != wc_b) begin
                 s_rvalid <= 1; s_rdata <= {g1_q, g0_q};
-                tot <= tot + 4'd1;
-                if (tot[2:0] == 3'd7) begin s_h2 <= 1'b1; if (!(B16 != 0 && b_n16 && !s_h2)) strm <= 0; end
+                tot <= tot + 4'd1; sk <= sk + 3'd1;
+`ifdef PSRAM_S4_MUT
+                if (S4 ? sk == 3'd7 : tot[2:0] == 3'd7) begin                    // deliberate bug: a 16-byte read never ends
+`else
+                if (S4 ? sk == (b_n8 ? 3'd7 : 3'd3) : tot[2:0] == 3'd7) begin
+`endif s_h2 <= 1'b1; if (!(B16 != 0 && b_n16 && !s_h2)) strm <= 0; end
             end
             if (out_n != 0) begin
                 s_rvalid <= 1; s_rdata <= B8 != 0 ? {g1_q, g0_q} : rsp_raw[out_k*32 +: 32];
@@ -234,7 +257,7 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     // BW: the MLAB's one write port: a block word as it is taken, or a word write's word (at its request, as b_wdata)
     wire bw_ww = BW != 0 && !reset_sys && !busy && !bw_c && s_req && !s_ack && out_n == 0 && !blk && !strm && !s_n8 && s_we;
     always @(posedge clk_sys)
-        if (BW != 0 && !reset_sys && (bw_c || bw_ww)) bwd[bw_c ? bw_k : 3'd0] <= s_wdata;
+        if (BW != 0 && BWO && !reset_sys && (bw_c || bw_ww)) bwd[bw_c ? bw_k : 3'd0] <= s_wdata;
     // synthesis translate_off
     always @(posedge clk_sys)
         if (BW == 0 && !reset_sys && s_req && s_n8 && s_we)
@@ -289,7 +312,30 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     // (SBW alone, !ABW: wi stays 0 and sw_kn is 0 outside a burst, so a word write's word bwd[0] is bwd[sw_kn] too)
     wire [31:0] bwq = bwd[SBP && (!ABW || req_sbw) ? sw_kn : wi];   // (the word read whole, then split: Quartus Standard's analysis crashed on a part select of the array element)
 `endif
-    always @(posedge clk_mem) if (SBP) swq <= bwq;
+    always @(posedge clk_mem) if (SBP && BWO) swq <= bwq;
+    wire [31:0] swm;                         // BWM: the same word, out of the block
+    generate if (BMK) begin : g_bmk
+        (* ramstyle = "M10K, no_rw_check" *) reg [31:0] wbuf [0:7];
+        reg [31:0] wb_q;
+`ifdef PSRAM_BWM_WA_MUT
+        always @(posedge clk_sys) if (!reset_sys && (bw_c || bw_ww)) wbuf[bw_c ? bw_k : 3'd1] <= s_wdata;     // (mutant: a word write's word into word 1)
+`else
+        always @(posedge clk_sys) if (!reset_sys && (bw_c || bw_ww)) wbuf[bw_c ? bw_k : 3'd0] <= s_wdata;
+`endif
+`ifdef PSRAM_BWM_KN_MUT
+        reg [2:0] kn_d; always @(posedge clk_mem) begin kn_d <= sw_kn; wb_q <= wbuf[kn_d]; end                // (mutant: a clk_mem late)
+`else
+        always @(posedge clk_mem) wb_q <= wbuf[sw_kn];
+`endif
+        assign swm = wb_q;
+`ifndef ALTERA_RESERVED_QIS
+        // synthesis translate_off
+        always @(posedge clk_mem) if (!reset_mem && wb_q !== swq) $display("nds_psram: ERROR: BWM: the block gives %h, the MLAB %h at %0t", wb_q, swq, $time);
+        // synthesis translate_on
+`endif
+    end else begin : g_bmk0
+        assign swm = swq;
+    end endgenerate
     // SBW alone: a word write's data from swq too (bwd[0], held since the request was taken, a clk_mem behind; the chips
     // take it at STATE_WRITE_DATA_START, three or more clk_mem after the write starts; aa-grind 2026-12-19)
 `ifdef PSRAM_WWQ_MUT
@@ -297,8 +343,8 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     wire [15:0] wdata0 = wsq ? swq[15:0] : BW != 0 ? bwd[1][15:0] : b_wdata[15:0];     // (mutant: a word write's word from bwd[1])
     wire [15:0] wdata1 = wsq ? swq[31:16] : BW != 0 ? bwd[1][31:16] : b_wdata[31:16];
 `else
-    wire [15:0] wdata0 = SBP && (!ABW || req_sbw) ? swq[15:0] : BW != 0 ? bwq[15:0] : b_wdata[15:0];
-    wire [15:0] wdata1 = SBP && (!ABW || req_sbw) ? swq[31:16] : BW != 0 ? bwq[31:16] : b_wdata[31:16];
+    wire [15:0] wdata0 = SBP && (!ABW || req_sbw) ? swm[15:0] : BW != 0 ? bwq[15:0] : b_wdata[15:0];
+    wire [15:0] wdata1 = SBP && (!ABW || req_sbw) ? swm[31:16] : BW != 0 ? bwq[31:16] : b_wdata[31:16];
 `endif
 `endif
     wire [1:0] avail, cbusy;
@@ -364,19 +410,22 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
     reg [3:0] n0 = 0, n1 = 0;
     reg [3:0] filled = 0;
     // words with both halves present (registered, one cycle behind the counters)
-    reg [3:0] have = 0;
-    always @(posedge clk_mem) have <= state != RD_DATA ? 4'd0 : (n0 < n1 ? n0 : n1);
+    // (STREAM bit 4: not registered: n0 and n1 step with the MLAB writes, and the count crosses a clock later still)
+    reg [3:0] have_r = 0;
+    wire [3:0] n_min = n0 < n1 ? n0 : n1;
+    wire [3:0] have = (STREAM & 16) != 0 ? n_min : have_r;
+    always @(posedge clk_mem) have_r <= state != RD_DATA ? 4'd0 : n_min;
     // STREAM: block words with both halves written (have, one behind the MLAB writes), counted mod 16 in Gray
     reg [3:0] wc = 0;
     always @(posedge clk_mem)
-        if (STREAM != 0 && B8 != 0 && req_n8 && state == RD_DATA && filled < have) begin
+        if (STREAM != 0 && B8 != 0 && (req_n8 || S4) && state == RD_DATA && filled < have) begin
             wc <= wc + 4'd1; wc_g <= (wc + 4'd1) ^ ((wc + 4'd1) >> 1);
         end
     // B8: the burst words in MLABs (written on clk_mem as they arrive, read
     // by clk_sys at out_k without a clock: final before done_t flips, held
     // until the next read), not 256 flops and an 8-way read mux
     generate if (B8 != 0) begin : g_raw8
-        wire [2:0] g_ra = strm ? tot[2:0] : out_k;
+        wire [2:0] g_ra = strm ? (S4 ? sk : tot[2:0]) : out_k;
         if (FE_RD != 0) begin : g_fe
             (* ramstyle = "M10K, no_rw_check" *) reg [15:0] m0 [0:7];
             (* ramstyle = "M10K, no_rw_check" *) reg [15:0] m1 [0:7];
@@ -441,7 +490,10 @@ module nds_psram #(parameter real CLOCK_MHZ = 100.541946, parameter integer T_IN
                 if (PSB != 0 && req_cfg) begin
                     // PSB: a profile load, both dies as at INIT (b_wdata: held, the two-edge rule as WR's)
                     m_cfgrt <= 1'b1; bcr_rt <= b_wdata[15:0]; wlat_rt <= b_wdata[19:16]; state <= CFG0;
-                end else state <= req_write ? (SBP && req_sbw ? SWR : WR) : RD;
+                end
+                // STREAM bit 3: a read starts its burst here (b_word has stood for two clk_mem when the chips take it, a clock on)
+                else if ((STREAM & 8) != 0 && !req_write) begin burst_en <= 1; state <= RD_DATA; end
+                else state <= req_write ? (SBP && req_sbw ? SWR : WR) : RD;
             end
             // PSB: the burst write runs with the chip clock on (chip_clk_en), then answers
             SWR: if (SBP) begin sw_en <= 1; state <= SW_RUN; end else state <= INIT;

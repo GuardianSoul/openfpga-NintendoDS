@@ -240,6 +240,63 @@ module gpu3d_gxc_rom (
     always_ff @(posedge clk) if (re) q <= r[adr];
 endmodule
 
+// the program with FAST (sim/gpu3d/gxcull/prog2.py): 256 x 39, one M10K too
+module gpu3d_gxc_rom2 (
+    input  logic        clk, re,
+    input  logic [7:0]  adr,
+    output logic [39:0] q
+);
+    (* romstyle = "M10K" *) logic [39:0] r [0:255];
+    // prog2.py: rows
+    initial begin
+        r[0] = 40'h0110e4ecf0; r[1] = 40'h020008d061; r[2] = 40'h030062c0b3; r[3] = 40'h04000660df; r[4] = 40'h050068511f; r[5] = 40'h0600024143;
+        r[6] = 40'h0701462185; r[7] = 40'h88082811c2; r[8] = 40'h09000c8502; r[9] = 40'h0a00248549; r[10] = 40'h0b00048788; r[11] = 40'h0c00e48783;
+        r[12] = 40'h0d00048787; r[13] = 40'h0e0164878c; r[14] = 40'h0f020c8784; r[15] = 40'ha100e4e450; r[16] = 40'h000004879f; r[17] = 40'h000004879f;
+        r[18] = 40'h000004879f; r[19] = 40'h000004879f; r[20] = 40'h000004879f; r[21] = 40'h000004879f; r[22] = 40'h000004879f; r[23] = 40'h000004879f;
+        r[24] = 40'h000004879f; r[25] = 40'h000004879f; r[26] = 40'h000004879f; r[27] = 40'h000004879f; r[28] = 40'h000004879f; r[29] = 40'h000004879f;
+        r[30] = 40'h000004879f; r[31] = 40'h000004879f; r[32] = 40'h210201c614; r[33] = 40'h2200458655; r[34] = 40'h23000c8784; r[35] = 40'h2400f086d1;
+        r[36] = 40'h8084068787; r[37] = 40'h000004879f; r[38] = 40'h000004879f; r[39] = 40'h000004879f; r[40] = 40'h290001c605; r[41] = 40'h2a00458645;
+        r[42] = 40'h2b000c8799; r[43] = 40'h2c003086d8; r[44] = 40'h2d04c66786; r[45] = 40'h2e0029888d; r[46] = 40'h2f014a579f; r[47] = 40'h30002148c3;
+        r[48] = 40'h3100652923; r[49] = 40'h3200098942; r[50] = 40'h33004a17a4; r[51] = 40'h3400210998; r[52] = 40'h35014589c9; r[53] = 40'h3600308788;
+        r[54] = 40'h3700cc8a19; r[55] = 40'h3800248a66; r[56] = 40'h3901448783; r[57] = 40'h3a00248782; r[58] = 40'h3b014487a7; r[59] = 40'h3c00248791;
+        r[60] = 40'h3d0044879f; r[61] = 40'h3e00248788; r[62] = 40'h3f004487a4; r[63] = 40'h4000308785; r[64] = 40'h4100cc8aa7; r[65] = 40'h4200248ae3;
+        r[66] = 40'h4301448789; r[67] = 40'h44002487a6; r[68] = 40'h4501448786; r[69] = 40'h4600248795; r[70] = 40'h470044879f; r[71] = 40'h48002487a3;
+        r[72] = 40'h4900448799; r[73] = 40'h4a00308798; r[74] = 40'h4b00cc8b24; r[75] = 40'h4c00248b69; r[76] = 40'h4d0144879f; r[77] = 40'h4e002487ab;
+        r[78] = 40'h4f00448798; r[79] = 40'h5000d487a7; r[80] = 40'h5100248366; r[81] = 40'h5200448799; r[82] = 40'h53002487a4; r[83] = 40'h54016487a3;
+        r[84] = 40'h5500d487a7; r[85] = 40'h5600248bed; r[86] = 40'h570144879f; r[87] = 40'h580024879b; r[88] = 40'h5900448796; r[89] = 40'h5a00d48794;
+        r[90] = 40'h5b00248b81; r[91] = 40'h5c004487ac; r[92] = 40'h5d002487a2; r[93] = 40'h5e00448790; r[94] = 40'h5f00248784; r[95] = 40'h60004487aa;
+        r[96] = 40'h61002487a5; r[97] = 40'h620064878c; r[98] = 40'h6302048787; r[99] = 40'h64004487a8; r[100] = 40'h6500248781; r[101] = 40'h66004487ae;
+        r[102] = 40'h67002c87a2; r[103] = 40'h6800d08c2a; r[104] = 40'h69042687b0; r[105] = 40'h6a0044879f; r[106] = 40'h6b00248784; r[107] = 40'h6c004487af;
+        r[108] = 40'h6d002487a5; r[109] = 40'h6e004487a8; r[110] = 40'h6f00248787; r[111] = 40'h700044878d; r[112] = 40'h71002487ac; r[113] = 40'h7200448796;
+        r[114] = 40'h7300248796; r[115] = 40'h74006487ae; r[116] = 40'h75000c87a2; r[117] = 40'h7600f086ef; r[118] = 40'h80840687a5; r[119] = 40'h000004879f;
+        r[120] = 40'h000004879f; r[121] = 40'h000004879f; r[122] = 40'h000004879f; r[123] = 40'h000004879f; r[124] = 40'h000004879f; r[125] = 40'h000004879f;
+        r[126] = 40'h000004879f; r[127] = 40'h000004879f; r[128] = 40'h811064e7ad; r[129] = 40'h820008d07b; r[130] = 40'h830062c09f; r[131] = 40'h84000660df;
+        r[132] = 40'h850068511f; r[133] = 40'h8601424143; r[134] = 40'h8708062185; r[135] = 40'h88002811c2; r[136] = 40'h8900e20206; r[137] = 40'h8a00068246;
+        r[138] = 40'h8b01448789; r[139] = 40'h8c00188788; r[140] = 40'h9060ec8303; r[141] = 40'h000004879f; r[142] = 40'h000004879f; r[143] = 40'h000004879f;
+        r[144] = 40'h9100048346; r[145] = 40'h9201448785; r[146] = 40'h9300f88789; r[147] = 40'h9400048407; r[148] = 40'h950164878c; r[149] = 40'h00c0188784;
+        r[150] = 40'h000004879f; r[151] = 40'h000004879f; r[152] = 40'h9900048343; r[153] = 40'h9a01448786; r[154] = 40'h9b00108785; r[155] = 40'h9c00ec8409;
+        r[156] = 40'h9d00048449; r[157] = 40'h9e01448787; r[158] = 40'h9f0030878c; r[159] = 40'ha0020c8504; r[160] = 40'ha100e4e550; r[161] = 40'ha202098581;
+        r[162] = 40'h20206ad794; r[163] = 40'h000004879f; r[164] = 40'h000004879f; r[165] = 40'h000004879f; r[166] = 40'h000004879f; r[167] = 40'h000004879f;
+        r[168] = 40'h000004879f; r[169] = 40'h000004879f; r[170] = 40'h000004879f; r[171] = 40'h000004879f; r[172] = 40'h000004879f; r[173] = 40'h000004879f;
+        r[174] = 40'h000004879f; r[175] = 40'h000004879f; r[176] = 40'h000004879f; r[177] = 40'h000004879f; r[178] = 40'h000004879f; r[179] = 40'h000004879f;
+        r[180] = 40'h000004879f; r[181] = 40'h000004879f; r[182] = 40'h000004879f; r[183] = 40'h000004879f; r[184] = 40'h000004879f; r[185] = 40'h000004879f;
+        r[186] = 40'h000004879f; r[187] = 40'h000004879f; r[188] = 40'h000004879f; r[189] = 40'h000004879f; r[190] = 40'h000004879f; r[191] = 40'h000004879f;
+        r[192] = 40'h000004879f; r[193] = 40'h000004879f; r[194] = 40'h000004879f; r[195] = 40'h000004879f; r[196] = 40'h000004879f; r[197] = 40'h000004879f;
+        r[198] = 40'h000004879f; r[199] = 40'h000004879f; r[200] = 40'h000004879f; r[201] = 40'h000004879f; r[202] = 40'h000004879f; r[203] = 40'h000004879f;
+        r[204] = 40'h000004879f; r[205] = 40'h000004879f; r[206] = 40'h000004879f; r[207] = 40'h000004879f; r[208] = 40'h000004879f; r[209] = 40'h000004879f;
+        r[210] = 40'h000004879f; r[211] = 40'h000004879f; r[212] = 40'h000004879f; r[213] = 40'h000004879f; r[214] = 40'h000004879f; r[215] = 40'h000004879f;
+        r[216] = 40'h000004879f; r[217] = 40'h000004879f; r[218] = 40'h000004879f; r[219] = 40'h000004879f; r[220] = 40'h000004879f; r[221] = 40'h000004879f;
+        r[222] = 40'h000004879f; r[223] = 40'h000004879f; r[224] = 40'h000004879f; r[225] = 40'h000004879f; r[226] = 40'h000004879f; r[227] = 40'h000004879f;
+        r[228] = 40'h000004879f; r[229] = 40'h000004879f; r[230] = 40'h000004879f; r[231] = 40'h000004879f; r[232] = 40'h000004879f; r[233] = 40'h000004879f;
+        r[234] = 40'h000004879f; r[235] = 40'h000004879f; r[236] = 40'h000004879f; r[237] = 40'h000004879f; r[238] = 40'h000004879f; r[239] = 40'h000004879f;
+        r[240] = 40'h000004879f; r[241] = 40'h000004879f; r[242] = 40'h000004879f; r[243] = 40'h000004879f; r[244] = 40'h000004879f; r[245] = 40'h000004879f;
+        r[246] = 40'h000004879f; r[247] = 40'h000004879f; r[248] = 40'h000004879f; r[249] = 40'h000004879f; r[250] = 40'h000004879f; r[251] = 40'h000004879f;
+        r[252] = 40'h000004879f; r[253] = 40'h000004879f; r[254] = 40'h000004879f; r[255] = 40'h000004879f;
+    end
+    // prog2.py: end
+    always_ff @(posedge clk) if (re) q <= r[adr];
+endmodule
+
 // The cull unit on one multiplier (gpu3d_gxeng CUL1, 2026-12-22): gpu3d_gxcull's verdicts from one 27 x 27 DSP block with its accumulator, one
 // 27-bit adder, two memories and a program in a third. For vertices whose x, y and w lie within 24 bits and sign (|v| < 4096.0) the same arithmetic,
 // bit for bit, in 29 clocks (t) that begin as the polygon's last word is written; the last seven overlap the next polygon's first, the verdict is
@@ -254,7 +311,12 @@ endmodule
 //         27..33  H = v1w Z.hi + v1y Y.hi + v1x X.hi + (L >> 25): the dot's sign; 34: less 1, so that 0 shows; 35: the verdict
 // A larger word is two parts, v = lo + 2^25 hi, lo the 25 low bits with their sign: the steps above are then the low parts', and the program goes on
 // at 24 with the high ones (prog.py: the normals' columns 1 and 2, the dot's 1 to 3, the last of them as H)
-module gpu3d_gxcull1 (
+// FAST (GX_CUF, 2026-12-27): every polygon starts with a program of 19 clocks, the DS's rate for a culled strip (9.5 cycles a triangle; the 29 above are 14.5):
+// a normal is kept whole, in 27 bits, so the dot is three products and not six. The verdict is there 26 clocks after the begin. What does not
+// fit leaves that program (bn): X's normal, or a big vertex, at row 12 for the way above from its clock 13 on (29 clocks as there; big 103),
+// Y's or Z's at row 18, which is then not the last one: Z's high part is taken from the sum, Y made once more, 34 clocks.
+// The verdicts are the same ones. sim/gpu3d/gxcull/prog2.py writes the rows (gpu3d_gxc_rom2) and checks them
+module gpu3d_gxcull1 #(parameter bit FAST = 1'b0) (
     input  logic        clk, rst,
     input  logic        we,                 // a position word of groups 0-7 is written: {group, x y z w}
     input  logic [4:0]  wa,
@@ -272,8 +334,11 @@ module gpu3d_gxcull1 (
 
     // ---- the program
     logic [6:0]  nx;
-    logic        last, br, f0, gv, zt, cl, ng, ld, ep, ea, vc, ve, inv, hi;
+    logic        last, last_r, br, f0, gv, zt, cl, ng, ld, ep, ea, vc, ve, inv, hi;
     logic [1:0]  vs, pc, pv;
+    logic        fl;                        // (FAST) V takes the sum's bits 26:0
+    logic        nofit, bn;                 // (FAST) bn: a normal that does not fit goes another way from here
+    logic        nof;                       // (FAST) one of the polygon's normals does not fit in 27 bits: X or Y; now Z too
     logic [5:0]  wr, rr;
 `ifdef GXCULL1_WAIT_MUT
     wire         ce = 1'b1;                                                                 // (mutant: a verdict over one not taken yet)
@@ -285,11 +350,21 @@ module gpu3d_gxcull1 (
     wire         kill = nv && !tv && !f0 && dead && !vv;                    // the oldest one's job is over: a verdict for it now
     wire         z    = rst || kill || gv && !nv || f0 && !go && !tv;
 `ifdef GXCULL1_BR_MUT
-    wire         b8   = 1'b0;                                                               // (mutant: a polygon with a larger word on the short way)
+    wire         b8   = FAST && bn && nofit;                                                               // (mutant: a polygon with a larger word on the short way)
 `else
-    wire         b8   = br && bg;
+    wire         b8   = br && bg || FAST && bn && nofit;
 `endif
-    gpu3d_gxc_rom u_rom (.clk, .re(ce || rst), .adr((nx | {3'd0, b8, 3'd0}) & {7{!z}}), .q({nx, last, br, f0, gv, zt, cl, ng, ld, ep, ea, vs, vc, ve, inv, hi, pc, pv, wr, rr}));
+    assign       last = last_r && !(FAST && b8);
+    generate if (FAST) begin : g_f
+        logic       nx7;
+        logic [2:0] vm;                     // V: 0 stays, 1 is 0, 2 S, 3 HI, 4 LO, 5 SX, 6 the sum's bits 26:0
+        gpu3d_gxc_rom2 u_rom (.clk, .re(ce || rst), .adr(({nx7, nx} | {4'd0, b8, 3'd0}) & {8{!z}}), .q({nx7, nx, last_r, bn, br, f0, gv, zt, cl, ng, ld, ep, ea, vm, inv, hi, pc, pv, wr, rr}));
+        assign ve = vm != 3'd0; assign vc = vm == 3'd1; assign fl = vm[2] && vm[1];
+        assign vs = vm[2] ? {1'b1, vm[0]} : {1'b0, vm[0]};
+    end else begin : g_s
+        gpu3d_gxc_rom u_rom (.clk, .re(ce || rst), .adr((nx | {3'd0, b8, 3'd0}) & {7{!z}}), .q({nx, last_r, br, f0, gv, zt, cl, ng, ld, ep, ea, vs, vc, ve, inv, hi, pc, pv, wr, rr}));
+        assign fl = 1'b0; assign bn = 1'b0;
+    end endgenerate
 
     // ---- the positions, each word with a flag: it needs more than 25 bits. Row {group, z} is never written: 0
 `ifdef GXCULL1_BIG_MUT
@@ -312,6 +387,13 @@ module gpu3d_gxcull1 (
     // ---- the adder: a part of P's word, less V or plus V
     logic [26:0] v;
     logic [63:0] acc;
+    wire         nft   = acc[50:26] != {25{acc[51]}};
+`ifdef GXCULL1_FTZ_MUT
+    assign       nofit = nof;                                                               // (mutant: Z not looked at)
+`else
+    assign       nofit = nof || nft;
+`endif
+    always_ff @(posedge clk) if (ce) nof <= FAST && !f0 && (nof || fl && nft);
     wire  [26:0] x = hi ? {{20{pq[31]}}, pq[31:25]} : {{3{pq[24]}}, pq[23:0]};
 `ifdef GXCULL1_HI_MUT
     wire         ci = inv;                                                                  // (mutant: the low part's sign not made good in the high one)
@@ -319,12 +401,17 @@ module gpu3d_gxcull1 (
     wire         ci = inv || hi && pq[24];
 `endif
     wire  [27:0] s = {1'b0, x} + {1'b0, v ^ {27{inv}}} + 28'(ci);           // (bit 27: 0 - V does not borrow, V is 0)
+`ifdef GXCULL1_FL_MUT
+    wire         flv = 1'b0;                                                                // (mutant: a whole normal without its top two bits)
+`else
+    wire         flv = fl;
+`endif
     always_ff @(posedge clk) if (ce && ve)
         if (vc) v <= '0;
         else case (vs)
             2'd0: v <= s[26:0];
             2'd1: v <= acc[51:25];
-            2'd2: v <= {2'b00, acc[24:0]};
+            2'd2: v <= {{2{flv}} & acc[26:25], acc[24:0]};
 `ifdef GXCULL1_SX_MUT
             2'd3: v <= {2'b00, acc[24:0]};                                                  // (mutant: a normal's top part without its sign)
 `else
@@ -356,7 +443,12 @@ module gpu3d_gxcull1 (
 `else
         else for (int j = 0; j < 5; j++) nf[j] <= nf[j] || acc[31 + 4 * j +: 4] != {4{acc[51]}};
 `endif
-    gpu3d_lmacn u_p (.clk, .a(oq), .ea(ce && ea), .b({oq[26:20], oq[19:0] & ~{{4{m[4]}}, {4{m[3]}}, {4{m[2]}}, {4{m[1]}}, {4{m[0]}}}}), .eb(ce && !ea),
+`ifdef GXCULL1_CLT_MUT
+    wire         clt = 1'b0;                                                                // (mutant: a whole normal's top two bits left in its low part)
+`else
+    wire         clt = FAST && cl;                          // a normal taken whole, read as its low 25 bits
+`endif
+    gpu3d_lmacn u_p (.clk, .a(oq), .ea(ce && ea), .b({oq[26:25] & ~{2{clt}}, oq[24:20], oq[19:0] & ~{{4{m[4]}}, {4{m[3]}}, {4{m[2]}}, {4{m[1]}}, {4{m[0]}}}}), .eb(ce && !ea),
                      .en(ce && ep), .ld, .neg(ng), .q(acc));
 
     // ---- the verdict: the sign of H at t 5, of H - 1 at 6; the low bits below it were 0
@@ -428,6 +520,19 @@ module gpu3d_gxcull1 (
     logic [287:0] cw, tw;                                                   // the polygon's whose words are read, the one's before it
     logic        cb, tb;
     int          mn_n = 0, mn_b = 0, mn_m = 0, mn_s = 0;
+    bit          cullmon = 0; initial cullmon = $test$plusargs("cullmon") != 0;
+    int          mn_w [66];                                                 // +cullmon: polygons by the bits their largest normal needs, signed
+    initial for (int i = 0; i < 66; i++) mn_w[i] = 0;
+    function automatic int nb_m(input logic [287:0] v);
+        logic signed [63:0] a, b, c; logic [31:0] e, f; int r;
+        r = 1;
+        for (int i = 0; i < 3; i++) begin
+            e = v[32 * (0 + (i + 1) % 3) +: 32] - v[32 * (3 + (i + 1) % 3) +: 32]; f = v[32 * (6 + (i + 2) % 3) +: 32] - v[32 * (3 + (i + 2) % 3) +: 32]; a = 64'(signed'(e)); b = 64'(signed'(f)); c = a * b;
+            e = v[32 * (0 + (i + 2) % 3) +: 32] - v[32 * (3 + (i + 2) % 3) +: 32]; f = v[32 * (6 + (i + 1) % 3) +: 32] - v[32 * (3 + (i + 1) % 3) +: 32]; a = 64'(signed'(e)); b = 64'(signed'(f)); c = c - a * b;
+            for (int k = 0; k < 63; k++) if (c[k] != c[63] && r < k + 2) r = k + 2;
+        end
+        nb_m = r;
+    endfunction
     wire  signed [1:0] sg_u = zero ? 2'sd0 : pos ? 2'sd1 : -2'sd1;
     always_comb begin
         for (int i = 0; i < 3; i++) begin
@@ -441,12 +546,14 @@ module gpu3d_gxcull1 (
         if (ce && last) begin tw <= cw; tb <= cb; end
         if (!rst && give) begin
             mn_n <= mn_n + 1;
+            if (cullmon) mn_w[nb_m(tw)] <= mn_w[nb_m(tw)] + 1;
             if (tb && sg_u != sg_m(tw)) begin mn_m <= mn_m + 1; if (at[0] != at[1]) mn_s <= mn_s + 1; end
             if (tb) mn_b <= mn_b + 1;
             if (!dead && tb && sg_u != sg_x(tw)) $error("gpu3d_gxcull1: another sign than the exact determinant's");
             if (!dead && !tb && sg_u != sg_m(tw)) $error("gpu3d_gxcull1: another sign than melonDS's without a vertex past 25 bits");
         end
     end
+    final if (cullmon) for (int i = 0; i < 66; i++) if (mn_w[i] != 0) $display("cullmon: a normal of %0d bits: %0d polygons", i, mn_w[i]);
     final if (mn_b != 0 || $test$plusargs("cullmon"))
         $display("gpu3d_gxcull1: %0d polygons, %0d with a vertex past 25 bits, %0d of them with another sign than melonDS's (%0d with one side culled)", mn_n, mn_b, mn_m, mn_s);
     // synthesis translate_on

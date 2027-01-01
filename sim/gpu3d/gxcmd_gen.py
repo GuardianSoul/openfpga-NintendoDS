@@ -453,6 +453,35 @@ def dir_vpw(C):
             for x, y in ((-0.5, -0.5), (0.5, -0.4), (0.1, 0.6)): C(0x23, f16(x) | (f16(y) << 16)); C(0x23, f16(-0.4))
             C(0x41)
 rows += [('dir_vpw', dir_vpw)]
+
+
+def dir_vpt(C):
+    """a VIEWPORT between the vertices of one polygon, first in its list or after others (gpu3d_gxfin BGF: a BEGIN ends the making
+    anew, so a vertex older than the write has to be made again in every other case)"""
+    import random
+    rnd = random.Random(29)
+    C(0x10, 0); C(0x15); C(0x10, 2); C(0x15)
+    C(0x29, 0x001F00C0)
+    def vp(): x, y = rnd.randrange(0, 100), rnd.randrange(0, 60); C(0x60, x | y << 8 | (x + rnd.randrange(80, 155)) << 16 | (y + rnd.randrange(60, 130)) << 24)
+    def v(x, y): C(0x20, rnd.randrange(0x8000)); C(0x24, (x & 0x3FF) | (y & 0x3FF) << 10 | (rnd.randrange(-20, 20) & 0x3FF) << 20)
+    for n in range(260):
+        prim = rnd.randrange(4); nv = (3, 4, 2, 2)[prim]
+        if rnd.random() < 0.5: vp()
+        C(0x40, prim)
+        polys, at = rnd.randrange(1, 5), rnd.randrange(0, 4)
+        x, y = rnd.randrange(-50, 30), rnd.randrange(-50, 30)
+        tot = polys * nv + (0 if prim < 2 else 2 if prim == 3 else 1)
+        cut = {rnd.randrange(0, tot)} | ({rnd.randrange(0, tot)} if rnd.random() < 0.3 else set())
+        for k in range(tot):
+            if k in cut: vp()
+            q = k % nv
+            if prim == 0: v(x + (0, 14, 3)[q] + 9 * (k // 3), y + (0, 2, 15)[q])
+            elif prim == 1: v(x + (0, 12, 13, 1)[q] + 9 * (k // 4), y + (0, 1, 14, 13)[q])
+            else: v(x + 7 * (k // 2) + (k & 1), y + 14 * (k & 1))
+        C(0x41)
+
+
+rows += [('dir_vpt', dir_vpt)]
 # POS_TEST's and VEC_TEST's results stay until the next test (gpu3d_gxeng g_tres): each kind once in a frame, then polygons of every kind, whose
 # vertices use the slot group the results are written in; tb_geom reads them again at the frame's end
 def dir_tst(C):
@@ -636,6 +665,106 @@ for m in range(4):
         ('ident', 0x15, ()), ('pushpop', 0x12, ()), ('restore', 0x14, (0,)), ('load44', 0x16, I44), ('load43', 0x17, I43), ('mult44', 0x18, I44),
         ('mult43', 0x19, I43), ('mult33', 0x1A, (0x1000, 0, 0, 0, 0x1000, 0, 0, 0, 0x1000)), ('scale', 0x1B, (0x1000,) * 3), ('trans', 0x1C, (0, 0, 0)))]
 rows += [('mode2_empty', lambda C: C(0x10, 2))]
+# CM2: VIEWPORT alone; BOX_TEST by its outcome (the DS: 257 cycles inside, 103 outside one plane, 126 to 651 across one); then boxes of every
+# kind under every kind of matrix, with polygons and state commands behind them, and SHININESS tables with a lit vertex right before and behind
+rows += [('cmd_viewport', simple(0x60, 1, lambda i, k: 0xBFFF0000 | (i & 7)))]
+def box(C, x, y, z, w, h, d): C(0x70, f16(x) | (f16(y) << 16)); C(0x70, f16(z) | (f16(w) << 16)); C(0x70, f16(h) | (f16(d) << 16))
+def boxes(*b):
+    def body(C):
+        for i in range(N): box(C, *b[i % len(b)])
+    return body
+OUTB = [(1.1, 0, 0, .2, .2, .2), (-1.3, 0, 0, .2, .2, .2), (0, 1.1, 0, .2, .2, .2), (0, -1.3, 0, .2, .2, .2), (0, 0, 1.1, .2, .2, .2), (0, 0, -1.3, .2, .2, .2)]
+rows += [('cmd_box_out', boxes(*OUTB))] + [(f'cmd_box_out{k}', boxes(b)) for k, b in enumerate(OUTB)]
+rows += [('cmd_box_inside', boxes((-.1, -.1, -.1, .2, .2, .2))), ('cmd_box_across', boxes((.9, -.1, -.1, .2, .2, .2))), ('cmd_box_corner', boxes((.9, .9, .9, .2, .2, .2))),
+         ('cmd_box_around', boxes((-1.5, -1.5, -1.5, 3, 3, 3)))]
+def dir_box(C):
+    import random
+    rnd = random.Random(61)
+    v = lambda: rnd.choice((-1.0, 1.0, -1.0 - 1 / 4096, 1.0 + 1 / 4096, 1.0 - 1 / 4096, 0, -1.2, 1.2, rnd.uniform(-2, 2), rnd.uniform(-2, 2), rnd.uniform(-7.9, 7.9)))
+    e = lambda: rnd.choice((0, 1 / 4096, 0.1, 0.2, rnd.uniform(0, 2), rnd.uniform(-1, 1), rnd.uniform(-7.9, 7.9)))
+    for p in range(N // 2):
+        r = rnd.random()
+        if r < .15: C(0x15)
+        elif r < .30: [C(0x1B, int(4096 * rnd.choice((.5, .9, 1, 1.5, -1)))) for _ in range(3)]
+        elif r < .45: [C(0x1C, int(4096 * rnd.uniform(-.5, .5)) & 0xFFFFFFFF) for _ in range(3)]
+        elif r < .50:
+            C(0x10, 0); [C(0x16, x & 0xFFFFFFFF) for x in (4096, 0, 0, 0, 0, 5461, 0, 0, 0, 0, -4227, -4096, 0, 0, -540, rnd.choice((0, 4096)))]; C(0x10, 2)
+        elif r < .53: C(0x10, 0); C(0x15); C(0x10, 2); C(0x15)
+        for _ in range(rnd.choice((1, 1, 2, 4))): box(C, v(), v(), v(), e(), e(), e())
+        r = rnd.random()
+        if r < .25: C(0x71, rnd.randrange(1 << 32)); C(0x71, rnd.randrange(1 << 16))
+        elif r < .5: C(0x72, rnd.randrange(1 << 30))
+        elif r < .8:
+            C(0x29, 0x001F00C0); C(0x40, rnd.randrange(4))
+            for k in range(rnd.choice((3, 4, 8))):
+                C(0x20, rnd.randrange(1 << 15)); C(0x23, f16(-.5 + .1 * (k // 2) + .02 * (k % 3)) | (f16(-.4 + .2 * (k % 2)) << 16)); C(0x23, f16(-.3))
+        elif r < .9: C(0x60, 0xBFFF0000 | rnd.randrange(64))
+    C(0x10, 0); C(0x15); C(0x10, 2); C(0x15)
+def dir_shin(C):
+    import random
+    rnd = random.Random(67)
+    for l in range(4): C(0x32, rnd.randrange(1 << 30) | l << 30); C(0x33, 0x7FFF | l << 30)
+    C(0x30, 0x7FFF | 0x2108 << 16)
+    for p in range(N // 8):
+        C(0x31, rnd.randrange(1 << 15) | (p % 5 != 0) << 15 | rnd.randrange(1 << 15) << 16)
+        C(0x29, 0x001F00C0 | rnd.randrange(16)); C(0x40, 0)
+        x0 = -.95 + p % 24 * .075; y0 = -.95 + p // 24 % 24 * .075
+        for k in range(6):
+            for _ in range(rnd.choice((1, 1, 3))): C(0x21, rnd.choice((rnd.randrange(1 << 30), 0x200 << 20, 0x1FF << 20)))
+            if rnd.random() < .5: [C(0x34, rnd.randrange(1 << 32)) for _ in range(32)]
+            C(0x23, f16(x0 + .02 * (k // 2)) | (f16(y0 + .04 * (k % 2)) << 16)); C(0x23, f16(-.5))
+# (one corner alone on the near side of a plane, which takes a sheared matrix: each corner's own outcode counts)
+def dir_boxc(C):
+    import random
+    rnd = random.Random(71)
+    for p in range(N // 2):
+        a = rnd.randrange(3); sg = rnd.choice((-1, 1)); sh = [rnd.choice((-1, 1)) * rnd.uniform(.5, .95) for _ in range(3)]; sh[a] = 1
+        m = [[4096 * (i == j) for j in range(3)] for i in range(3)]
+        for i in range(3): m[i][a] = int(4096 * sh[i])
+        C(0x15); [C(0x1A, v & 0xFFFFFFFF) for w in m for v in w]
+        e = [rnd.choice((-1, 1)) * rnd.uniform(.1, .5) for _ in range(3)]; q = [rnd.uniform(-.2, .2) for _ in range(3)]
+        lo = sum(min(0, sg * sh[i] * e[i]) for i in range(3))
+        q[a] = sg * (1 - lo - rnd.uniform(-.05, .1)) - sum(sh[i] * q[i] for i in range(3) if i != a)       # (the lowest corner around the plane)
+        box(C, *q, *e)
+    C(0x15)
+rows += [('dir_box', dir_box), ('dir_boxc', dir_boxc), ('dir_shin', dir_shin)]
+# Fill Screen with 230 real lines (gpu3d_gxeng F230, tb_geom --fill 1): the viewport goes between the whole height and a part of it, and the projection
+# between a perspective and none, with no other matrix command, right behind the last vertex of a list; triangles over the top and bottom edges.
+# dir_f230m: the viewport between the vertices of a list too
+def dir_f230(C, mid=False):
+    import random
+    rnd = random.Random(230 + mid)
+    def vp(whole): C(0x60, 0xBFFF0000 if whole else rnd.choice((0xBFFF0100, 0xBEFF0000, 0x9F7F2010, 0xB7F70808, 0x5FFF0000)))
+    def proj(persp):
+        C(0x10, 0); [C(0x16, v & 0xFFFFFFFF) for v in ((0x1000, 0, 0, 0, 0, 0x1555, 0, 0, 0, 0, -0x1100, -0x1000, 0, 0, -0x400, 0) if persp else (0x800, 0, 0, 0, 0, 0xAAA, 0, 0, 0, 0, -0x400, 0, 0, 0, 0, 0x1000))]; C(0x10, 2)
+    proj(True); C(0x15); C(0x29, 0x001F00C0); vp(True)
+    for n in range(420):
+        r = rnd.random()
+        if r < 0.45: vp(rnd.random() < 0.5)
+        elif r < 0.6: proj(rnd.random() < 0.6)
+        elif r < 0.7: proj(rnd.random() < 0.6); vp(rnd.random() < 0.5)
+        C(0x40, 0); z = -rnd.uniform(1.2, 3); x, y = rnd.uniform(-1.2, 1) * -z, rnd.uniform(-1.1, 1.1) * -z * 0.75
+        for k in range(3 * rnd.randrange(1, 3)):
+            if mid and rnd.random() < 0.1: vp(rnd.random() < 0.5)
+            C(0x20, rnd.randrange(0x8000)); C(0x23, f16(x + rnd.uniform(-.4, .4)) | f16(y + rnd.uniform(-.5, .5)) << 16); C(0x23, f16(z + rnd.uniform(-.2, .2)))
+        if rnd.random() < 0.5: C(0x41)
+    C(0x10, 0); C(0x15); C(0x10, 2); C(0x15); C(0x60, 0xBFFF0000)
+rows += [('dir_f230', dir_f230), ('dir_f230m', lambda C: dir_f230(C, True))]
+# dir_f230w: the clip matrix's y column up to its whole range (32 bits; times 192/230 beyond 2^29 too), under small coordinates that such a matrix
+# still puts in the picture; a POS_TEST after every second list
+def dir_f230w(C):
+    import random
+    rnd = random.Random(2302)
+    C(0x60, 0xBFFF0000); C(0x29, 0x001F00C0)
+    for n in range(200):
+        yy = rnd.choice((-1, 1)) * rnd.randrange(100000, 524000) * 0x1000; zy = rnd.choice((-1, 0, 1)) * rnd.randrange(0, 200000) * 0x1000
+        C(0x10, 0); [C(0x16, v & 0xFFFFFFFF) for v in (60 << 12, 0, 0, 0, 0, yy, 0, 0, 0, zy // 0x1000, -0x1100, -(60 << 12), 0, rnd.randrange(-20 << 12, 20 << 12), -0x400, 0)]
+        C(0x10, 2); C(0x15); C(0x40, 0)
+        for k in range(3): C(0x20, rnd.randrange(0x8000)); C(0x23, f16(rnd.uniform(-1, 1)) | (rnd.randrange(-3, 4) & 0xFFFF) << 16); C(0x23, f16(-rnd.uniform(.8, 1.3)))
+        C(0x41)
+        if n & 1: C(0x71, f16(rnd.uniform(-1, 1)) | (rnd.randrange(-3, 4) & 0xFFFF) << 16); C(0x71, f16(-1))
+    C(0x10, 0); C(0x15); C(0x10, 2); C(0x15)
+rows += [('dir_f230w', dir_f230w)]
 def beginend(C):
     for i in range(N): C(0x40, 1); C(0x41)
 rows = [(n, beginend if n == 'cmd_beginend' else b) for n, b in rows]

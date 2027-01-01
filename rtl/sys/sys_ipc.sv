@@ -7,7 +7,11 @@
 module sys_ipc #(
     // XR: the RAM is nds_sys's register RAM (RG1): xwe and the access's own word {sender, index} go out, rd_recv is not used. A clear's
     // zero word is nds_sys's (the write data of IPCFIFOCNT is 0 there)
-    parameter bit XR = 0
+    parameter bit XR = 0,
+    // EMPTY_DS: a read of an empty FIFO gives the entry before the read index, and a clear writes no zero, as measured on the DS
+    // (docs/ds-rules.md R422): the last word received, or an old entry 15 after a clear. 0: as melonDS. After NDS_MiSTer
+    // (github.com/MiSTer-devel/NDS_MiSTer 926f33a, rtl/system/sys_ipc.sv, Jamie Blanks, GPL-3.0)
+    parameter bit EMPTY_DS = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -49,19 +53,24 @@ module sys_ipc #(
     always_comb begin
         ram_we = 1'b0; ram_wa = {c, wp[c]}; ram_wd = sval;
         if (send_we && en[c] && !s_full) ram_we = 1'b1;
-        if (cnt_we && be[0] && wdata[3]) begin ram_we = 1'b1; ram_wa = {c, 4'd0}; ram_wd = '0; end
+        if (!EMPTY_DS && cnt_we && be[0] && wdata[3]) begin ram_we = 1'b1; ram_wa = {c, 4'd0}; ram_wd = '0; end
     end
     assign xwe = ram_we;
     wire xs = a_we ? c : o;                 // the FIFO's sender
+`ifdef SYS_IPC_EMPTY_MUT
+    wire [3:0] r_idx = rp[o] - 4'(EMPTY_DS && n[c] == 5'd0);    // (mutant: by the other FIFO's level)
+`else
+    wire [3:0] r_idx = rp[o] - 4'(EMPTY_DS && r_empty);
+`endif
 `ifdef SYS_IPC_XP_MUT
     assign xa = {xs, wp[xs]};               // (mutant: a read at the write pointer)
 `else
-    assign xa = {xs, a_we ? wp[xs] : rp[xs]};
+    assign xa = {xs, a_we ? wp[xs] : r_idx};
 `endif
     // (XR: never written and never read, so it drops out)
     sys_ram #(.W(32), .AW(5)) u_fifo (
         .clk, .we(!XR && ram_we), .waddr(ram_wa), .wdata(ram_wd),
-        .raddr({o, rp[o]}), .rdata(rd_recv));
+        .raddr({o, r_idx}), .rdata(rd_recv));
 
     logic [2:0] ir [2];
     always_comb begin

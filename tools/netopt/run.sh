@@ -13,7 +13,8 @@
 #   6. compares what the timing constraints see (every register and port of the timing netlist by name, and the
 #      messages of reading the SDC files) with the RTL synthesis's.
 # Any failed proof or check ends the build (exit 1); there is no fallback to an unproven netlist.
-# NETOPT_ITER (2) passes, NETOPT_WORKERS (4) processes; about 3 GB of memory at most. NETOPT_KEEP=1 keeps the
+# NETOPT_ITER (2) passes. NETOPT_WORKERS processes; if it is not set, a third of the machine's threads, four to ten, and no more than there are GB of
+# memory free beyond 8 (xrob.py and firstedge.py: two at least, one for 4 GB). The number changes the time alone. NETOPT_KEEP=1 keeps the
 # intermediate netlists in netopt/. NETOPT_SEQ=1 (seed letter Y) first removes the registers proven 0 from power-up
 # on: that step is equivalent from power-up on, the rest in every state.
 # NETOPT_ROUNDS=2 (seed letter A): after the restructuring step one more pass and the restructuring step again.
@@ -27,19 +28,25 @@ set -uo pipefail
 export PYTHONHASHSEED=0          # the same netlist in gives the same netlist out
 root=$1; top=${2:-apf_top}; T=$root/tools/netopt; K=${NETOPT_ITER:-2}; O=netopt; here=$PWD
 mkdir -p $O mif
+procs() {         # procs GB LEAST: how many processes that may take GB of memory each, LEAST to ten
+  local w=$(($(nproc) / 3)) m=$((($(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) / 1048576 - 8) / $1))
+  [ $m -ge $w ] || w=$m; [ $w -le 10 ] || w=10; [ $w -ge $2 ] || w=$2; echo $w
+}
+few=${NETOPT_WORKERS:-$(procs 4 2)}; export NETOPT_WORKERS=${NETOPT_WORKERS:-$(procs 1 4)}   # (few: for the two checks whose processes have taken 3.5 GB each)
 say() { echo "netopt $(date +%H:%M:%S) $*" | tee -a $O/summary.txt; }
 die() { say "FAILED: $*"; pack; exit 1; }
 # a stop leaves what its step read and wrote in netopt-stop.tar.zst.log beside netopt.log, which the fit job archives with
-# the logs: the logs and lists, the exported netlist, those the last step and its last part began with, and the newest two
+# the logs: the logs and lists, the exported netlist, the read-back one, those the last step and its last part began with, and the newest two
 # (text, about 4 MB each compressed). With them the step can be repeated without the two hours before it.
 pack() {
-  local f l=(); for f in $O/*.log $O/*.txt $O/zero.pkl $O/settle.pkl $O/settle0.pkl $O/pairs.pkl $(ls $O/in.vqm ${base:-} ${cur:-} $(ls -t $O/*.vqm 2>/dev/null | head -2) 2>/dev/null | sort -u); do [ -s $f ] && l+=($f); done
+  local f l=(); for f in $O/*.log $O/*.txt $O/zero.pkl $O/settle.pkl $O/settle0.pkl $O/pairs.pkl $O/rb/back.vqm $(ls $O/in.vqm ${base:-} ${cur:-} $(ls -t $O/*.vqm 2>/dev/null | head -2) 2>/dev/null | sort -u); do [ -s $f ] && l+=($f); done
   tar -chf - "${l[@]}" 2>/dev/null | zstd -q -3 -f -o netopt-stop.tar.zst.log && echo "kept for a repeat: netopt-stop.tar.zst.log, $(stat -c %s netopt-stop.tar.zst.log) bytes, ${#l[@]} files"
 }
 # seqeq.py ends undecided (exit 2) where it sees no difference and cannot prove a pair either: its cuts can make two equal
 # cones look different (#4423, #4433). The same claim is then proven over whole cones (wholeeq.py, its lines after
 # seqeq.py's in the same log), in whatever step it happens. The steps call seqeq.py as before, so what is stored of them stays valid.
 python3() {
+  case " $*" in *"/firstedge.py "*|*"/xrob.py "*) local -x NETOPT_WORKERS=$few ;; esac
   command python3 "$@" && return 0
   local r=$?; case "$r $*" in "2 "*/seqeq.py\ *) ;; *) return $r ;; esac
   while [ "${1##*/}" != seqeq.py ]; do shift; done
@@ -87,7 +94,12 @@ printf 'project_open %s\ncreate_timing_netlist -post_map\nproject_close\n' $top 
 quartus_sta -t $O/atomize.tcl > $O/atomize_in.log 2>&1 || die "post-map timing netlist ($O/atomize_in.log)"
 quartus_cdb $top --vqm=$O/in.vqm > $O/cdb_in.log 2>&1 || die "quartus_cdb --vqm (see $O/cdb_in.log)"
 cp db/*.hdl.mif mif/ 2>/dev/null
-python3 $T/vqm.py $O/in.vqm $O/i0.pkl > /dev/null || die "the netlist does not parse"
+python3 $T/cdbnames.py $O/in.vqm $O/i0.pkl > $O/cdbnames_in.log 2>&1 || die "the exported netlist is not read whole ($O/cdbnames_in.log)"
+# the ARM9's store pacing as Quartus built it (NDSPlay098 booted no game: built wrong, and no simulation reads the netlist)
+if grep -q 'u_mem9|vz ' $O/in.vqm; then
+  python3 -W ignore $T/vpchk.py $O/in.vqm $O/map_rtl.rpt > $O/vpchk.log 2>&1 || { cat $O/vpchk.log; die "vpchk.py: arm9_mem's pacing counter is not the RTL's (see $O/vpchk.log)"; }
+  say "the ARM9's store pacing counter equals the RTL's; $(tail -1 $O/vpchk.log)"
+fi
 cells() { python3 -c "import pickle,sys;c=pickle.load(open(sys.argv[1],'rb'))[0];print(sum(1 for x in c.values() if x['type']=='cyclonev_lcell_comb'))" $1; }
 say "normal flow: $(grep -m1 'Estimate of Logic utilization' $O/map_rtl.rpt | grep -o '[0-9][0-9,]*' | head -1) ALMs needed, $(cells $O/i0.pkl) logic cells"
 # every pin's buffer as the RTL synthesis built it (ioatoms.py), in a copy: the simulation-netlist writer touches the
@@ -192,25 +204,51 @@ zeros() {         # registers that are 0 from power-up on, whatever the inputs d
   say "registers that are 0 from power-up on: $(grep -o 'structure: [0-9]* registers removed' $O/seqcheck.log | grep -o '[0-9]*') removed; $(tail -1 $O/seqcheck.log)"
   keep zero.pkl z0.vqm
 }
+# NETOPT_SAME=1 (seed letter j, with Y): nets that hold the same value from power-up on, whatever the inputs do, become one before anything else (seqsame.py),
+# and samecheck.py proves it. Like the step above the same from power-up on, not in every state. What follows starts from this netlist and is compared
+# with it; the one the RTL synthesis left stays for the constraints view at the end (rtlall.pkl)
+same() {
+  python3 $T/srcasg.py $O/map_rtl.rpt $O/i0.pkl 2> /dev/null | grep -o '"[^"]*"' | tr -d '"' > $O/protected.txt
+  key same seqsame.py same.txt samecheck.py xrob.py aigcec.py $here/$O/protected.txt $here/$O/sdc_exc_rtl.txt
+  if kept j0.vqm same.pairs same.gone; then python3 $T/vqm.py $O/j0.vqm $O/j0.pkl > /dev/null || die "parse"; return; fi
+  python3 -u $T/seqsame.py $O/i0.pkl $O/in.vqm $O/j0.vqm $O/protected.txt $O/sdc_exc_rtl.txt $T/same.txt $O/same.pairs > $O/seqsame.log 2>&1 || die "seqsame.py ($O/seqsame.log)"
+  python3 $T/vqm.py $O/j0.vqm $O/j0.pkl > /dev/null || die "parse"
+  python3 -u $T/samecheck.py $O/i0.pkl $O/j0.pkl $O/same.pairs $O/same.gone > $O/samecheck.log 2>&1 || die "the nets merged as always equal are not proven to be ($O/samecheck.log)"
+  say "$(tail -1 $O/seqsame.log); $(tail -1 $O/samecheck.log)"
+  keep j0.vqm same.pairs same.gone
+}
+gone=-; rm -f $O/same.gone        # the registers letter j leaves without a reader and takes out
 if [ "${NETOPT_SEQ:-0}" = 1 ]; then
+  if [ "${NETOPT_SAME:-0}" = 1 ]; then same; gone=$O/same.gone; mv $O/i0.pkl $O/rtlall.pkl; cp $O/j0.pkl $O/i0.pkl; mv $O/in.vqm $O/in_rtl.vqm; cp $O/j0.vqm $O/in.vqm; fi
   zeros; mv $O/i0.pkl $O/rtl0.pkl; cp $O/z0.pkl $O/i0.pkl; cur=$O/z0.vqm
 fi
 # Is every two-clock constraint true? No capture pin behind one may take a value at the first edge that is still changing (firstedge.py; NDSPlay082
 # gave the fabric's request into the VRAM unit two clocks where it has one). Four minutes on the RTL synthesis's netlist, before the passes.
+# The states it takes as settled are proven by facts.py.
 # Its key hangs on the chain but is no link of it: other constraints ask this again and leave the passes' results valid.
 first() {
   local chain=$key z=- rtl=$O/i0.pkl; [ -f $O/rtl0.pkl ] && rtl=$O/rtl0.pkl; [ "${NETOPT_SEQ:-0}" = 1 ] && z=$O/zero.pkl
-  key first settle.py xrob.py firstedge.py $here/$O/sdc_exc_rtl.txt
-  if ! kept settle0.pkl settle0.log firstedge.log; then
-    python3 -u $T/settle.py $rtl $O/sdc_exc_rtl.txt - $O/settle0.pkl $z > $O/settle0.log 2>&1 || die "settle.py ($O/settle0.log)"
+  key first settle.py xrob.py firstedge.py facts.py $here/$O/sdc_exc_rtl.txt
+  if ! kept settle0.pkl settle0.log firstedge.log facts.log; then
+    python3 -u $T/settle.py $rtl $O/sdc_exc_rtl.txt - $O/settle0.pkl $z $gone > $O/settle0.log 2>&1 || die "settle.py ($O/settle0.log)"
     python3 -u $T/firstedge.py $rtl $O/sdc_exc_rtl.txt $z $O/settle0.pkl > $O/firstedge.log 2>&1 \
-      || die "a constraint gives two clocks to a path that has one: $(grep -m1 'CAN CHANGE' $O/firstedge.log | cut -c1-200) ($O/firstedge.log)"
+      || { tail -1 $O/firstedge.log | grep -q 'RESULT FAIL' || die "firstedge.py did not finish ($O/firstedge.log)"
+           die "a constraint gives two clocks to a path that has one: $(grep -m1 'CAN CHANGE' $O/firstedge.log | cut -c1-200) ($O/firstedge.log)"; }
     say "$(tail -1 $O/firstedge.log)"
-    keep settle0.pkl settle0.log firstedge.log
+    python3 -u $T/facts.py $rtl > $O/facts.log 2>&1; [ $? -le 1 ] || die "facts.py ($O/facts.log)"
+    say "$(tail -1 $O/facts.log)"
+    keep settle0.pkl settle0.log firstedge.log facts.log
+  fi
+  # a state that is not proven settled: the gate stops for it, a fit goes on (a proof can run out of time on a busy machine)
+  if ! tail -1 $O/facts.log | grep -q 'RESULT PASS'; then
+    [ "${NETOPT_STOP:-}" != first ] || die "firstedge.py rests on a state that is not proven: $(grep -m1 'NOT PROVEN' $O/facts.log | cut -c1-200) ($O/facts.log)"
+    say "TAKEN AS GIVEN, not proven: $(grep -m1 'NOT PROVEN' $O/facts.log | cut -c1-200)"
   fi
   key=$chain
 }
 first
+# NETOPT_STOP=first: only the checks of the constraints, for tools/ds/prequeue.py --constraints
+[ "${NETOPT_STOP:-}" = first ] && { say "stopped behind the checks of the constraints (NETOPT_STOP)"; exit 0; }
 # NETOPT_SHORT=1 (seed letter b): the short route, for a small change of the RTL. The finished netlist of an earlier build (base.txt names it) gets
 # the new RTL's logic wherever an input's function differs between the two RTL syntheses (graft.py), and graftchk.py proves the result. That takes
 # the place of the passes and every step up to the path check; all checks behind them run as always. graft.py stops when the change is too large or
@@ -359,16 +397,44 @@ remap() {
   basename $fin > $O/k1.base                                      # for mutants.py
   keep k1.vqm k1.vqm.kinds; fin=$O/k1.pkl; cur=$O/k1.vqm
 }
-[ $K -ge 1 ] && [ "${NETOPT_REMAP:-0}" = 1 ] && remap
-# NETOPT_SOON=1 (seed letter S): on the paths that were short of time in placed fits (hot.txt, which hotlist.py writes
+[ $K -ge 1 ] && [ "${NETOPT_REMAP:-0}" -ge 1 ] && remap
+# NETOPT_ADDIN=1 (seed letter y): plain cells in front of an adder go into the adder's own cells, and adders of up to ten bits become plain logic
+# together with the cells round them (addin.py), three minutes. Proven like the windows mapped again. Undecided: the step is left out.
+addin() {
+  local z=- r=0
+  key addin addin.py remap.py resplit.py sooner.py late.py deep.py hot.txt aigcec.py wholeeq.py xrob.py $here/$O/sdc_exc_rtl.txt
+  if kept a1.vqm a1.vqm.kinds; then python3 $T/vqm.py $O/a1.vqm $O/a1.pkl > /dev/null || die "parse"; fin=$O/a1.pkl; cur=$O/a1.vqm; return; fi
+  [ "${NETOPT_SEQ:-0}" = 1 ] && z=$O/zero.pkl
+  python3 -u $T/addin.py $fin $cur $O/a1.vqm $O/sdc_exc_rtl.txt $z $T/hot.txt $([ -f $O/rtl0.pkl ] && echo $O/rtl0.pkl || echo $O/i0.pkl) > $O/addin.log 2>&1 || die "addin.py ($O/addin.log)"
+  python3 $T/vqm.py $O/a1.vqm $O/a1.pkl > /dev/null || die "parse"
+  python3 $T/wholeeq.py $fin $O/a1.pkl > $O/wholeeqa1.log 2>&1 || r=$?
+  case "$r $(tail -1 $O/wholeeqa1.log)" in
+    "0 "*PASS) ;;
+    *INCOMPLETE) say "adders: not decided whether it is the same netlist ($O/wholeeqa1.log), left out"; return ;;
+    *) die "the netlist with the changed adders is not proven equivalent ($O/wholeeqa1.log)" ;;
+  esac
+  say "$(tail -1 $O/addin.log); $(tail -1 $O/wholeeqa1.log)"
+  basename $fin > $O/a1.base                                      # for mutants.py
+  keep a1.vqm a1.vqm.kinds; fin=$O/a1.pkl; cur=$O/a1.vqm
+}
+[ $K -ge 1 ] && [ "${NETOPT_ADDIN:-0}" = 1 ] && addin
+# NETOPT_REMAP=2 (seed letters KK): the same step once more behind `y`, which has changed the cells round the adders: sixteen rounds on other windows
+# (remap2.py). Its function is remap's with other file names, so that what is stored of the first pass stays valid
+eval "$(declare -f remap | sed -E '1s/remap/remap2/; s/key remap remap\.py/key remap2 remap2.py remap.py/; s#[$]T/remap\.py#$T/remap2.py#; s/remap\.log/remap2.log/g; s/remap\.py \(/remap2.py (/; s/k1\b/k2/g')"
+[ $K -ge 1 ] && [ "${NETOPT_REMAP:-0}" -ge 2 ] && remap2
+# NETOPT_REMAP=3 (seed letters KKK): the merges and one round of the simplifications of the first passes once more, on what the splits and
+# the mapping left; and behind the step S the mapping a third time (below)
+eval "$(declare -f pass | sed -E '1s/pass/again/; s/key "pass/key "again/; s/ 2 ([$][{]NETOPT_WORKERS)/ 1 \1/')"
+if [ $K -ge 1 ] && [ "${NETOPT_REMAP:-0}" -ge 3 ]; then again 9; fin=$O/m9.pkl; fi
+# NETOPT_SOON=1 (seed letter S): on the paths that were short of time in placed fits (hotsoon.txt, which hotlist.py writes
 # from their timing reports) the late net goes round the logic, and a late cell with many readers gets a copy for the
 # reader on the path (sooner.py), proven the same (seqeq.py). It costs up to NETOPT_SOON_ALMS ALMs.
 soon() {
   local z=-
-  key soon sooner.py hot.txt resplit.py late.py seqeq.py xrob.py $here/$O/sdc_exc_rtl.txt
+  key soon sooner.py hotsoon.txt resplit.py late.py seqeq.py xrob.py $here/$O/sdc_exc_rtl.txt
   if kept e1.vqm e1.vqm.kinds; then python3 $T/vqm.py $O/e1.vqm $O/e1.pkl > /dev/null || die "parse"; fin=$O/e1.pkl; cur=$O/e1.vqm; return; fi
   [ "${NETOPT_SEQ:-0}" = 1 ] && z=$O/zero.pkl
-  python3 -u $T/sooner.py $fin $cur $O/e1.vqm $O/sdc_exc_rtl.txt $z $T/hot.txt > $O/soon.log 2>&1 || die "sooner.py ($O/soon.log)"
+  python3 -u $T/sooner.py $fin $cur $O/e1.vqm $O/sdc_exc_rtl.txt $z $T/hotsoon.txt > $O/soon.log 2>&1 || die "sooner.py ($O/soon.log)"
   python3 $T/vqm.py $O/e1.vqm $O/e1.pkl > /dev/null || die "parse"
   python3 $T/seqeq.py $fin $O/e1.pkl - $O/e1.vqm.cuts > $O/seqeqe1.log 2>&1 || die "the netlist with the late nets round the logic is not proven equivalent ($O/seqeqe1.log)"
   say "$(tail -1 $O/soon.log); $(tail -1 $O/seqeqe1.log)"
@@ -376,6 +442,41 @@ soon() {
   keep e1.vqm e1.vqm.kinds; fin=$O/e1.pkl; cur=$O/e1.vqm
 }
 [ $K -ge 1 ] && [ "${NETOPT_SOON:-0}" = 1 ] && soon
+# NETOPT_CODE=1 (seed letter x): cells of six and seven inputs with the same selects read a code of them instead, so that two go in an ALM (encode.py), proven
+# the same (obseq.py). Behind S, before the third mapping
+code() {
+  local z=-
+  key code encode.py remap.py resplit.py sooner.py late.py deep.py hotsoon.txt obseq.py aigcec.py wholeeq.py xrob.py $here/$O/sdc_exc_rtl.txt
+  if kept c1.vqm c1.vqm.kinds; then python3 $T/vqm.py $O/c1.vqm $O/c1.pkl > /dev/null || die "parse"; fin=$O/c1.pkl; cur=$O/c1.vqm; return; fi
+  [ "${NETOPT_SEQ:-0}" = 1 ] && z=$O/zero.pkl
+  python3 -u $T/encode.py $fin $cur $O/c1.vqm $O/sdc_exc_rtl.txt $z $T/hotsoon.txt $([ -f $O/rtl0.pkl ] && echo $O/rtl0.pkl || echo $O/i0.pkl) > $O/code.log 2>&1 || { say "THE SELECTS STAY AS THEY ARE: $(tail -1 $O/code.log) ($O/code.log)"; return; }
+  python3 $T/vqm.py $O/c1.vqm $O/c1.pkl > /dev/null || die "parse"
+  python3 $T/obseq.py $fin $O/c1.pkl > $O/obseqc1.log 2>&1 || die "the netlist with the selects as a code is not proven equivalent ($O/obseqc1.log)"
+  say "$(tail -1 $O/code.log); $(tail -1 $O/obseqc1.log)"
+  basename $fin > $O/c1.base                                      # for mutants.py
+  keep c1.vqm c1.vqm.kinds; fin=$O/c1.pkl; cur=$O/c1.vqm
+}
+[ $K -ge 1 ] && [ "${NETOPT_CODE:-0}" = 1 ] && code
+# The mapping a third time (remap3.py), on other windows again, held to the late paths S works on (hotsoon.txt), with a higher price for time.
+# Behind S and not before it: there it finds almost half as much again, because it also maps anew what S has added
+eval "$(declare -f remap | sed -E '1s/remap/remap3/; s/key remap remap\.py/key remap3 remap3.py remap.py/; s#[$]T/remap\.py#$T/remap3.py#; s/remap\.log/remap3.log/g; s/remap\.py \(/remap3.py (/; s/k1\b/k3/g; s/hot\.txt/hotsoon.txt/g')"
+[ $K -ge 1 ] && [ "${NETOPT_REMAP:-0}" -ge 3 ] && remap3
+# NETOPT_OBS=1 (seed letter n): cell inputs that make no difference at any register, memory, multiplier or pin, looked for over all the logic between
+# them (obs.py, obs.cpp), proven the same (obseq.py). Behind the third mapping: in front of it the mapping turns a third of the cells back, and the late paths end up worse
+nodiff() {
+  local z=-
+  key nodiff obs.py obs.cpp obseq.py remap.py resplit.py sooner.py late.py deep.py hotsoon.txt aigcec.py wholeeq.py xrob.py $here/$O/sdc_exc_rtl.txt
+  if kept n1.vqm n1.vqm.kinds; then python3 $T/vqm.py $O/n1.vqm $O/n1.pkl > /dev/null || die "parse"; fin=$O/n1.pkl; cur=$O/n1.vqm; return; fi
+  [ "${NETOPT_SEQ:-0}" = 1 ] && z=$O/zero.pkl
+  g++ -O3 -march=native -ffp-contract=off -std=c++20 -Wno-misleading-indentation -o $O/obs $T/obs.cpp > $O/obscc.log 2>&1 || { say "THE INPUTS THAT MAKE NO DIFFERENCE ARE LEFT IN: obs.cpp ($O/obscc.log)"; return; }
+  python3 -u $T/obs.py $fin $cur $O/n1.vqm $O/sdc_exc_rtl.txt $z $T/hotsoon.txt $here/$O/obs $([ -f $O/rtl0.pkl ] && echo $O/rtl0.pkl || echo $O/i0.pkl) > $O/obs.log 2>&1 || { say "THE INPUTS THAT MAKE NO DIFFERENCE ARE LEFT IN: $(tail -1 $O/obs.log) ($O/obs.log)"; return; }
+  rm -f $O/obs; python3 $T/vqm.py $O/n1.vqm $O/n1.pkl > /dev/null || die "parse"
+  python3 $T/obseq.py $fin $O/n1.pkl > $O/obseqn1.log 2>&1 || die "the netlist without the inputs that make no difference is not proven equivalent ($O/obseqn1.log)"
+  say "$(tail -1 $O/obs.log); $(tail -1 $O/obseqn1.log)"
+  basename $fin > $O/n1.base                                      # for mutants.py
+  keep n1.vqm n1.vqm.kinds; fin=$O/n1.pkl; cur=$O/n1.vqm
+}
+[ $K -ge 1 ] && [ "${NETOPT_OBS:-0}" = 1 ] && nodiff
 if [ "${NETOPT_SHORT:-0}" = 1 ]; then short; K=1; fi
 # paths the timing analysis does not hold to one clock (constraints that relax or cut paths, clock crossings,
 # inputs) and asynchronous inputs: there the way the logic is built matters, which no equivalence proof sees.
@@ -389,7 +490,7 @@ look() {          # the first check, ten minutes: a step of its own, so that a c
   key look settle.py xrob.py $here/$O/sdc_exc_rtl.txt
   if kept settle.pkl xrob_fail.txt xrob0.log; then return; fi
   if [ $p = - ]; then cp $O/settle0.pkl $O/settle.pkl; cp $O/settle0.log $O/settle.log       # the same question as before the passes (first)
-  else python3 -u $T/settle.py $rtl $O/sdc_exc_rtl.txt $p $O/settle.pkl $z > $O/settle.log 2>&1 || die "settle.py ($O/settle.log)"; fi
+  else python3 -u $T/settle.py $rtl $O/sdc_exc_rtl.txt $p $O/settle.pkl $z $gone > $O/settle.log 2>&1 || die "settle.py ($O/settle.log)"; fi
   say "$(tail -1 $O/settle.log)"
   python3 -u $T/xrob.py $rtl $fin $O/sdc_exc_rtl.txt $O/xrob_fail.txt $z $p $O/settle.pkl > $O/xrob0.log 2>&1 || grep -q 'RESULT FAIL' $O/xrob0.log || die "xrob.py ($O/xrob0.log)"
   say "$(tail -1 $O/xrob0.log)"
@@ -398,8 +499,9 @@ look() {          # the first check, ten minutes: a step of its own, so that a c
 robust() {
   local rtl=$O/i0.pkl z=- p=- t=0
   mend() {        # mend TAG LIST: the pins of LIST restored in $cur and proven against $fin
-    local g=$1 l=$2 n; n=$(cut -f1 $l | sort -u | wc -l); touch $O/gated.txt; cp $O/gated.txt $O/gated$g.txt
-    if python3 $T/restore.py $rtl $fin $cur $l $O/x$g.vqm $z $O/gated.txt > $O/restore$g.log 2>&1 \
+    local g=$1 l=$2 n e=$O/sdc_exc_rtl.txt; n=$(cut -f1 $l | sort -u | wc -l); touch $O/gated.txt; cp $O/gated.txt $O/gated$g.txt
+    case $g in *x) e=- ;; esac                     # the last try: cones copied down to what is still built cell for cell as the RTL synthesis built it
+    if python3 $T/restore.py $rtl $fin $cur $l $O/x$g.vqm $z $O/gated.txt $e > $O/restore$g.log 2>&1 \
        && python3 $T/vqm.py $O/x$g.vqm $O/x$g.pkl > /dev/null && python3 $T/seqeq.py $fin $O/x$g.pkl > $O/seqeqx$g.log 2>&1; then
       say "$(grep 'behind a gate (' $O/restore$g.log); $(tail -1 $O/restore$g.log); $(grep -o '[0-9]*s RESULT.*' $O/seqeqx$g.log | paste -sd ' ')"
       fin=$O/x$g.pkl; cur=$O/x$g.vqm; return
@@ -410,9 +512,10 @@ robust() {
       cut -f1 $l | sort -u | head -$((n / 2)) > $O/half$g.txt
       awk -F'\t' 'NR == FNR { h[$1]; next } $1 in h' $O/half$g.txt $l > $O/list${g}a.txt; awk -F'\t' 'NR == FNR { h[$1]; next } !($1 in h)' $O/half$g.txt $l > $O/list${g}b.txt
       mend ${g}a $O/list${g}a.txt; mend ${g}b $O/list${g}b.txt
-    elif [ ${g%w} = $g ]; then                    # one cell: its whole cone, no gate (gated.txt: the pins that had their gate)
+    elif [ ${g%[wx]} = $g ]; then                 # one cell: its cone, no gate (gated.txt: the pins that had their gate)
       awk -F'\t' -v OFS='\t' '{ print $1, $2, $3; for (i = split("ena sclr sload asdata d", p, " "); i; i--) print $1, p[i], 0 }' $l | sort -u >> $O/gated.txt
       mend ${g}w $l
+    elif [ ${g%x} = $g ]; then mend ${g}x $l
     else die "the logic of $(cut -f1 $l | head -1) is not proven equivalent when it is restored ($O/restore$g.log, $O/seqeqx$g.log)"; fi
   }
   [ -f $O/rtl0.pkl ] && rtl=$O/rtl0.pkl
@@ -474,7 +577,8 @@ done
 # read back what quartus_map now holds, in a copy: the project's own database stays as quartus_map left it for the fit
 rm -rf $O/rb; mkdir -p $O/rb && cp -r db $top.qpf $top.qsf $O/rb/ || die "copy for the read-back"
 (cd $O/rb && quartus_sta -t ../atomize.tcl > ../atomize_back.log 2>&1 && quartus_cdb $top --vqm=back.vqm > ../cdb_back.log 2>&1) || die "read-back of the netlist project ($O/atomize_back.log, $O/cdb_back.log)"
-python3 $T/vqm.py $O/rb/back.vqm $O/back.pkl > /dev/null || die "parse"
+# (cdbnames.py, not vqm.py: #4648 was stopped here for three cells whose plain names vqm.py does not read as quartus_cdb writes them)
+python3 $T/cdbnames.py $O/rb/back.vqm $O/back.pkl > $O/cdbnames_back.log 2>&1 || die "the read-back netlist is not read whole ($O/cdbnames_back.log)"
 python3 $T/rtcheck.py $O/proven.pkl $O/back.pkl > $O/rtcheck.log 2>&1 || die "the netlist quartus_map holds is not the proven one ($O/rtcheck.log)"
 say "$(tail -1 $O/rtcheck.log)"
 ioview $O/rb $O/io_net.txt $PWD/$O/eda_net.log || die "pin view of the netlist's synthesis ($O/eda_net.log)"
@@ -483,7 +587,7 @@ say "pins: $(tail -1 $O/eda_net.log), the same as after the RTL synthesis"
 # the constraints view of the netlist's synthesis, with the SDC files as project.py left them
 cp ./*.sdc $O/rb/ 2>/dev/null
 sdcview $O/rb $here/$O/sdc_net.log || die "constraints view of the netlist's synthesis ($O/sdc_net.log)"
-rtlpkl=$O/i0.pkl; [ -f $O/rtl0.pkl ] && rtlpkl=$O/rtl0.pkl
+rtlpkl=$O/i0.pkl; [ -f $O/rtl0.pkl ] && rtlpkl=$O/rtl0.pkl; [ -f $O/rtlall.pkl ] && rtlpkl=$O/rtlall.pkl
 python3 $T/sdcview.py view $O/sdc_rtl.log $O/sdc_names_rtl.txt $O/renames.txt $O/sdc_rtl.view $O/sdc_colls_rtl.txt $O/sdc_exc_rtl.txt > $O/sdcview.log 2>&1 \
   && python3 $T/sdcview.py view $O/sdc_net.log $O/rb/sdc_names.txt $O/renames.txt $O/sdc_net.view $O/rb/sdc_colls.txt $O/rb/sdc_exc.txt >> $O/sdcview.log 2>&1 \
   && python3 $T/sdcview.py cmp $O/sdc_rtl.view $O/sdc_net.view $rtlpkl $O/back.pkl >> $O/sdcview.log 2>&1 \
@@ -495,5 +599,5 @@ if [ -f $T/rwtimed.txt ]; then          # what Quartus says about them, before a
   while read -r l; do say "$l"; done < <(grep '^RWT ' $O/rwtimed_sta.log || echo "RWT: no report ($O/rwtimed_sta.log)")
 fi
 rm -rf $O/rb
-[ "${NETOPT_KEEP:-0}" = 1 ] || rm -f $O/sdc_names_rtl.txt $O/sdc_colls_rtl.txt $O/sdc_exc_rtl.txt $O/x[0-9]*.vqm $O/x[0-9]*.pkl $O/xrob_fail.txt $O/settle.pkl $O/settle0.pkl $O/xr.vqm $O/xr.pkl $O/sdc_rtl.view $O/sdc_net.view $O/in.vqm $O/z0.vqm $O/z0.pkl $O/rtl0.pkl $O/d*.vqm $O/m*.vqm $O/r.vqm $O/r.vqm.kinds $O/r.pkl $O/r[0-9].vqm $O/r[0-9].vqm.kinds $O/r[0-9].pkl $O/ctl.vqm $O/ctl.pkl $O/rc[0-9].vqm $O/rc[0-9].vqm.kinds $O/rc[0-9].pkl $O/s[0-9].vqm $O/s[0-9].vqm.kinds $O/s[0-9].vqm.cuts $O/s[0-9].pkl $O/rd[0-9].vqm $O/rd[0-9].vqm.kinds $O/rd[0-9].pkl $O/f1.vqm $O/f1.vqm.kinds $O/f1.pkl $O/f1[ab].pkl $O/e1.vqm $O/e1.vqm.kinds $O/e1.vqm.cuts $O/e1.pkl $O/hyb.vqm $O/back.vqm $O/i*.pkl $O/d*.pkl $O/m*.pkl $O/back.pkl $O/*.feq $O/*.proven $O/*.strash 2>/dev/null
+[ "${NETOPT_KEEP:-0}" = 1 ] || rm -f $O/sdc_names_rtl.txt $O/sdc_colls_rtl.txt $O/sdc_exc_rtl.txt $O/x[0-9]*.vqm $O/x[0-9]*.pkl $O/xrob_fail.txt $O/settle.pkl $O/settle0.pkl $O/xr.vqm $O/xr.pkl $O/sdc_rtl.view $O/sdc_net.view $O/in.vqm $O/in_rtl.vqm $O/j0.vqm $O/j0.pkl $O/rtlall.pkl $O/z0.vqm $O/z0.pkl $O/rtl0.pkl $O/d*.vqm $O/m*.vqm $O/r.vqm $O/r.vqm.kinds $O/r.pkl $O/r[0-9].vqm $O/r[0-9].vqm.kinds $O/r[0-9].pkl $O/ctl.vqm $O/ctl.pkl $O/rc[0-9].vqm $O/rc[0-9].vqm.kinds $O/rc[0-9].pkl $O/s[0-9].vqm $O/s[0-9].vqm.kinds $O/s[0-9].vqm.cuts $O/s[0-9].pkl $O/rd[0-9].vqm $O/rd[0-9].vqm.kinds $O/rd[0-9].pkl $O/f1.vqm $O/f1.vqm.kinds $O/f1.pkl $O/f1[ab].pkl $O/c1.vqm $O/c1.vqm.kinds $O/c1.pkl $O/e1.vqm $O/e1.vqm.kinds $O/e1.vqm.cuts $O/e1.pkl $O/hyb.vqm $O/back.vqm $O/i*.pkl $O/d*.pkl $O/m*.pkl $O/back.pkl $O/*.feq $O/*.proven $O/*.strash 2>/dev/null
 say "done${shortbase:+ (short route on $shortbase)}"

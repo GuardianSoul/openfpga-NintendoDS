@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh [DIR] [OUT]: sw/cheats -> nds_cheat.bin, 16 KiB (cheat.h)
 set -e; cd "$(dirname "$0")"; o=${1:-/tmp/cheat_build}; out=${2:-nds_cheat.bin}; mkdir -p $o
-F="${CDEF:-} -Os -ffreestanding -nostdlib -fno-builtin -marm -mno-unaligned-access -fomit-frame-pointer -fno-jump-tables -Wall -Wno-int-to-pointer-cast"
+python3 ../../tools/ds-tests/mkfont.py $o/font.h; F="${CDEF:-} -I$o -Os -ffreestanding -nostdlib -fno-builtin -marm -mno-unaligned-access -fomit-frame-pointer -fno-jump-tables -Wall -Wno-int-to-pointer-cast"
 clang --target=armv4t-none-eabi -mcpu=arm7tdmi -c run7.s -o $o/run7.o
 clang --target=armv4t-none-eabi -mcpu=arm7tdmi -c entry7.s -o $o/entry7.o
 clang --target=armv5te-none-eabi -mcpu=arm946e-s $F -c read9.c -o $o/read9.o

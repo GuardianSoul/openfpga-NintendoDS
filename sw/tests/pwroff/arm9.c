@@ -74,7 +74,7 @@ int main(void)
     u8 k = 0;
     save_cmd(0x03, 0x200, &k, 1, 0);
     u32 n = k == 0xFF ? 0 : k;
-    left |= MB->val[1] << 8;                  /* the ARM7's own (arm7.c) */
+    left |= MB->val[1] << 8;                  /* the ARM7's own (arm7.c); bit 16: its RAM not 0 */
     /* the save states' copies of BG0HOFS and the ARM7's SOUNDCNT (nds_fabric ss_keep), seen in nds_ss's save mode: a save
        state would write them into the registers */
     R8(0x04000F1C) = 8;

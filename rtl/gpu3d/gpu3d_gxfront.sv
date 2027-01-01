@@ -34,6 +34,25 @@ module gpu3d_gxfront #(
     // R206, gxlatency v4's loads) in place of the census averages, which are mode 2's, and a vertex's: 4, VTX_16 1 + 4 (R408; the
     // table's 6 and 8 carry part of the polygon pipeline's wait, which a matrix command before a triangle hides). 0: 0.6.0's table
     parameter bit DSCOST = 1'b0,
+    // BOXO (DSCOST): a BOX_TEST costs 257 cycles, less 154 once the engine has seen that its box is outside one plane (box_out): the DS's
+    // 257 and 103 (R208)
+    parameter bit BOXO = 1'b0,
+    // BOXT (PTM, in place of BOXO): the model waits at a BOX_TEST until the engine has done its six faces, and then takes their cycles (box_end,
+    // box_cyc); the cycles of the wait count, so a box is late only where the engine needs longer than the DS (R208)
+    parameter bit BOXT = 1'b0,
+    // PTM (DSCOST): polygons take the DS's time (R205, R210, R408): after a polygon's last vertex the polygon pipeline is at work for 28
+    // cycles, a quad's for 37, a clipped polygon's longer (px, by its corners before and after); the next polygon's last vertex, a BEGIN, a
+    // LIGHT_VECTOR and a BOX_TEST wait for it, other commands go on beside it. pt_d is what is left of it when the commands executed so far
+    // have ended, so it takes no compare: a command that doesn't wait takes its cycles off, one that waits adds pt_d to its own. The
+    // entry itself is executed at once (as melonDS's), so the engine is not held up. What became of the polygon the engine says later:
+    // a rejected one's time ends there, a clipped one's grows; if the next polygon has been charged by then, the one after it gets the difference.
+    // More commands at their own time than the census's averages: BEGIN, END and COLOR 1, a NORMAL before a vertex 1 + its lights, the first
+    // vertex after a polygon 5 more (its slot), DIF_AMB and SPE_EMI after a vertex 2 more. 0: the same netlist as before
+    parameter bit PTM = 1'b0,
+    // CM3 (PTM): three more of the DS's polygon times (docs/hw-reference.md run 8): a polygon outside one plane that crosses another 16 over a plain
+    // one's 28 (43.7 measured), one with texture coordinates by its vertices (TEXIMAGE_PARAM mode 3) 2 (30.45), and a BOX_TEST waits for a
+    // clipped polygon to its end (366; 108 + 257)
+    parameter bit CM3 = 1'b0,
     // 1: wr_pre carries gpu3d_gxpre(wr_data), registered with the write's data a clock before (a timing
     // path: the packed-word decode does not fit in the accepting clock); 0: decoded here
     parameter bit PRE = 1'b0,
@@ -67,6 +86,9 @@ module gpu3d_gxfront #(
     input  logic        tick,          // ends a 33.51 MHz system cycle
     input  logic        geom_en,       // POWCNT1 bit 3 (GeometryEnabled)
     input  logic        vblank,        // GPU3D::VBlank
+    input  logic        box_out,       // BOXO: the engine's BOX_TEST was outside one plane
+    input  logic        box_end,       // BOXT: the engine's BOX_TEST is done
+    input  logic [10:0] box_cyc,       // ... its cycles less four
     // writes, word address within 0x4000400..0x40007FF
     input  logic        wr_req,
     input  logic [3:0]  wr_be,
@@ -93,6 +115,8 @@ module gpu3d_gxfront #(
     input  logic        oc_valid,
     input  logic        oc_rej,
     input  logic        oc_quad,
+    input  logic        oc_clp,        // PTM: the clip has worked on the polygon
+    input  logic [2:0]  oc_ln,         // ... and left so many corners
     output logic        test_exec,     // a BOX/POS/VEC_TEST completed in the model
     // test bench
     output logic        dbg_stall,     // the model waits for an outcome
@@ -188,11 +212,13 @@ module gpu3d_gxfront #(
             8'h23, 8'h24, 8'h25, 8'h26, 8'h27, 8'h28: cost_idx = 4'd3;    // a vertex: 4
 `endif
             8'h1C:               cost_idx = m == 2'd2 ? 4'd13 : 4'd9;
+            8'h70:               if (BOXT) cost_idx = 4'd0;               // (1: the rest comes with the engine's sum)
             8'h71:               cost_idx = 4'd5;
             8'h72:               cost_idx = 4'd4;
             default: ;
         endcase
         else if (c == 8'h23) cost_idx = 4'd0;                             // VTX_16's first word: 1
+        if (PTM && (c == 8'h20 || c == 8'h40 || c == 8'h41)) cost_idx = 4'd0;
     endfunction
     function automatic [8:0] cost_val(input [4:0] i, input [1:0] m);
         cost_val = cheap_val(i);
@@ -270,6 +296,12 @@ module gpu3d_gxfront #(
             default: cheap_val = 9'd1;
         endcase
     endfunction
+    // PTM: the cost less one, as a table of its own (no subtract): what is taken off the polygon's time, -k, is ~(k - 1), and what the
+    // command adds in a tick, k - 1, needs no second sum (below)
+    function automatic logic [127:0][8:0] less_one();
+        for (int i = 0; i < 128; i++) less_one[i] = (DSCOST ? cost_val(5'(i >> 2), 2'(i)) : cheap_val(5'(i >> 2))) - 9'd1;
+    endfunction
+    localparam logic [127:0][8:0] COST1 = less_one();
 
     // ------------------------------------------------------------------
     // staging: one bus write -> up to four entries (WriteToGXFIFO)
@@ -451,8 +483,13 @@ module gpu3d_gxfront #(
     // ------------------------------------------------------------------
     logic [EAW-1:0] wr;
     logic [EAW-1:0] mx_n;              // mx next cycle (decoded RAM address)
-    wire  [EAW-1:0] used = wr - dp;
-    wire         e_full = &used;          // 2^EAW - 1 entries the engine has not popped
+    wire  [EAW-1:0] used = wr - dp;       // (the diagnostics' only)
+    wire  [EAW-1:0] wr_n = wr + 1'b1;     // the write pointer's step
+`ifdef GXFRONT_FULL_MUT
+    wire         e_full = wr == dp;       // (mutant: an empty RAM is full)
+`else
+    wire         e_full = wr_n == dp;     // 2^EAW - 1 entries the engine has not popped (wr - dp all ones)
+`endif
     logic        sp_full;              // SPILL: no room for another entry (on chip, the gather, SDRAM)
     logic [12:0] sp_used;              // SPILL: occ + sq, for the diagnostics (used = wr - dp wraps at 512 once entries spill)
     wire         ram_we = (SRCH1 ? st_v : st_busy && st_w != st_n) && (SPILL ? !sp_full : !e_full);
@@ -686,12 +723,17 @@ module gpu3d_gxfront #(
         logic [5:0] hp;                // param[5:0]
     } dec_t;
     dec_t        wd, hd;               // decoded entry being written; head entry
+    logic [8:0]  hd_k1;                // CHEAP: the head's cost less one
+    logic        hd_w8;                // ... and whether 8 more go in its bit 3 (not in a cost of 8: index 0 after a NORMAL)
     logic [1:0]  ws_mmode, ws_pmode;   // write-side copies of the stream state
     logic [3:0]  ws_pattr, ws_cattr;
     logic [2:0]  ws_vnip;
     logic        ws_ncons;
     logic [5:0]  ws_xpc;
     logic        ws_nrm, wn_nrm, wd_np7;   // CHEAP: the entry before was a NORMAL; this entry pays its pipeline
+    logic        ws_aft, wn_aft, ws_vtx, wn_vtx;   // PTM: no command of more than a cycle since a polygon's last vertex; the entry before was a vertex
+    logic [4:0]  pt_cls;
+    logic        ws_tg3;
     logic [1:0]  wn_mmode, wn_pmode;
     logic [3:0]  wn_pattr, wn_cattr;
     logic [2:0]  wn_vnip;
@@ -708,9 +750,12 @@ module gpu3d_gxfront #(
             hd.k = DSCOST ? cost_val(nq[19:15], nq[7:6]) : cheap_val(nq[19:15]); hd.flush = nq[14]; hd.pushpop = nq[13]; hd.ntest = nq[12:11];
             hd.stk = nq[10:8]; hd.mmode = nq[7:6]; hd.hp = nq[5:0];
         end
+        assign hd_k1 = COST1[{nq[19:15], nq[7:6]}];
+        assign hd_w8 = !nq[19] || nq[17];      // (the entries with the mark hp[3], LIGHT_VECTOR and BOX_TEST, have index 0, 5 or 14)
     end else begin : g_nar
         gpu3d_ram #(.W($bits(dec_t)), .AW(9)) u_nar (
             .clk, .we(ram_we), .waddr(wr[8:0]), .wdata(wd), .raddr(mx_n[8:0]), .rdata(hd));
+        assign hd_k1 = hd.k - 9'd1, hd_w8 = 1'b1;
     end endgenerate
     always_comb begin
         logic [7:0] c;
@@ -721,7 +766,7 @@ module gpu3d_gxfront #(
         hp = st_param[5:0];
         np_ = nparams(c);
         lights = 4'(ws_cattr[0]) + 4'(ws_cattr[1]) + 4'(ws_cattr[2]) + 4'(ws_cattr[3]);
-        wd = '0;
+        wd = '0; pt_cls = '0;
         wd.mmode = ws_mmode; wd.hp = hp;
         wn_mmode = ws_mmode; wn_pmode = ws_pmode; wn_pattr = ws_pattr; wn_cattr = ws_cattr;
         wn_vnip = ws_vnip; wn_ncons = ws_ncons; wn_xpc = ws_xpc;
@@ -800,8 +845,23 @@ module gpu3d_gxfront #(
             // the NORMAL pipeline (melonDS NormalPipeline 7, which a vertex hides and any other command pays): a
             // NORMAL straight after a NORMAL costs 1 + max(1, lights) + 7 (DS run 3: 9.0 / 9.0 / 10.1 / 11.1 / 12.1
             // for 0-4 lights), anything else but a vertex after a NORMAL + 7; a NORMAL before a vertex stays 2
-            if (c == 8'h21 && np_ <= 6'd1 && ws_nrm) wd.k = (lights == 4'd0) ? 9'd1 : 9'(lights);
+            if (c == 8'h21 && np_ <= 6'd1 && (ws_nrm || PTM)) wd.k = (lights == 4'd0) ? 9'd1 : 9'(lights);
             wd_np7 = ws_nrm && !(c >= 8'h23 && c <= 8'h28);
+            wn_aft = 1'b0; wn_vtx = 1'b0;
+            if (PTM) begin
+                // {strip, a delay of 8 more, quad, a polygon's last vertex, waits for the polygon pipeline} in place of the parameter's
+                // low bits, which only the stack commands read
+                wn_vtx = submit;
+                wn_aft = wd.sub || ws_aft && !submit && c != 8'h23 && c != 8'h40 && wd.k[3:0] == 4'd0;
+                if (ws_aft && c == 8'h23 && !submit) wd.k = 9'd5;              // VTX_16's first word: 1 + 5
+                if (ws_aft && c != 8'h23 && submit)  begin wd.k = 9'd1; wd_np7 = 1'b1; end      // 4 + 5, as 2 + 7: the code a vertex has free
+`ifndef GXFRONT_DIFV_MUT
+                if (ws_vtx && (c == 8'h30 || c == 8'h31)) wd.k = 9'd5;         // 4 + 2
+`endif
+                pt_cls = {ws_pmode[1], c == 8'h32 || c == 8'h70, CM3 && !wd.sub ? c == 8'h70 : ws_pmode[0], wd.sub,
+                          wd.sub || c == 8'h40 || c == 8'h32 || c == 8'h70 && (CM3 || wn_xpc == 6'd1)};      // (CM3: each word of a BOX_TEST, as a clipped polygon's part can come behind the first)
+                if (wd.stk == 3'd0) wd.hp = {ws_tg3, pt_cls};
+            end
             wd.bsel = 2'd0; wd.stall = 1'b0; wd.delay = 4'd0; wd.needpp = 1'b0; wd.vsc = 1'b0;
             wd.vp4 = 1'b0; wd.sub = 1'b0; wd.strip = 1'b0; wd.npm = 2'd0;
         end
@@ -811,7 +871,7 @@ module gpu3d_gxfront #(
     // model state
     // ------------------------------------------------------------------
     // CHEAP: CycleCount stays in -1..395 (at most 0 at an execution, which adds k <= 388 + 7: sim check below)
-    localparam int CW = CHEAP ? 10 : 16;
+    localparam int CW = PTM ? 11 : CHEAP ? 10 : 16;      // (PTM: the wait for a clipped polygon comes on top)
     typedef struct packed {
         logic signed [CW-1:0] cyc;     // CycleCount
         logic [2:0] vp, np;            // VertexPipeline, NormalPipeline
@@ -944,6 +1004,11 @@ module gpu3d_gxfront #(
     // AddCycles calls combine: AddCycles(a); AddCycles(b) == AddCycles(a + b).
     logic [9:0]  x_num;                // AddCycles of this step
     logic        x_pre_pp;             // stall branch with a polygon pipeline: zero it
+`ifdef GXFRONT_PSP_MUT
+    wire  [5:0]  psp_n = psp + ~hd.hp + 6'd1;                              // (mutant: a push by the parameter too)
+`else
+    wire  [5:0]  psp_n = psp + (hd.stk[1] ? ~hd.hp : 6'd0) + 6'd1;         // a push's + 1, a pop's - the parameter (stk 1, 2)
+`endif
     logic        x_nvs;                // NextVertexSlot first
     always_comb begin
         logic [9:0] f4, f6, f8, fv_;
@@ -972,10 +1037,10 @@ module gpu3d_gxfront #(
         case (hd.stk)
             3'd1: if (hd.mmode == 2'd0)      begin if (jsp) x_b15 = 1'b1; x_jsp = ~jsp; end
                   else if (hd.mmode == 2'd3) begin if (tsp) x_b15 = 1'b1; x_tsp = ~tsp; end
-                  else begin if (psp > 6'd30) x_b15 = 1'b1; x_psp = psp + 6'd1; end
+                  else begin if (psp > 6'd30) x_b15 = 1'b1; x_psp = psp_n; end
             3'd2: if (hd.mmode == 2'd0)      begin if (!jsp) x_b15 = 1'b1; x_jsp = ~jsp; end
                   else if (hd.mmode == 2'd3) begin if (!tsp) x_b15 = 1'b1; x_tsp = ~tsp; end
-                  else begin x_psp = psp - hd.hp; if (x_psp > 6'd30) x_b15 = 1'b1; end
+                  else begin x_psp = psp_n; if (x_psp > 6'd30) x_b15 = 1'b1; end
             3'd3, 3'd4: if ((hd.mmode == 2'd1 || hd.mmode == 2'd2) && hd.hp[4:0] == 5'd31) x_b15 = 1'b1;
             default: ;
         endcase
@@ -984,6 +1049,119 @@ module gpu3d_gxfront #(
     // the step of this cycle
     // ------------------------------------------------------------------
     logic run_skip, do_exec, do_fin;
+`ifdef GXFRONT_BOXO_MUT
+    wire  [9:0] BX_LESS = -10'd90;                               // (mutant: not the DS's sum)
+`else
+    wire  [9:0] BX_LESS = -10'd154;
+`endif
+    // BOXO: the shares to take back. The engine can be behind the model (a swap's sort) and then finish boxes faster than the model starts
+    // them, so they are counted, up to 15. One is taken in a clock in which no command starts and 160 cycles or more are to go; with
+    // nothing at work they are dropped
+    logic [3:0] bx_n;
+    wire        bx_due = BOXO && bx_n != 4'd0;
+`ifdef GXFRONT_BOXR_MUT
+    wire        bx_go = bx_due;                                  // (mutant: from any count)
+`else
+    wire        bx_go = bx_due && !tm.cyc[CW-1] && (tm.cyc[8] || tm.cyc[7] && (|tm.cyc[6:5]));
+`endif
+    always_ff @(posedge clk)
+        bx_n <= !BOXO || rst || !busy ? 4'd0 : bx_n + 4'(box_out && !(&bx_n)) - 4'(bx_go && !do_exec);
+    // BOXT: a BOX_TEST is open (the engine runs behind the model, so there is one at most)
+    logic bt_w;
+    always_ff @(posedge clk) bt_w <= BOXT && !rst && (do_exec && hd.ntest == 2'd3 || bt_w && !box_end);
+`ifndef ALTERA_RESERVED_QIS
+    // synthesis translate_off
+    initial if (BOXT && (!PTM || BOXO)) $error("gpu3d_gxfront: BOXT needs PTM, and goes without BOXO");
+    always_ff @(posedge clk) begin
+        if (BOXT && !rst && box_end && !bt_w) $error("gpu3d_gxfront BOXT: a box ends that the model did not start");
+        if (BOXT && !rst && box_end && int'(tm.cyc) + int'(box_cyc) >= 1023) $error("gpu3d_gxfront BOXT: %0d cycles more leave CycleCount's range", box_cyc);
+    end
+    // synthesis translate_on
+`endif
+    // PTM: the polygon pipeline (above)
+    localparam int PDW = 8;
+    logic signed [PDW:0] pt_d;         // its time left past the commands' executed so far; below 0 the commands are past it by so much (a clip's
+                                       // part may still come)
+    wire         pt_p = !pt_d[PDW];    // (0 or more)
+    logic        pt_q, pt_v, pt_s;     // the last polygon: a quad, a strip's; an outcome to take
+    logic [6:0]  pt_x, pt_xn;          // ... its cycles over the plain polygon's, 0: rejected
+    wire         pt_cl = PTM && hd.stk == 3'd0 && hd.hp[0];
+    wire         pt_sub = pt_cl && hd.hp[1];
+    wire         pt_go = PTM && pt_v && !do_exec;
+    logic        pt_c;                 // ... it is a clipped one's: only the next polygon waits for that part, a BEGIN goes by (108 cycles with one behind or without)
+    logic [1:0]  pt_o;                 // CM3: polygons whose outcome is still to come
+    logic [5:0]  pt_r;                 // ... what the next one was charged for waiting on it: given back if it turns out rejected
+`ifdef GXFRONT_REF_MUT
+    wire         pt_rg = 1'b0;                                                 // (mutant: kept)
+`else
+    wire         pt_rg = CM3 && pt_v && pt_x == '0;                                 // (used only without a do_exec, as pt_go)
+`endif
+    wire         pt_by = pt_c && !pt_sub && !(CM3 && hd.hp[2]);
+    wire [9:0]   pt_wt = pt_cl && !pt_by && pt_p ? 10'(pt_d) : 10'd0;
+    // the head's cost less one, as the command starts (LIGHT_VECTOR 6 -> 14, BOX_TEST's first word 1 -> 9: 5 | 8, 0 | 8)
+`ifdef GXFRONT_K8_MUT
+    wire [8:0]   hd_m = PTM && pt_cl && hd.hp[3] && pt_p && pt_d != '0 && !(CM3 && pt_c) ? hd_k1 | 9'd8 : hd_k1;     // (mutant: a cost of 8 too)
+`else
+    wire [8:0]   hd_m = PTM && pt_cl && hd.hp[3] && hd_w8 && pt_p && pt_d != '0 && !(CM3 && pt_c) ? hd_k1 | 9'd8 : hd_k1;
+`endif
+    always_comb begin
+        // (R210: 100, 111 and 132 cycles for a triangle that leaves the clip with 3, 4 and 5 corners, a quad 115, 123 and 132; 9 less in a strip)
+        case ({pt_s, pt_q, oc_ln})
+            5'b00_011: pt_xn = 7'd72;
+            5'b00_100: pt_xn = 7'd83;
+            5'b01_011: pt_xn = 7'd78;
+            5'b01_100: pt_xn = 7'd86;
+            5'b10_011: pt_xn = 7'd63;
+            5'b10_100: pt_xn = 7'd74;
+            5'b11_011: pt_xn = 7'd69;
+            5'b11_100: pt_xn = 7'd77;
+            default:   pt_xn = pt_q ? 7'd95 : 7'd104;
+        endcase
+    end
+    wire signed [PDW+2:0] pt_ex = {{2{pt_d[PDW]}}, pt_d}, pt_kx = BOXT && !do_exec ? {3'd0, box_cyc[7:0] | {8{|box_cyc[10:8]}}} : {2'b00, hd_m}, pt_xx = {4'd0, pt_x};
+`ifdef GXFRONT_BOXD_MUT
+    wire signed [PDW+2:0] pt_dn = pt_ex + (do_exec ? ~pt_kx : pt_go ? pt_xx : -11'sd1);      // (mutant: a box's cycles do not come off it)
+`else
+    wire signed [PDW+2:0] pt_dn = pt_ex + (do_exec || BOXT && box_end ? ~pt_kx : pt_go ? pt_xx : -11'sd1);     // (~(k - 1) is -k)
+`endif
+    always_ff @(posedge clk)
+        if (!PTM || rst) begin
+            pt_d <= '0; pt_q <= 1'b0; pt_s <= 1'b0; pt_v <= 1'b0; pt_x <= '0; pt_c <= 1'b0; pt_o <= '0; pt_r <= '0;
+        end else begin
+            if (!busy) pt_d <= '0;
+            else if (do_exec && pt_cl && !pt_by) pt_d <= !pt_sub ? '0 : (hd.hp[2] ? 9'sd33 : 9'sd24) | (CM3 && hd.hp[5] ? 9'sd2 : 9'sd0);
+            else if (pt_go && pt_x == '0) pt_d <= '0;                         // (rejected)
+            else if (do_exec || pt_go || BOXT && box_end || do_fin && tick)
+                pt_d <= pt_dn[PDW+2:PDW] == '0 || (&pt_dn[PDW+2:PDW]) ? pt_dn[PDW:0] : {pt_dn[PDW+2], {PDW{!pt_dn[PDW+2]}}};     // (held at its ends)
+            if (do_exec && pt_sub) begin pt_q <= hd.hp[2]; pt_s <= hd.hp[4]; end
+            if (!busy || do_exec && pt_sub) pt_c <= 1'b0;
+            else if (pt_go && pt_x != '0) pt_c <= 1'b1;
+            pt_v <= oc_valid && (oc_rej || oc_clp) || pt_v && !pt_go;
+            if (!CM3 || !busy) pt_o <= '0;
+            else pt_o <= pt_o + 2'(do_exec && pt_sub && !(&pt_o)) - 2'(oc_valid && pt_o != '0);
+            if (!CM3 || !busy || pt_go) pt_r <= '0;
+            else if (do_exec && pt_sub) pt_r <= (pt_o == 2'd1 || pt_v) && pt_wt[9:6] == '0 ? pt_wt[5:0] : '0;
+`ifdef GXFRONT_PTC_MUT
+            if (oc_valid) pt_x <= '0;                                           // (mutant: a clipped polygon's time taken for a rejected one's)
+`else
+`ifdef GXFRONT_CROSS_MUT
+            if (oc_valid) pt_x <= oc_rej ? (CM3 ? 7'd16 : '0) : pt_xn;           // (mutant: every rejected polygon's)
+`else
+            if (oc_valid) pt_x <= oc_rej ? (CM3 && oc_clp ? 7'd16 : '0) : pt_xn;  // (rejected: by whether it crosses another plane)
+`endif
+`endif
+        end
+`ifndef ALTERA_RESERVED_QIS
+    // synthesis translate_off
+    // +ptmon: a polygon's last vertex and a waiting command, with what they were charged; an outcome
+    int pt_cy = 0; bit pt_mon; initial pt_mon = $test$plusargs("ptmon");
+    always_ff @(posedge clk) begin
+        pt_cy <= pt_cy + 1;
+        if (pt_mon && !rst && do_exec && pt_cl) $display("ptmon %0d exec %s k %0d wait %0d left %0d cyc %0d", pt_cy, pt_sub ? "polygon" : "other", hd_m + 9'd1, pt_wt, pt_d, $signed(s0.cyc));
+        if (pt_mon && !rst && pt_go) $display("ptmon %0d outcome %s, %0d more, left %0d", pt_cy, pt_x == '0 ? "rejected" : "clipped", pt_x, pt_d);
+    end
+    // synthesis translate_on
+`endif
     logic s0_le0;                      // s0.cyc <= 0, from the register: the decrement's compare off p -> do_exec (#676)
     tm_t  s_fin, s_next;
     always_comb begin
@@ -1010,13 +1188,28 @@ module gpu3d_gxfront #(
 `endif
         s0 = t;
     end
+    // PTM: CycleCount's next value in one sum of three: what is added less one (an execution's cost, a box's 154 back, a rejected polygon's
+    // wait back, or nothing), the wait for the polygon pipeline, and a carry in where no tick takes a cycle off (its -1 is the carry left out)
+`ifdef GXFRONT_BOXW_MUT
+    wire        cy_dec = tick && !run_skip && !bt_w;              // (mutant: the cycles of the wait do not count)
+`else
+    wire        cy_dec = tick && !run_skip && !(BOXT && bt_w && tm.cyc[CW-1:CW-3] == 3'b100);      // (BOXT: down to -768)
+`endif
+    //                      // (CHEAP: no head waits for an outcome)
+    wire [10:0] cy_k   = do_exec ? {2'b00, hd_m} : BOXT && box_end ? box_cyc : bx_go ? {1'b1, BX_LESS - 10'd1} : ~(pt_rg ? {5'd0, pt_r} : 11'd0);
+`ifdef GXFRONT_CIN_MUT
+    wire [CW:0] cy_s   = {tm.cyc, 1'b1} + {CW'($signed(cy_k)), 1'b1} + {CW'(do_exec ? pt_wt : 10'd0), 1'b0};      // (mutant: the tick takes nothing off)
+`else
+    wire [CW:0] cy_s   = {tm.cyc, 1'b1} + {CW'($signed(cy_k)), !cy_dec} + {CW'(do_exec ? pt_wt : 10'd0), 1'b0};
+`endif
+    wire signed [CW-1:0] cy_n = cy_s[CW:1];
     tm_t s_pre, s_add;
     always_comb begin
         logic [9:0] c, n;
         // step A in the tick cycle, step B in the next one
-        do_exec = !run_skip && (tick || phase) && s0_le0 && p != 3'd0 &&
+        do_exec = !run_skip && (tick || phase) && s0_le0 && p != 3'd0 && !bt_w &&
                   !(h_needpp && s0.pend);
-        do_fin  = !run_skip && (tick || phase) && s0_le0 && p == 3'd0;
+        do_fin  = !run_skip && (tick || phase) && s0_le0 && p == 3'd0 && !bt_w;
         c = 10'(-s0.cyc);                 // FinishWork(-CycleCount), 0..1
         // pre-step
         s_pre = s0;
@@ -1048,13 +1241,14 @@ module gpu3d_gxfront #(
 `ifdef GXFRONT_CYC_MUT
         if (CHEAP) s_next.cyc = s0.cyc + $signed({6'd0, do_exec ? x_num : 10'd0});   // (mutant: FinishWork's zero dropped)
 `else
-        if (CHEAP) s_next.cyc = do_fin ? '0 : s0.cyc + $signed({6'd0, do_exec ? x_num : 10'd0});
+        if (PTM) s_next.cyc = do_fin ? '0 : cy_n;
+        else if (CHEAP) s_next.cyc = do_fin ? '0 : s0.cyc + $signed({6'd0, do_exec ? x_num : bx_go ? BX_LESS : 10'd0});
 `endif
     end
 `ifndef ALTERA_RESERVED_QIS
     // synthesis translate_off
     always_ff @(posedge clk)
-        if (!rst && CHEAP && do_exec && (int'(s_pre.cyc) + int'(x_num) >= (1 << (CW - 1)) || int'(s0.cyc) + int'(hd.k) >= (1 << (CW - 1)) || int'(s0.cyc) < -1))
+        if (!rst && CHEAP && do_exec && (int'(s_pre.cyc) + int'(x_num) >= (1 << (CW - 1)) || int'(s0.cyc) + int'(hd.k) >= (1 << (CW - 1)) || int'(s0.cyc) < (BOXT ? -1024 : CM3 ? -64 : -1)))
             $error("gpu3d_gxfront: CycleCount %0d + %0d leaves the CHEAP range", s0.cyc, x_num);
     // synthesis translate_on
 `endif
@@ -1115,20 +1309,30 @@ module gpu3d_gxfront #(
         logic [8:0] f;
         logic [2:0] p, cnt, tests;
     } cnt_t;
-    function automatic cnt_t fifo_count(input [8:0] fv, input [2:0] pv, input en, input [2:0] sa, input [2:0] sw,
+    // rf: the pop's refill took two from the FIFO (its last one alone). The level after both is one sum: what was in it, and what comes in
+    // less what went out (fv is 0..256, so the refilled level's tests are read off fv)
+    function automatic cnt_t fifo_count(input [8:0] fv, input rf, input [2:0] pv, input en, input [2:0] sa, input [2:0] sw,
                                         input [3:0] istest);
         cnt_t r;
         logic [2:0] kk, tpp, tff, rest;
         logic [2:0] room;
+        logic       emp;
+        logic signed [3:0] df;
         kk   = en ? sw - sa : 3'd0;
-        tpp  = (fv == 9'd0) ? ((kk < 3'd4 - pv) ? kk : 3'd4 - pv) : 3'd0;
+        emp  = fv[8:2] == 7'd0 && (rf ? fv[1:0] != 2'd3 : fv[1:0] == 2'd0);
+        tpp  = emp ? ((kk < 3'd4 - pv) ? kk : 3'd4 - pv) : 3'd0;
         rest = kk - tpp;
         // No single write can leave more than four entries for the FIFO.
-        room = fv[8] ? 3'd0 : (&fv[7:2]) ? 3'd4 - {1'b0, fv[1:0]} : 3'd4;
+`ifdef GXFRONT_ROOM_MUT
+        room = fv[8] ? 3'd0 : (&fv[7:2]) ? 3'd4 - {1'b0, fv[1:0]} : 3'd4;     // (mutant: the room before the refill)
+`else
+        room = rf ? (fv[8] ? 3'd2 : (&fv[7:0]) ? 3'd3 : 3'd4) : fv[8] ? 3'd0 : (&fv[7:2]) ? 3'd4 - {1'b0, fv[1:0]} : 3'd4;
+`endif
         tff  = (rest > room) ? room : rest;
         r.cnt = tpp + tff;
         r.p = pv + tpp;
-        r.f = fv + {6'd0, tff};
+        df  = $signed({1'b0, tff}) - $signed(rf ? {2'b00, fv != 9'd1, fv == 9'd1} : 4'd0);
+        r.f = fv + 9'(df);
         r.tests = 3'd0;
         for (int k = 0; k < 4; k++)
             if (3'(k) >= sa && 3'(k) < sa + r.cnt)
@@ -1136,14 +1340,11 @@ module gpu3d_gxfront #(
         fifo_count = r;
     endfunction
     // CmdFIFORead: pop, refill to 4 when 2 or fewer are left
-    logic [8:0] f_pop;
+    logic       f_rf;
     logic [2:0] p_pop;
     always_comb begin
-        p_pop = p - 3'd1; f_pop = f;
-        if (p_pop <= 3'd2 && f != 9'd0) begin
-            if (f == 9'd1) begin p_pop = p_pop + 3'd1; f_pop = 9'd0; end
-            else begin p_pop = p_pop + 3'd2; f_pop = f - 9'd2; end
-        end
+        p_pop = p - 3'd1; f_rf = p_pop <= 3'd2 && f != 9'd0;
+        if (f_rf) p_pop = p_pop + (f == 9'd1 ? 3'd1 : 3'd2);
     end
     // Later slots come only from the unpack pass, which emits parameterless
     // commands. BOX/POS/VEC_TEST all consume parameters.
@@ -1160,7 +1361,7 @@ module gpu3d_gxfront #(
     // at the end were for timing, before #676/#689 took do_exec's compare and the pushes/tests window off
     // this path)
     cnt_t cn_1;
-    assign cn_1 = fifo_count(do_exec ? f_pop : f, do_exec ? p_pop : p, do_exec ? cnt_en && (phase || f == 9'd256) : cnt_en && phase,
+    assign cn_1 = fifo_count(f, do_exec && f_rf, do_exec ? p_pop : p, do_exec ? cnt_en && (phase || f == 9'd256) : cnt_en && phase,
                              st_a, st_w, st_test);
     logic count_now;
     always_comb count_now = do_exec ? cnt_en && (phase || f == 9'd256) : cnt_en && phase;
@@ -1175,6 +1376,7 @@ module gpu3d_gxfront #(
         if (chk_v && !rst && ntest_d != chk_nt)
             $error("gpu3d_gxfront: window tests %0d, counted %0d", ntest_d, chk_nt);
     end
+    always_ff @(posedge clk) if (!rst && f > 9'd256) $error("gpu3d_gxfront: the FIFO's level %0d", f);      // (fifo_count's premise)
     // the in and ex halves the difference counter replaced, kept beside it: ntest == in - ex
     logic [8:0] chk_tin = 9'd0, chk_tex = 9'd0;
     always_ff @(posedge clk) begin
@@ -1197,7 +1399,7 @@ module gpu3d_gxfront #(
             tm <= '0; tm.vsf <= 5'd1;
             pend_strip <= 1'b0; oc_skip <= 2'd0; f <= 9'd0; p <= 3'd0;
             ws_mmode <= 2'd0; ws_pattr <= 4'd0; ws_cattr <= 4'd0; ws_pmode <= 2'd0; ws_vnip <= 3'd0;
-            ws_ncons <= 1'b0; ws_xpc <= 6'd0; ws_nrm <= 1'b0; flush <= 1'b0;
+            ws_tg3 <= 1'b0; ws_ncons <= 1'b0; ws_xpc <= 6'd0; ws_nrm <= 1'b0; ws_aft <= 1'b0; ws_vtx <= 1'b0; flush <= 1'b0;
             busy <= 1'b0; b0 <= 1'b0; b15 <= 1'b0; ntest <= 9'd0; ntest_x <= 2'd0; st_aq <= 3'd0;
             psp <= 6'd0; jsp <= 1'b0; tsp <= 1'b0; irqm <= 2'd0; zdot <= 24'hFFFFFF;
             phase <= 1'b0; flush_t <= 1'b0; mx <= 9'd0; wr <= 9'd0;
@@ -1235,7 +1437,7 @@ module gpu3d_gxfront #(
                 if (x_sub) pend_strip <= hd.strip;
             end
             mx <= mx_n;
-            if (do_fin && s_fin.vp == 3'd0 && s_fin.np == 3'd0 && s_fin.pp == 6'd0 && !s_fin.pend)
+            if (do_fin && s_fin.vp == 3'd0 && s_fin.np == 3'd0 && s_fin.pp == 6'd0 && !s_fin.pend && !(PTM && (pt_p && pt_d != '0 || pt_v)))
                 bz = 1'b0;
             if (cn.cnt != 3'd0) bz = 1'b1;
             f <= cn.f; p <= cn.p; busy <= bz; b0 <= c0;
@@ -1301,9 +1503,10 @@ module gpu3d_gxfront #(
             end else if (st_done) act <= 1'b0;
             if (ram_we) begin
                 if (!SRCH1) st_byte <= nxt(pk_w, st_byte);
-                st_w <= st_w + 3'd1; wr <= wr + 9'd1;
+                st_w <= st_w + 3'd1; wr <= wr_n;
                 ws_mmode <= wn_mmode; ws_pmode <= wn_pmode; ws_pattr <= wn_pattr; ws_cattr <= wn_cattr;
-                ws_vnip <= wn_vnip; ws_ncons <= wn_ncons; ws_xpc <= wn_xpc; ws_nrm <= wn_nrm;
+                if (CM3 && st_opcode == 8'h2A) ws_tg3 <= &st_param[31:30];
+                ws_vnip <= wn_vnip; ws_ncons <= wn_ncons; ws_xpc <= wn_xpc; ws_nrm <= wn_nrm; ws_aft <= wn_aft; ws_vtx <= wn_vtx;
             end
 
             // GXSTAT (0x600) and DISP_1DOT_DEPTH (0x610)

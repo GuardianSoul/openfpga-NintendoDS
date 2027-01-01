@@ -34,6 +34,7 @@
 `default_nettype none
 module nds_gbaslot #(
     parameter integer CART = 0,
+    parameter integer DEV = 0,          // 1 (with CART): a ROM write goes to the cartridge too (x_*, core_top_ds SLOT_DEV)
     // 0: no save chip (detection only: the save region's accesses end at once, reads return what the cache port last
     // carried); the save port is never used. A price / room variant (docs/results/gba-slot-20261219), not a DS behavior
     parameter integer FLASH = 1
@@ -75,8 +76,10 @@ module nds_gbaslot #(
     output logic [31:0] s_wdata,
     input  logic        s_ack,
     // CART: the cartridge's save (x_we, x_addr, x_wd: we, addr[15:0], wd)
-    input  logic        ext,
+    input  logic        ext,            // changes only while quiet (core_top_ds)
+    output logic        quiet,          // no access here and none asked for: the slot may change what is in it
     output logic        x_req,
+    output logic        x_hi = 1'b0,    // DEV: a 32-bit ROM write's second halfword (addr + 2, wdata[31:16])
     input  logic        x_ack
 );
     // ---------------------------------------------------------------- the access
@@ -139,6 +142,7 @@ module nds_gbaslot #(
     assign rom = !sram || ex || FLASH == 0;
     assign dv  = (FLASH == 0 && !ex && st == G_IDLE && req && sram && !we) || (st == G_ROMD && p_rvalid && bt == addr[3:2]) || (st == G_SV && g_ack && !we) || (x_req && x_ack && !we);
     assign ack = st == G_FIN && wc == 7'd0;
+    assign quiet = st == G_IDLE && !req && !p_own;
 
     always_ff @(posedge clk) begin
         // the cache port
@@ -156,8 +160,9 @@ module nds_gbaslot #(
         if (tick && wc != 7'd0) wc <= wc - 7'd1;
         unique case (st)
             G_IDLE: if (req) begin
+                x_hi <= 1'b0;
                 wc <= wt;
-                if (!sram) st <= we ? G_FIN : G_ROMQ;
+                if (!sram) st <= !we ? G_ROMQ : DEV != 0 && ex ? G_XS : G_FIN;
                 else if (ex) st <= G_XS;
                 else if (FLASH == 0) st <= G_FIN;
                 else if (!we) st <= G_SV;
@@ -193,7 +198,14 @@ module nds_gbaslot #(
             G_ROMQ: if (p_own && p_ack) begin st <= G_ROMD; bt <= 2'd0; end
             G_ROMD: if (p_rvalid) begin bt <= bt + 2'd1; if (bt == 2'd3) st <= G_FIN; end
             G_SV:   if (g_ack) st <= G_FIN;
-            G_XS:   if (x_ack) st <= G_FIN;
+`ifdef SD_W32_MUT
+            G_XS:   if (x_ack) st <= G_FIN;                                                     // (mutant: the low half alone)
+`else
+            G_XS:   if (x_ack) begin
+                        if (DEV != 0 && we && !sram && w32 && !x_hi) x_hi <= 1'b1;              // a 32-bit ROM write: two halfwords on the 16-bit bus
+                        else st <= G_FIN;
+                    end
+`endif
             G_ER:   if (g_ack) begin ec <= ec + 10'd1; if (ec == 10'h3FF) st <= G_FIN; end
             default: if (wc == 7'd0) st <= G_IDLE;          // G_FIN: ack
         endcase

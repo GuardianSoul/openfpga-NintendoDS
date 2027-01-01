@@ -133,6 +133,7 @@ new, old = sys.argv[2], sys.argv[3]
 for k, f in (('new', new), ('old', old)):
     snd = cut(f, "        always_ff @(posedge clk) step <= !rst && sys_f1024;     // one clk (the timers' divider)\n", '        wire [1:0]   r_size')
     wif = cut(f, '    end else if (WIFI == 3) begin : g_wifi_store\n', '    end else begin : g_wifi_none')
+    if 'LDS' in wif: wif = "    localparam bit LDS = 0; wire ld_st = 0, ld_z = 0; logic [12:1] wl_pa;\n" + wif          # (nds_top's names outside the block)
     assert ('RDZ' in snd) == (k == 'new') and ('RDZ ?' in wif) == (k == 'new')
     s += (f'module snd_{k} (input clk, rst, snd_req, io_ack, reg_ack_i, input [31:0] reg_rdata_i, output logic snd_ack, output logic [31:0] snd_rdata, output busy);\n'
           f'    localparam bit RDZ = 1; initial snd_rdata = 0;\n{snd}    assign reg_ack = reg_ack_i; assign reg_rdata = reg_rdata_i; assign busy = r_busy;\nendmodule\n')

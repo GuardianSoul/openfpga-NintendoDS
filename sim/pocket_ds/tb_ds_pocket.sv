@@ -75,8 +75,44 @@ module tb_ds_pocket;
     wire gp_nw = gp_c[6], gp_nr = gp_c[5], gp_ncs = gp_c[4], gp_ncs2 = gp_cs2 !== 1'b0;
     // the header: "EMERALD TEST" at 0xA0, 0x96 at 0xB2
     wire [15:0] gp_rom = gp_ra == 16'h50 ? "ME" : gp_ra == 16'h51 ? "RE" : gp_ra == 16'h52 ? "LA" : gp_ra == 16'h53 ? " D" : gp_ra == 16'h59 ? 16'h0096 : 16'h0;
-    assign gp_ad = gp_on && !gp_ncs && !gp_nr ? gp_rom : 16'bz;
-    assign gp_a = gp_on && !gp_ncs2 && !gp_nr ? (gp_id ? (gp_ad[0] ? 8'h09 : 8'hC2) : gp_fl[{gp_bank, gp_ad}]) : 8'bz;
+    // +slotdev=1 paddle, 2 grip, 3 motion pack, 4 Rumble Pak (rtl/pocket/nds_gba_cart.sv DEV, sw/tests/slot2): the lines they pull low (the undriven
+    // ones read 1 here; sim/ds/gba_slot has the slot that keeps its charge). The paddle turns 5 a frame and answers only with PHI at 4.19 MHz
+    integer sd = 0, sd_wr = 0, sd_step = 0, sd_n = 0, sd_p = 0, sd_t = 0; reg sd_phq = 0; reg [15:0] sd_wd = 0;
+    // 7 the Slide Controller: the latch that every ROM write sets, a mouse sensor behind it (number 3, 5 right and 3 up at every asking), answers with A19 high only
+    reg [15:0] msl_l = 0; reg msl_c = 1, msl_q = 1; reg [7:0] msl_sr = 0; integer msl_n = 0, msl_t = 0;
+    always @(posedge dut.clk_sys) if (sd == 7) begin
+        msl_t <= msl_t + 1; msl_c <= msl_l[1] || !msl_l[2];
+        if (!gp_ncs && !gp_wq && gp_nw) msl_l <= gp_ad;
+        if (!msl_l[2]) begin msl_n <= 0; msl_q <= 1; end
+        else if (!msl_c && msl_l[1]) begin msl_n <= msl_n == 15 ? 0 : msl_n + 1; msl_t <= 0; if (msl_n < 8) msl_sr <= {msl_sr[6:0], msl_l[0]}; end
+        else if (msl_c && !msl_l[1] && msl_n >= 8) begin
+            if (msl_n == 8 && msl_t < 6700) $display("%%Error: the sensor read after %0d clocks", msl_t);
+            if (msl_l[3]) $display("%%Error: the sensor's data line driven by both sides");
+            msl_q <= 8'(msl_sr == 0 ? 3 : msl_sr == 2 ? 8'h80 : msl_sr == 3 ? 5 : msl_sr == 4 ? -3 : msl_sr == 5 ? 64 : 8'hEE) >> (15 - msl_n);
+        end
+    end
+    // 5 the Memory Expansion Pak (8 MB at A23, answers after a 1 at halfword 0x120000), 6 the Easy Piano with D pressed
+    reg [23:0] sd_la = 0; reg sd_on = 0, sd_cq = 1; reg [15:0] sd_ram [0:4194303];
+    always @(posedge dut.clk_sys) if (sd == 5) begin
+        sd_cq <= gp_ncs;
+        if (sd_cq && !gp_ncs) sd_la <= {gp_a, gp_ad}; else if (!gp_ncs && !gp_rq && gp_nr) sd_la <= sd_la + 1;
+        if (!gp_ncs && !gp_wq && gp_nw) begin if (sd_la == 24'h120000) sd_on <= gp_ad[0]; else if (sd_la[23] && sd_on) sd_ram[sd_la[21:0]] <= gp_ad; end
+    end
+    initial void'($value$plusargs("slotdev=%d", sd));
+    wire [15:0] sd_id = sd == 1 ? 16'hEFFF : sd == 2 ? 16'hF9FF : sd == 3 ? 16'hFCFF : sd == 5 ? (sd_la == 24'h59 ? 16'h0096 : sd_la[23] && sd_on ? sd_ram[sd_la[21:0]] : 16'hFFFF) : sd == 6 ? 16'hE7FB : sd == 7 ? (gp_a[3] ? {15'h7FFF, msl_l[3] ? msl_l[0] : msl_q} : 16'hFFFF) : 16'hFFFD;
+    wire [11:0] sd_cnt = 12'(5 * (sd_t / 1120380));
+    wire [23:0] sd_m = {8'd128, 8'd77, 8'd154};
+    wire [7:0] sd_a = sd == 1 ? (sd_p != 16 ? 8'hFF : gp_ad == 0 ? sd_cnt[7:0] : gp_ad == 1 ? {4'd0, sd_cnt[11:8]} : 8'h00) : sd == 2 ? (gp_ad == 0 ? 8'hAF : 8'hFF)
+                    : sd == 3 ? (sd_step == 0 ? 8'd0 : sd_step < 5 ? 8'd3 : {6'd0, sd_m[2 * (16 - sd_step) +: 2]}) : 8'hFF;
+    always @(posedge dut.clk_sys) if (sd != 0) begin
+        sd_t <= sd_t + 1; sd_phq <= gp_c[7]; sd_n <= sd_n + 1;
+        if (gp_c[7] && !sd_phq) begin sd_p <= sd_n; sd_n <= 1; end else if (sd_n > 64) sd_p <= 0;
+        gp_wq <= gp_nw; gp_rq <= gp_nr;
+        if (!gp_ncs2 && !gp_rq && gp_nr) sd_step <= sd_step == 16 ? 0 : sd_step + 1;
+        if (!gp_ncs && !gp_wq && gp_nw) begin sd_wr <= sd_wr + 1; if (sd_wr < 6) $display("slotdev: ROM write %h", gp_ad); end
+    end
+    assign gp_ad = sd != 0 && !gp_ncs && !gp_nr ? sd_id : gp_on && !gp_ncs && !gp_nr ? gp_rom : 16'bz;
+    assign gp_a = sd != 0 && !gp_ncs2 && !gp_nr ? sd_a : gp_on && !gp_ncs2 && !gp_nr ? (gp_id ? (gp_ad[0] ? 8'h09 : 8'hC2) : gp_fl[{gp_bank, gp_ad}]) : 8'bz;
     always @(posedge dut.clk_sys) if (gp_on) begin
         gp_wq <= gp_nw; gp_rq <= gp_nr; gp_csq <= gp_ncs;
         if (gp_csq && !gp_ncs) gp_ra <= gp_ad;
@@ -98,8 +134,10 @@ module tb_ds_pocket;
 `ifndef TB_CORE_PARAMS
 `define TB_CORE_PARAMS
 `endif
+    reg [15:0] cnt74 = 16'd0;               // apf_top's count, eight times as fast (GL_CUT2 16; MS_CLOCKS: ten times)
+    always @(posedge clk_74a) cnt74 <= cnt74 + 1'b1;
     core_top #(.CACHE_SLOTS(SLOTS), .CACHE_PREFETCH(PREFETCH), .NDS_DEBUG(`TB_NDS_DEBUG), .MEM_DIRTY(`TB_MEM_DIRTY), .MS_CLOCKS(32'd7425) `TB_CORE_PARAMS) dut (
-        .clk_74a(clk_74a), .clk_74b(clk_74b),
+        .cnt74({cnt74, 3'b111}), .clk_74a(clk_74a), .clk_74b(clk_74b),
         .cart_tran_bank2(gp_ad[15:8]), .cart_tran_bank2_dir(), .cart_tran_bank3(gp_ad[7:0]), .cart_tran_bank3_dir(),
         .cart_tran_bank1(gp_a), .cart_tran_bank1_dir(), .cart_tran_bank0(gp_c), .cart_tran_bank0_dir(),
         .cart_tran_pin30(gp_cs2), .cart_tran_pin30_dir(), .cart_pin30_pwroff_reset(), .cart_tran_pin31(), .cart_tran_pin31_dir(),
@@ -306,6 +344,12 @@ module tb_ds_pocket;
         for (integer b = 0; b < 4; b++) if (off + b >= romsize) w[b*8 +: 8] = 8'hEE;
         rom_word = w;
     endfunction
+    // +ss_drop: a command still posted as a state's read-out begins is never answered, nor any after it (openfpga-PlayStation test41, on hardware)
+    bit ss_dead = 0;
+    always @(posedge clk_74a) if ($test$plusargs("ss_drop") && !ss_dead && dut.ss_run && dut.commands.targ_st == 2'd1) begin
+        ss_dead = 1; $display("SS a command of the core's posted as the read-out begins: the Pocket answers none any more, video frame %0d", v_frames);
+    end
+    function automatic bit ss_dropped(); return ss_dead; endfunction
     task automatic serve_target();
         reg [31:0] status, id, offset, addr, length;
         read_reg(32'hF800_1000, status);
@@ -366,7 +410,7 @@ module tb_ds_pocket;
     // ---- save states as the Pocket asks for them (APF 0x00A0 / 0x00A4; docs/state-import.md "The save program")
     // +ss_save=N +ss_out=F: N video frames after the release ask for a save, then read the state back and write it to F
     // +ss_load=N +ss_in=F: write F into the buffer and ask for a load. The bridge carries the first and last 2 KiB (checked
-    // against the SDRAM), the model's memory the rest: 2 MB over the bridge would be 40 more frames a run; +ss_full all
+    // against the SDRAM), the model's memory the rest: 2 MB over the bridge would be 40 more frames a run; +ss_full all. A save is read whole (the hold on the card ends with its last word): +ss_short the first 2,048 words
     // +ss_rest: the program was built for a shorter main RAM (sw/savestate build.sh MAIN=): the bench carries the rest
     integer ss_fs = -1, ss_fl = -1, ss_st = 0, ss_t0 = 0, ss_rest = 0, ss_bad = 0;
     reg [8*256-1:0] ss_f;
@@ -390,15 +434,27 @@ module tb_ds_pocket;
         repeat (200) @(posedge dut.clk_sys);
         $display("SS kept BOOTCTL %h, bit 8 set", {u_sram.mem[32'h10781], u_sram.mem[32'h10780]}); u_sram.mem[32'h10780] |= 16'h100;
     end
+    // the state's own length of main RAM (its header's sixth word) is what the bench does not carry. run.py asks before the run; this is for a state made in it
+    task automatic ss_same();
+        if (ssm[5] != (ss_rest != 0 ? ss_rest : 32'h40_0000))
+            $fatal(1, "SS: the state holds %0d bytes of main RAM, +ss_rest says %0d (0: all 4194304): the load would be refused", ssm[5], ss_rest);
+    endtask
+    integer lid_st = 0, lid_on = -1, lid_off = 0;
+    initial begin void'($value$plusargs("lid_on=%d", lid_on)); void'($value$plusargs("lid_off=%d", lid_off)); end
     task automatic ss_step();
         reg [2:0] res; reg [31:0] v, w, size;
         integer n, words;
         string path;
         if (imp_frame < 0) return;
-        if (ss_st == 0 && ss_fs >= 0 && v_frames >= imp_frame + ss_fs) begin
+        // +lid_on=A +lid_off=B: the menu's Close Lid On and Off, video frames counted as +ss_save's
+        if (lid_st == 0 && lid_on >= 0 && v_frames >= imp_frame + lid_on || lid_st == 1 && v_frames >= imp_frame + lid_off) begin
+            lid_st++; write_reg(32'h5000_0000 + 32'(4 * dut.SET_CLOSE_LID_IDX), 32'(lid_st == 1)); $display("SS menu lid %0s, video frame %0d", lid_st == 1 ? "closed" : "open", v_frames);
+        end
+        if (ss_st == 0 && ss_fs >= 0 && v_frames >= imp_frame + ss_fs && !(ss_fl >= 0 && $test$plusargs("ss_then"))) begin
             ss_cmd(16'h00A0, 1, res); ss_st = 1; ss_t0 = v_frames; $display("SS save asked, video frame %0d (%0d)", v_frames, res);
         end else if (ss_st == 0 && ss_fl >= 0 && v_frames >= imp_frame + ss_fl) begin
             void'($value$plusargs("ss_in=%s", ss_f)); $readmemh(ss_f, ssm);
+            ss_same();
             // +ss_seq: the state, loaded as a start with Skip Firmware On left the card, then as one with it Off, then damaged
             if (ss_seq) begin
                 dut.ds.u_io.bootctl[8] = ss_ln == 1; dut.ds.u_cart.k1_kd = ss_ln == 1;
@@ -424,7 +480,7 @@ module tb_ds_pocket;
             repeat (2000) @(negedge clk_74a);
             for (n = 0; n < words; n++) ssm[n] = sd_peek32(24'h10_0000 + n);
             // (each read takes the answer to the read before: save_quit)
-            for (n = 0; n <= ($test$plusargs("ss_full") ? words : 2048); n++) begin
+            for (n = 0; n <= ($test$plusargs("ss_short") ? 2048 : words); n++) begin
                 @(negedge clk_74a); if (n != 0 && bridge_rd_data !== ssm[n - 1]) begin ss_bad++; if (ss_bad < 5) $display("SS bridge word %0d: %h, buffer %h", n - 1, bridge_rd_data, ssm[n - 1]); end
                 bridge_addr = v + 4 * n; bridge_rd = 1;
                 repeat (4) @(negedge clk_74a);
@@ -434,12 +490,19 @@ module tb_ds_pocket;
             $display("SS read back: %0d words wrong over the bridge", ss_bad);
             $writememh(ss_f, ssm, 0, words - 1);
             if ($test$plusargs("ss_again")) begin ss_fs = -1; ss_st = 0; end      // (then +ss_load in the same run)
+        end else if (ss_st == 2 && $test$plusargs("ss_cut") && dut.ds.u_ss.run && dut.ds.u_ss.isl) begin
+            // +ss_cut=N: N us into a load's program a save is asked (the Pocket can: a wake's load is answered before it runs).
+            // Its answer must be a state, not the load's end
+            integer cut; void'($value$plusargs("ss_cut=%d", cut)); repeat (cut * 74) @(negedge clk_74a);
+            $display("SS cut: a save asked with the load's program at work %b, video frame %0d", dut.ds.u_ss.run, v_frames);
+            ss_cmd(16'h00A0, 1, res); ss_st = 1; ss_t0 = v_frames; ss_ct = 1;
         end else if (ss_st == 2) begin
             repeat (20000) @(negedge clk_74a);
             ss_cmd(16'h00A4, 0, res);
             if (res == 1) return;
             $display("SS load answer %0d after %0d frames", res, v_frames - ss_t0);
             ss_st = 3;
+            if (ss_fs >= 0 && $test$plusargs("ss_then")) begin ss_fl = -1; ss_st = 0; end     // +ss_then: a load first, then the save (+ss_save)
             if (ss_seq) begin
                 bad3 = {res != (ss_ln == 2 ? 3 : 2), dut.ds.u_cart.k1_wt || ss_ln < 2 && (dut.ds.u_io.bootctl[8] || dut.ds.u_io.bootctl[0]), dut.ds.u_spi.p_r0 != ss_pm, ss_ln == 2 && ss_kon};
                 $display("SS seq load %0d %s: answer %0d, BOOTCTL %h, card in its KEY1 start %b, power manager %h (before %h), channel restarted %b", ss_ln,
@@ -452,19 +515,36 @@ module tb_ds_pocket;
     // the program at work: main RAM past its own part, carried by the bench
     reg st_d = 1'b1; always @(posedge dut.clk_sys) if ($test$plusargs("ss_wake")) begin st_d <= dut.ds.u_ss.st; if (dut.ds.u_ss.st !== st_d) $display("[%0t] SS wake: the DS starting %0d, video frame %0d, load asked %b, pc9 %h pc7 %h", $time, dut.ds.u_ss.st, v_frames, dut.ds.ss_rd[1:0], ss_pc[0], ss_pc[1]); end
     // +noclear: the boot program does not clear main RAM and VRAM: 20 frames less
+    // (+ss_cut: once a frame what the save waits for)
+    bit ss_ct = 0;
+    always @(posedge dut.clk_sys) if (ss_ct && dut.ds.line_start && dut.ds.vcount == 9'd193)
+        $display("SS cut frame %0d: hv %b hvs %b ask %b asl %b run %b fin %b bad %b trap %b mode %b svw %b off %b busy %b isl %b, pc9 %h pc7 %h", v_frames, dut.ds.u_ss.hv, dut.ds.u_ss.hvs,
+                 dut.ds.u_ss.ask, dut.ds.u_ss.asl, dut.ds.u_ss.run, dut.ds.u_ss.fin, dut.ds.u_ss.bad, dut.ds.u_ss.trap, dut.ds.ss_mode, dut.ds.u_ss.svw, dut.ds.u_ss.off, dut.ds.u_ss.busy, dut.ds.u_ss.isl, ss_pc[0], ss_pc[1]);
+    // +ss_nosvw: a save does not wait for the game's own save to reach the SD card (64 frames after a load has written it)
+    initial if ($test$plusargs("ss_nosvw")) force dut.ss_svw = 1'b0;
     initial if ($test$plusargs("noclear")) force dut.ds.mem_dirty = 1'b0;
     // +ss_wake: once a frame what the start does with the held load
     bit ss_wk = 0;
     always @(posedge dut.clk_sys) if (ss_wk && dut.ds.line_start && dut.ds.vcount == 9'd200)
         $display("SS wake frame %0d: ask %b trap %b run %b slp %b lid %b, KEY1 start %b, power manager %h, POWCNT1 %h, pc9 %h pc7 %h", v_frames, dut.ds.ss_rd[1:0], dut.ds.ss_trap, dut.ds.u_ss.run, dut.ds.u_ss.slp,
                  dut.ds.ss_lid, dut.ds.cart_k1, dut.ds.u_spi.p_r0, dut.powcnt1, ss_pc[0], ss_pc[1]);
+    // +ss_card: twice a frame, the DS's card transfer and the command with the Pocket
+    always @(posedge dut.clk_sys) if ($test$plusargs("ss_card") && dut.ds.line_start && dut.ds.vcount[6:0] == 7'd40)
+        $display("SS card frame %0d line %0d: block %b, %0d words left of %h, state %0d; command state %0d, held %b, with the Pocket %b, program %b", v_frames, dut.ds.vcount, dut.ds.u_cart.ro_start,
+                 dut.ds.u_cart.left, dut.ds.u_cart.raddr, dut.ds.u_cart.rs, dut.host.tst, dut.fc_hold, dut.rd_fly74, dut.ds.u_ss.run);
     always @(posedge dut.ds.ss_mode) begin
         integer n;
         #1; if (dut.ds.u_ss.run) begin         // (the boot program too uses the save mode, to clear the kept copies)
-        $display("SS program starts at %0t, video frame %0d, asleep %b", $time, v_frames, dut.ds.u_ss.slp);
+        $display("SS program starts at %0t, video frame %0d, asleep %b, the card's block under way %b (%0d words left)", $time, v_frames, dut.ds.u_ss.slp, dut.ds.u_cart.ro_start, dut.ds.u_cart.left);
         if (ss_rest != 0 && ss_st == 2) begin
+            // only once the program has taken the state (its own word, step 3: header and checksum good, nothing unpacked yet). A refused one
+            // leaves the game as it was. Not the load's answer: with that the game runs again (step is 1 or 2 by the 3000th clock)
             repeat (3000) @(posedge dut.clk_sys);
-            for (n = ss_rest / 4; n < (1 << 20); n++) begin cram0.mem[n] = ss_main[n][15:0]; cram1.mem[n] = ss_main[n][31:16]; end
+`ifndef SS_REST_MUT                         // (mutant: written without asking, up to 2026-12-30: the refused load's game went on in the state's memory)
+            while (dut.ds.ss_mode && ss_w(32'hC16) < 3) @(posedge dut.clk_sys);
+`endif
+            $display("SS main RAM's rest %0s at %0t (the program's step %0d)", dut.ds.ss_mode ? "written" : "NOT written, the state was refused,", $time, ss_w(32'hC16));
+            if (dut.ds.ss_mode) for (n = ss_rest / 4; n < (1 << 20); n++) begin cram0.mem[n] = ss_main[n][15:0]; cram1.mem[n] = ss_main[n][31:16]; end
         end else if (ss_rest != 0) begin
             string path;
             repeat (3000) @(posedge dut.clk_sys);
@@ -486,7 +566,7 @@ module tb_ds_pocket;
     initial forever begin
         #1ms;
         if (dut.ds.ss_mode) $display("SS %0t frame %0d: pos %h in7 %0d go %0d at7 %0d at9 %0d pc9 %h pc7 %h", $time, v_frames, ss_w(ss_posw),
-            ss_w(32'hC0D), ss_w(32'hC0E), ss_w(32'hC0F), ss_w(32'hC10), ss_pc[0], ss_pc[1]);
+            ss_w(32'hC10), ss_w(32'hC11), ss_w(32'hC12), ss_w(32'hC13), ss_pc[0], ss_pc[1]);
     end
     always @(negedge dut.ds.ss_mode) $display("SS program ends at %0t, video frame %0d", $time, v_frames);
     // IF as the program leaves it (a load puts the flags pending at the save back: sys_irq's put), and +ss_ifpoke7=HEX /
@@ -510,6 +590,13 @@ module tb_ds_pocket;
     always @(negedge dut.ds.ss_mode) $display("SS save chip status %b", dut.ds.u_cart.sp_st);
 
     reg done_loading = 0, stop_serving = 0, serving = 0;
+    integer nofile = 0;
+    // +pipwalk=N (above): the small screen's place, opaque; the first line's counts are what came before the walk
+    integer pipwalk_n = 0, pipwalk_i = 0, pipwalk_f = 0; reg pipwalk_go = 0;
+    always @(posedge clk_74a) if (pipwalk_go && (pipwalk_f == 0 || v_frames >= pipwalk_f + pipwalk_n)) begin
+        $display("PIPWALK place %0d from video frame %0d (DS frame %0d): underruns so far %0d, late 3D %0d", pipwalk_i % 8, v_frames, `G_LOG(frames), dut.underruns, dut.diag_g_val);
+        force dut.pip_pos = pipwalk_i[2:0]; pipwalk_i = pipwalk_i + 1; pipwalk_f = v_frames + (v_frames == 0);
+    end
     initial begin
         if (!$value$plusargs("rom=%s", fname)) $fatal(1, "+rom= missing");
         $readmemh(fname, rom);
@@ -531,6 +618,9 @@ module tb_ds_pocket;
         if ($value$plusargs("sav=%s", fname)) begin $readmemh(fname, sv); void'($value$plusargs("savsize=%d", ssv)); end
         // +diagin=FILE +diaginsize=N: slot 11's file, loaded as the Pocket loads a nonvolatile slot (the PSRAM probe's log)
         if ($value$plusargs("diagin=%s", fname)) begin $readmemh(fname, dg); void'($value$plusargs("diaginsize=%d", sdg)); end
+        // +nofile=M: files the Pocket does not find, bit 0 bios9.bin, 1 bios7.bin, 2 firmware.bin (sw/cheats/read9.c's message)
+        void'($value$plusargs("nofile=%d", nofile));
+        if (nofile[0]) s9 = 0; if (nofile[1]) s7 = 0; if (nofile[2]) sfw = 0;
         repeat (400) @(negedge clk_74a);
         write_reg(32'hF800_2000, 32'd1); write_reg(32'hF800_2004, romsize);
         write_reg(32'hF800_2008, 32'd2); write_reg(32'hF800_200C, s9);
@@ -543,9 +633,9 @@ module tb_ds_pocket;
         if (gbasize) begin write_reg(32'hF800_2040, 32'd13); write_reg(32'hF800_2044, gbasize); end   // the .gba (deferload)
         if (ssv) load_slot(16'd10, 32'h6000_0000, ssv, 3);
         if (sdg) load_slot(16'd11, 32'h7000_0000, sdg, 5);
-        load_slot(16'd2, 32'h1000_0000, s9, 0);
-        load_slot(16'd3, 32'h1010_0000, s7, 1);
-        load_slot(16'd4, 32'h1020_0000, sfw, 2);
+        if (s9 != 0) load_slot(16'd2, 32'h1000_0000, s9, 0);
+        if (s7 != 0) load_slot(16'd3, 32'h1010_0000, s7, 1);
+        if (sfw != 0) load_slot(16'd4, 32'h1020_0000, sfw, 2);
         load_slot(16'd12, 32'h1030_0000, 49152, 4);
         if ($value$plusargs("cheatfsize=%d", chfsize) && $value$plusargs("cheatf=%s", fname)) $readmemh(fname, chf);
         if (chfsize != 0 && $test$plusargs("cheatfirst")) load_slot(16'd16, 32'h6024_4000, chfsize, 7);
@@ -575,12 +665,15 @@ module tb_ds_pocket;
             if ($test$plusargs("skipfw")) write_reg(32'h5000_004C, 32'd1);
             // +aspect=N: the Core Setting "Aspect Ratio" (0 Original, 1 Fill Screen: slot 6 stacked, 7 one screen)
             if ($value$plusargs("aspect=%d", rot)) write_reg(32'h5000_002C, rot);
+            if ($value$plusargs("ffsel=%d", rot)) write_reg(32'h5000_005C, rot);     // Fast Forward (ff_run.svh)
             // +skipfw: the Core Setting "Skip Firmware" On: the boot program starts the ROM directly (a test ROM; Off, the default since
             // 0.6.0, the DS starts in its firmware's menu, where no test ROM runs)
             if ($test$plusargs("skipfw")) write_reg(32'h5000_0000 + 32'(4 * dut.SET_SKIP_FIRMWARE_IDX), 32'd1);
             // +pippos=N: Picture in Picture (nds_controls pip_pos: 0 hidden, 4 top left, 5 top right, 6 bottom right,
             // 7 bottom left)
             if ($value$plusargs("pippos=%d", rot)) force dut.pip_pos = rot[2:0];
+            // +pipwalk=N: ... in every place in turn, N pictures each, with the late counts at each step (pipwalk_i, below)
+            if ($value$plusargs("pipwalk=%d", rot)) begin pipwalk_n = rot; pipwalk_go = 1; end
             // +gest_a/b/x/y=N: the Core Settings "A/B/X/Y in Touch Mode" (tools/ds/settings.py)
             if ($value$plusargs("gest_a=%d", rot)) write_reg(32'h5000_001C, rot);
             if ($value$plusargs("gest_b=%d", rot)) write_reg(32'h5000_0020, rot);
@@ -601,7 +694,7 @@ module tb_ds_pocket;
         // (+ss_late=N: N us after Reset Exit instead, the DS starting, and no command of the core's served before the answer)
         if ($test$plusargs("ss_wake")) begin
             integer late; reg [2:0] wr; string wp; integer ww;
-            void'($value$plusargs("ss_in=%s", ss_f)); $readmemh(ss_f, ssm); ww = ssm[2] / 4;
+            void'($value$plusargs("ss_in=%s", ss_f)); $readmemh(ss_f, ssm); ww = ssm[2] / 4; ss_same();
             for (integer n = 0; n < ww; n++) if (n < 512 || n >= ww - 512) write_data(32'h6040_0000 + 4 * n, ssm[n]); else sd_poke32(24'h10_0000 + n, ssm[n]);
             if (ss_rest != 0) begin wp = $sformatf("%0s.main", ss_f); $readmemh(wp, ss_main); end
             if ($value$plusargs("ss_late=%d", late)) begin host_command(16'h0011); repeat (late * 74) @(negedge clk_74a); $display("[%0t] SS wake: asked after Reset Exit, the DS starting %0d, a block of the ROM asked for %0d", $time, dut.ds.u_ss.st, dut.host.fc_pending || dut.host.tgt_read); end
@@ -616,7 +709,11 @@ module tb_ds_pocket;
         $display("[%0t] slots loaded", $time);
         while (!stop_serving) begin
             // (+ss_late: a Pocket that serves nothing while the wake's load is not answered)
-            serving = 1; if (!(ss_wk && $test$plusargs("ss_late") && dut.sst_busy)) serve_target(); serving = 0;
+            // (+ss_noserve: a Pocket that serves no command of the core's while a save state (1) or a load (2) is not answered)
+            // (+ss_drop: nor any more if one is still posted at the read-out)
+            serving = 1;
+            if (!(ss_wk && $test$plusargs("ss_late") && dut.sst_busy) && !((ss_st == 1 || ss_st == 2) && $test$plusargs("ss_noserve")) && !ss_dropped()) serve_target(); else @(negedge clk_74a);      // (time goes on with nothing served)
+            serving = 0;
             ss_step();
             if (rtc2 && rtc_fr >= 3) begin
                 rtc2 = 0;
@@ -709,8 +806,11 @@ module tb_ds_pocket;
         $fclose(fd);
         nshot++;
     endtask
-    // The APF scaler as openfpga-PlayStation measured it: the first DE line after VS is
-    // dropped, and an HS less than 3 clocks after VS is an error
+    // The APF scaler: it shows every DE line, the first after VS too (a Pocket screenshot of 2026-12-16; this model dropped it
+    // until 2026-12-30, so no run here could show that the core's black lead line cost the DS's last line). An HS less than 3
+    // clocks after VS is an error. With core_top's NOLEAD 0 the core still sends that line and a pad line: v_ld of each, both
+    // on the Pocket's screen or past its end, left out of the pictures written here so that they compare with the DS's
+    integer v_ld; initial v_ld = dut.NOLEAD == 0 ? 1 : 0;
     longint a9_halt = 0, a9_clk = 0, a9_halt_seen = 0, a9_clk_seen = 0;
     bit dispregs; initial dispregs = $test$plusargs("dispregs");
     // +dispregs: the CPU's writes to DISPCNT, MASTER_BRIGHT, DISPCAPCNT (both engines) and POWCNT1 changes, with the
@@ -740,15 +840,15 @@ module tb_ds_pocket;
         if (video_de && video_hs) begin v_errors++; if (v_errors < 5) $display("ERROR video: HS inside DE"); end
         if (video_vs) begin
             if (v_y != 0) begin
-                // an even number of DE lines (the dropped one included), else
+                // an even number of DE lines (the lead line included), else
                 // the scaler leaves part of a top row unwritten (openfpga-PlayStation
-                // EVEN_LINES); the picture is 384 or 192 lines and a pad line
-                // (with Show Screen Gap 90 more: 474 and the pad line)
+                // EVEN_LINES); the picture is 384 or 192 lines
+                // (with Show Screen Gap 90 more: 474), v_y those and the pad line, if the lead line is there
                 // (S21: a frame of another line count, VS moving between DS lines 2 and 195, is that switch frame too)
-                if (dut.S21 != 0 && !v_swf && v_y != 385 && !(v_y == 193 && v_w == 256) && !(v_y == 475 && v_slot == 7) && !(v_y == 577 && v_slot == 3)) v_swf = 1;
-                if (v_swf) begin v_sw++; $display("video: frame %0d switches layout (%0d lines)", v_frames + 1, v_y + 1); if (v_sw > 1) begin v_errors++; $display("ERROR video: a second layout-switch frame"); end end
-                else if (v_y != 385 && !(v_y == 193 && v_w == 256) && !(v_y == 475 && v_slot == 7) && !(v_y == 577 && v_slot == 3 && dut.S21 != 0)) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d DE lines in a frame", v_y + 1); end
-                if (have_shots && !stop_serving) write_ppm(v_y - 1);   // (none during the quit read-backs)
+                if (dut.S21 != 0 && !v_swf && v_y != 384 + v_ld && !(v_y == 192 + v_ld && v_w == 256) && !(v_y == 474 + v_ld && v_slot == 7) && !(v_y == 460 + v_ld && v_slot == 5) && !(v_y == 576 + v_ld && v_slot == 3)) v_swf = 1;
+                if (v_swf) begin v_sw++; $display("video: frame %0d switches layout (%0d lines)", v_frames + 1, v_y + v_ld); if (v_sw > 1) begin v_errors++; $display("ERROR video: a second layout-switch frame"); end end
+                else if (v_y != 384 + v_ld && !(v_y == 192 + v_ld && v_w == 256) && !(v_y == 474 + v_ld && v_slot == 7) && !(v_y == 460 + v_ld && v_slot == 5) && !(v_y == 576 + v_ld && v_slot == 3 && dut.S21 != 0)) begin v_errors++; if (v_errors < 5) $display("ERROR video: %0d DE lines in a frame", v_y + v_ld); end
+                if (have_shots && !stop_serving) write_ppm(v_y - v_ld);   // (none during the quit read-backs)
                 v_frames++;
                 $display("[%0t] video frame %0d: %0d lines; DS frames %0d, retired 9:%0d 7:%0d, pc 9:%h 7:%h, cache fetches %0d",
                          $time, v_frames, v_y, `G_LOG(frames), `G_LOG(ret9), `G_LOG(ret7), `G_LOG(pc9), `G_LOG(pc7), served);
@@ -766,7 +866,7 @@ module tb_ds_pocket;
                     dut.ds.powcnt1, dut.ds.u_disp.capcnt, dut.ds.u_disp.bldcnt[0], dut.ds.u_disp.bldcnt[1], dut.ds.u_disp.evy[0], dut.ds.u_disp.evy[1]);
             end
             v_y = 0; v_swf = 0;
-            drop1 = 1;
+            drop1 = v_ld != 0;
         end
         if (video_de && video_skip) ;                       // (VID2X: a repeated pixel, which the scaler drops)
         else if (video_de) begin
@@ -1064,6 +1164,15 @@ module tb_ds_pocket;
     integer tt_from = 0, ds_frame = 0;
     initial void'($value$plusargs("touchtest=%d", tt_from));
     always @(posedge dut.clk_sys) if (dut.frame_pulse) ds_frame <= ds_frame + 1;
+    // +blowkey: once the program (sw/tests/blow) has its ARM7 listening, touch mode (SELECT+A), then B (+gest_b=9: Blow) held twice for 3 frames
+    integer bk_from = 0;
+    initial if ($test$plusargs("blowkey")) begin
+        while (ram_word(32'hFC401) != 1) @(posedge dut.frame_pulse);
+        bk_from = ds_frame + 1; wait (ds_frame == bk_from); $display("blowkey: from DS frame %0d, video frame %0d", bk_from, v_frames);
+        cont1_key[14] = 1'b1; #20us; cont1_key[4] = 1'b1; #200us; cont1_key[4] = 1'b0; #20us; cont1_key[14] = 1'b0;
+        wait (ds_frame == bk_from + 2); cont1_key[5] = 1'b1; wait (ds_frame == bk_from + 5); cont1_key[5] = 1'b0;
+        wait (ds_frame == bk_from + 8); cont1_key[5] = 1'b1; wait (ds_frame == bk_from + 11); cont1_key[5] = 1'b0;
+    end
     // +selr=F: SELECT+R at DS frame F (Screen Mode Focused: the bottom screen large, live)
     integer selr_at = 0;
     initial if ($value$plusargs("selr=%d", selr_at)) begin
@@ -1484,6 +1593,7 @@ module tb_ds_pocket;
 `ifdef TB_PROBES   // sim/pocket_ds/run.py: the probes' files (+dmapath, +oamlog) on its include path
     `include "dma_path.svh"
     `include "snd_load.svh"
+    `include "snd_rec.svh"
 `ifndef TB_NO3D
     `include "frame_prof.svh"
 `endif
@@ -1494,6 +1604,13 @@ module tb_ds_pocket;
     `include "reg_cost.svh"
     `include "ss_copy.svh"
     `include "capmon.svh"
+`ifndef TB_NO3D
+    `include "ff_idle.svh"
+    `include "ff_run.svh"
+    `include "ff_split.svh"
+    `include "a7_pace.svh"
+    `include "gxd_word.svh"
+`endif
     `include "sd_own.svh"
     `include "oam_log.svh"
 `ifndef TB_NO3D
@@ -1642,6 +1759,7 @@ module tb_ds_pocket;
 `ifdef TB_PROBES   // run.py's include path (prequeue's full-chip lint has none)
 `ifndef TB_NO3D
     `include "g2d_why.svh"
+    `include "late_log.svh"
     `include "st_trace.svh"
     `include "g2d_coh.svh"     // (its macros are g2d_why's)
 `endif

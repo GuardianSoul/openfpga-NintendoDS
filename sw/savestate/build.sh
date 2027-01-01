@@ -6,10 +6,11 @@ set -e; cd "$(dirname "$0")"; o=${1:-/tmp/ss_build}; out=${2:-ss.bin}; mkdir -p 
 F="${CDEF:-} -Os -ffreestanding -nostdlib -fno-builtin -marm -mno-unaligned-access -fomit-frame-pointer -Wall -Wno-int-to-pointer-cast"
 clang --target=armv5te-none-eabi -mcpu=arm946e-s $F -c ss9.c -o $o/ss9.o
 clang --target=armv5te-none-eabi -mcpu=arm946e-s ${ADEF:-} -c entry9.s -o $o/entry9.o
-clang --target=armv4t-none-eabi -mcpu=arm7tdmi $F -c ss7.c -o $o/ss7.o
+clang --target=thumbv4t-none-eabi -mcpu=arm7tdmi ${F/-marm/-mthumb} -c ss7.c -o $o/ss7.o
 clang --target=armv4t-none-eabi -mcpu=arm7tdmi -c entry7.s -o $o/entry7.o
 clang --target=armv5te-none-eabi -mcpu=arm946e-s -c ../cheats/hook9.s -o $o/hook9.o
 ld.lld -e 0xFFFF4000 -T ss.ld $o/entry9.o $o/ss9.o $o/entry7.o $o/ss7.o $o/hook9.o -o $o/ss.elf -Map=$o/ss.map
+if llvm-objdump -d --triple=armv5te $o/ss.elf -j .seven | grep -qw blx; then echo 'a blx in the ARM7 program' >&2; exit 1; fi
 llvm-objcopy -O binary -j .nine $o/ss.elf $o/nine.bin; llvm-objcopy -O binary -j .seven $o/ss.elf $o/seven.bin; llvm-objcopy -O binary -j .hook $o/ss.elf $o/hook.bin
 python3 - $o $out ${MAIN:-0x400000} ${WAIT:-150} ${WFI:-30} <<'P'
 import sys; o,out,main,wait,wfi=sys.argv[1],sys.argv[2],int(sys.argv[3],0),int(sys.argv[4]),int(sys.argv[5]); r=lambda n: open(f'{o}/{n}.bin','rb').read()

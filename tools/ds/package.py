@@ -79,6 +79,14 @@ CHEAT_SLOTS = [{'name': 'Cheat Program', 'id': 15, 'required': True, 'parameters
                 'size_maximum': '0x6000', 'address': '0x60244000'}]
 
 
+# The BIOS and firmware are looked for in common/ (slots 2-4) and in common/bios/ (18-20, the same addresses; the sizes: nds_apf_host's
+# dt_id); all optional, as the Pocket skips a missing optional file but stops at a required one. alternate_filenames doesn't work:
+# "file id [2] too large" (NDSPlay091b, c, e, f on the Pocket, 2026-12-27); a folder in "filename" does (091d, 091g)
+BIOS_SLOTS = [{'name': n + ' (bios)', 'id': i, 'required': False, 'parameters': '0x08', 'filename': 'bios/' + f, 'size_maximum': z, 'address': a}
+              for n, i, f, z, a in (('ARM9 BIOS', 18, 'bios9.bin', 4096, '0x10000000'), ('ARM7 BIOS', 19, 'bios7.bin', 16384, '0x10100000'),
+                                    ('Firmware', 20, 'firmware.bin', '0x80000', '0x10200000'))]
+
+
 def main():
     global CORE
     diag = '--diag' in sys.argv[3:]
@@ -130,11 +138,11 @@ def main():
     write('data.json', {'data': {'magic': 'APF_VER_1', 'data_slots': [
         {'name': 'NDS ROM', 'id': 1, 'required': True, 'parameters': '0x08', 'deferload': True,
          'extensions': ['nds'], 'size_maximum': '0x20000000', 'address': '0x20000000'},
-        {'name': 'ARM9 BIOS', 'id': 2, 'required': True, 'parameters': '0x08', 'filename': 'bios9.bin',
-         'size_exact': 4096, 'address': '0x10000000'},
-        {'name': 'ARM7 BIOS', 'id': 3, 'required': True, 'parameters': '0x08', 'filename': 'bios7.bin',
-         'size_exact': 16384, 'address': '0x10100000'},
-        {'name': 'Firmware', 'id': 4, 'required': True, 'parameters': '0x08', 'filename': 'firmware.bin',
+        {'name': 'ARM9 BIOS', 'id': 2, 'required': False, 'parameters': '0x08', 'filename': 'bios9.bin',
+         'size_maximum': 4096, 'address': '0x10000000'},
+        {'name': 'ARM7 BIOS', 'id': 3, 'required': False, 'parameters': '0x08', 'filename': 'bios7.bin',
+         'size_maximum': 16384, 'address': '0x10100000'},
+        {'name': 'Firmware', 'id': 4, 'required': False, 'parameters': '0x08', 'filename': 'firmware.bin',
          'size_maximum': '0x80000', 'address': '0x10200000'},
         {'name': 'Touch Points', 'id': 9, 'required': False, 'parameters': '0x00', 'nonvolatile': True,
          'filename': POINTS_FILE, 'extensions': ['bin'], 'size_maximum': POINTS_BYTES, 'address': '0x60200000'},
@@ -164,7 +172,7 @@ def main():
            # its save: the firmware opens /Saves/gba/common/<the .gba's name>.sav here, the GBA cores' own file (sw/scpu/cache.c
            # gba_save), so no file name; not nonvolatile: the core writes it back itself, and only a 128 KiB save the DS changed
            {'name': 'GBA Save', 'id': 14, 'required': False, 'parameters': '0x1000000', 'deferload': True,
-            'extensions': ['sav'], 'address': '0x60100000'}] + CHEAT_SLOTS * cheats}})
+            'extensions': ['sav'], 'address': '0x60100000'}] + CHEAT_SLOTS * cheats + BIOS_SLOTS}})
     # slot 0: stacked (256 x 384, two 4:3 screens); slot 1: one screen
     write('video.json', {'video': {'magic': 'APF_VER_1', 'scaler_modes': [
         {'width': 256, 'height': 384, 'aspect_w': 2, 'aspect_h': 3, 'rotation': 0, 'mirror': 0},

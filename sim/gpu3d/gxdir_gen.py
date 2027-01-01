@@ -242,3 +242,19 @@ for fr in range(4):
     t.F()
 t.save('gxdir_testw')
 print('6 traces')
+
+# ---- gxdir_txi: TEXIMAGE_PARAM in every format and texture mode, one to three in a row, before, between and behind opaque triangles: the
+# translucent flag comes from the format alone, the mode from the last one (TX1: TEXP is the only word the token writes)
+t = T()
+for fr in range(3):
+    t.setup(); t.C(0x32, 0x3FF00000 >> 1 & 0x3FFFFFFF); t.C(0x29, 0x001F00C0); t.C(0x40, 0)
+    i = 0
+    for fmt in range(8):
+        for mode in range(4):
+            for n in range(1, 4):
+                for j in range(n - 1): t.C(0x2A, TEXP_MODE((mode + j + 1) & 3, (fmt + 5 * j + 1 + fr) & 7) ^ (j + 1))
+                t.C(0x2A, TEXP_MODE(mode, fmt) ^ (i & 63))
+                if i % 4 == 3: t.C(0x2B, i & 0x1FFF)
+                t.tri(i, fr, tex=None if i % 5 == 4 else i * 7, normal=mode == 2 or i % 3 == 0, first=('10', 'xy', None)[i % 3], big=i % 11 == 10); i += 1
+    t.C(0x41); t.F()
+t.save('gxdir_txi')

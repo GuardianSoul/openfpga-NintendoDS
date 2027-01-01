@@ -1,0 +1,4 @@
+# as the card (scripts/build_ds.sh, seed letters a and s)
+set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE AREA"
+set_global_assignment -name AUTO_RESOURCE_SHARING ON
+set_global_assignment -name MUX_RESTRUCTURE ON

@@ -4,24 +4,23 @@ scrolled to its end (2026-12-21, at about 1,550 characters); the details are in 
 
 ABOUT = """Nintendo DS core by {author}.
 
-Put your own bios9.bin, bios7.bin, firmware.bin and .nds games in Assets/nds/common. Saves are in Saves/nds/common.
-
-Starts in the DS menu, or in the game with Skip Firmware on.
-Supports save states and sleep.
-Cheats: use the Cheat Manager core
-GBA slot: Insert Slot 2 in Core Settings
+Put your own .nds games in Assets/nds/common, and bios9.bin, bios7.bin and firmware.bin there or in its bios folder. Saves are in Saves/nds/common.
 
 SELECT + L or R: change the screens
-SELECT + L + R: show both screens
-SELECT + A, B, X or Y: touch mode (D-Pad moves, A touches)
+SELECT + L + R: both screens, or back to one
+SELECT + A: touch mode (D-Pad moves, A touches)
+SELECT + Y: Fast Forward, if on in Core Settings
 
-Focused Screen and Picture in Picture
+Picture in Picture
 SELECT + L or R: swap the screens
-SELECT + L + R: hide or show the small screen
-
-Picture in Picture only
 SELECT + D-Pad: move the small screen
-SELECT + START: change its transparency
+SELECT + START: its transparency
+SELECT + L + R: hide or show it
+
+Focused Screen
+SELECT + L or R: swap the large screen
+
+In Core Settings: Aspect Ratio (Stretch or Fill Single Screen), Touch gestures, Blow Microphone, cheats
 
 Guide, source and GPL-3.0 license:
 {repo}

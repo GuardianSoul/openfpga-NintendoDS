@@ -3,6 +3,7 @@
 // capture writes and the SOUNDxCNT reads.
 //   Vsound [--synthetic] [--fuzz N] [--trace FILE]... [--only SUBSTR]
 //          [--lat N] [--jitter N] [--steps N] [--seed N] [--verbose] [--ce-half]
+//          [--ds-rows ipcsnd_snd.csv] [--ds-stop dsunits_a7.csv]: the DS's own rows (ds_rows.h)
 // Synthetic tests and fuzz seeds start both models from reset. Census traces
 // (sim/sound/spu_trace.h) start both from the trace's snapshot; register
 // writes are replayed, and sample fetches are answered from the trace in
@@ -43,6 +44,7 @@ static unsigned long long g_ce_bad = 0, g_ce_edges = 0;
 static bool g_verbose = false;
 static int g_watch = -1;
 static u32 g_watch_from = 0;
+static u64 nm_asked = 0;                   // SND_NM: words asked for where the engine must not ask
 
 // ---------------------------------------------------------------- memory
 struct Mem
@@ -78,6 +80,36 @@ template <typename W> static u64 wget(const W& w, int lsb, int width)
     return v;
 }
 
+#ifdef SND_RUN1
+// sound.sv RUN1 (g_r1): row n of the run memory's 136 bits, as below, over an entry's four rows of 40; row 32 + e: its loop row. The index (from bit 128) is in every row
+struct RunRow { QData* q; bool loop; };
+static int run1_lane(int b, int& row)
+{
+    static const struct { int lsb, n, row, lane; } M[] = {{0, 16, 2, 0}, {16, 16, 3, 0}, {32, 26, 0, 0}, {58, 8, 2, 17}, {66, 2, 0, 26}, {68, 2, 1, 26}, {70, 1, 2, 16}, {71, 1, 1, 25},
+        {72, 22, 1, 0}, {94, 7, 2, 25}, {101, 4, 0, 28}, {105, 4, 1, 28}, {109, 3, 1, 22}, {112, 16, 3, 16}, {128, 7, 3, 32}};
+    for (auto& m : M) if (b >= m.lsb && b < m.lsb + m.n) { row = m.row; return m.lane + b - m.lsb; }
+    return -1;                                   // (bit 135)
+}
+static void wset(RunRow w, int lsb, int width, u64 v)
+{
+    for (int b = 0; b < width; b++)
+    {
+        int row = 0, l = run1_lane(lsb + b, row); if (l < 0) continue;
+        for (int k = 0; k < 4; k++) if (k == (w.loop ? 0 : row) || (l >= 32 && !w.loop)) w.q[k] = (w.q[k] & ~(1ull << l)) | ((v >> b) & 1) << l;
+    }
+}
+static u64 wget(RunRow w, int lsb, int width)
+{
+    u64 v = 0;
+    for (int b = 0; b < width; b++) { int row = 0, l = run1_lane(lsb + b, row); if (l >= 0) v |= (u64)(w.q[w.loop ? 0 : row] >> l & 1) << b; }
+    return v;
+}
+template <typename M> struct RunRows { M& m; RunRow operator[](int n) const { return {&m[n * 4], n >= 32}; } };
+template <typename M> static RunRows<M> run_rows(M& m) { return {m}; }
+#else
+template <typename M> static M& run_rows(M& m) { return m; }
+#endif
+
 // ---------------------------------------------------------------- RTL wrapper
 struct Rtl
 {
@@ -90,7 +122,7 @@ struct Rtl
     u64 reads = 0, max_busy = 0, busy_sum = 0, steps = 0, late = 0;   // late: busy > 1,024 clocks
     u64 reg_n = 0, reg_sum = 0, reg_max = 0;   // ARM7 register accesses: clocks to the ack
     u64 ent_max = 0, last_bound = 0; bool in_bound = false, seen_bound = false;
-    bool power = true;
+    bool power = true, live = false;          // live: the steps come by themselves, one every STEP_CLOCKS (ds_rows.h)
 
     Rtl()
     {
@@ -106,6 +138,7 @@ struct Rtl
     void clock()
     {
         m->clk = 0;
+        if (live) m->tick = cyc % STEP_CLOCKS == 0;
         m->power = power;
         // memory model, the parent's (nds_top g_snd): a request is held until its ack, after the latency; a read's
         // data comes with it
@@ -164,6 +197,7 @@ struct Rtl
                 reg_n++; reg_sum += i + 1; reg_max = std::max<u64>(reg_max, i + 1);   // clocks to the ack
                 m->reg_req = 0;
                 u32 v = m->reg_rdata >> ((addr & 3) * 8);
+                clock();            // the request's address stays through the ack's clock, as nds_fabric holds it
                 return bits == 32 ? v : bits == 16 ? v & 0xFFFF : v & 0xFF;
             }
         }
@@ -198,7 +232,7 @@ void Rtl::load(const spu::Snap& sn, int skip[2])
 {
     auto& r = *m->rootp;
     auto& cram = r.sound__DOT__u_cpu__DOT__mem;   // word k of entry e at k*32 + e
-    auto& run = r.sound__DOT__u_run__DOT__mem;   // row e: {w7[23:0], w6, w5, w4[31:0]}; row 32 + e: the ADPCM loop state in w7's bits
+    auto&& run = run_rows(r.sound__DOT__u_run__DOT__mem);   // row e: {w7[23:0], w6, w5, w4[31:0]}; row 32 + e: the ADPCM loop state in w7's bits
     auto& cb = r.sound__DOT__g_cb__DOT__u_cb__DOT__mem;     // capture buffers: 4u + word
     auto& ff = r.sound__DOT__u_fifo__DOT__mem;
     for (int i = 0; i < 16; i++)
@@ -386,6 +420,16 @@ static std::vector<Scenario> synthetic()
         b.chan(6, 0x00003FF0, 0xFF00, 0, 16, cntv(127, 0, 64, 0, 1, 1, true));  // crosses 0x4000
         b.s.init = mem_std; out.push_back(b.s);
     }
+#ifdef SND_NM
+    {
+        Builder b("below-main-ram", 3000);
+        b.w16(SND + 0x100, 0x807F); b.w16(SND + 0x104, 0x200);
+        const u32 at[16] = {0x00004000, 0x00008000, 0x0000C000, 0x00010000, 0x00018000, 0x00800000, 0x00FFFF00, 0x01000000,
+                            0x01FEFFE0, 0x01FF0000, 0x01FFFE00, 0x01FFFFC0, 0x01FFFFF0, 0x01FFFFF4, 0x01FFFFF8, 0x01FFFFFC};
+        for (int i = 0; i < 16; i++) b.chan(i, at[i], 0xFE00, 0, 200, cntv(127, 0, 8 * i, 0, 1, i & 1, true));     // (the last seven run into main RAM)
+        b.s.init = [=](Mem& m) { mem_std(m); for (u32 i = 0; i < 4096; i += 4) m.wr(0x02000000 + i, 0x40302010u + i * 0x01030507u); }; out.push_back(b.s);
+    }
+#endif
     {
         Builder b("register-sizes", 2500);
         b.w8(SND + 0x100, 0x7F); b.w8(SND + 0x101, 0xFF);                  // SOUNDCNT bytes
@@ -460,6 +504,49 @@ static std::vector<Scenario> synthetic()
         b.s.init = mem_std; out.push_back(b.s);
     }
     {
+        // The DS's rules of 2026-12-30 (R416, R423, R424; without them the same as before): loops of 1 to 3 words at every rate, also
+        // 64 samples a step; one-shots whose last sample meets a stop, a start, a new volume or a new length; held levels
+        Builder b("short-loops-and-ends", 6300);
+        b.w16(SND + 0x100, 0x807F); b.w16(SND + 0x104, 0x200);
+        const u32 pl[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 1}, {1, 2}, {2, 1}}, tm[4] = {0xF000, 0xFE00, 0xFFC0, 0xFFF8};
+        for (u32 t = 0; t < 4; t++)
+        {
+            b.at(t * 300);
+            for (u32 i = 0; i < 12; i++) { b.w8(CH(i, 3), 0); b.chan(i, A + i * 0x40 + t * 0x400, tm[t], pl[i % 6][0], pl[i % 6][1], cntv(127, 0, 10 * i, 0, 1 + 2 * (t & 1), i / 6, true)); }
+            b.w8(CH(12, 3), 0); b.chan(12, C, tm[t], 0, 3, cntv(127, 0, 64, 0, 1, 2, true));      // ADPCM: stays silent
+            b.w8(CH(13, 3), 0); b.chan(13, A, tm[t], 2, 0, cntv(127, 0, 64, 0, 1, 0, true));      // no length
+            b.w8(CH(15, 3), 0); b.chan(15, B, tm[t], 0, 3, cntv(127, 0, 64, 0, 2, 1, true));      // a one-shot
+        }
+        for (u32 k = 0; k < 60; k++)
+        {
+            // PCM16, 8 samples of 8 steps: the last one plays in steps 80 to 87 after the start
+            u32 n = k % 16, h = k / 2 % 2; b.at(1300 + k * 75);
+            b.w8(CH(n, 3), 0); b.chan(n, k % 3 == 2 ? C : B + k * 16, 0xF000, 0, k % 3 == 2 ? 3 + 1 : 4, cntv(100 + n, k & 3, 64, 0, 2, k % 3, true, h));
+            const u32 last = (k % 3 == 0 ? 18 : k % 3 == 1 ? 10 : 34) * 8 + 1 + k % 5; b.at(1300 + k * 75 + last);
+            switch (k / 3 % 6)
+            {
+                case 0: b.w8(CH(n, 0), 20); break;
+                case 1: b.w8(CH(n, 3), 0x50); break;
+                case 2: b.w32(CH(n, 12), 9); break;
+                case 3: b.w8(CH(n, 3), 0xC8 & 0x9F | (k % 3) << 5); break;
+                case 4: b.w16(CH(n, 0), (h ? 0x8000 : 0) | 0x0110); break;
+                default: break;
+            }
+            b.at(1300 + k * 75 + last + 20); b.w8(CH(n, 1), h ? 0x02 : 0x80);
+            b.at(1300 + k * 75 + last + 30); b.w8(CH(n, 1), 0x80 | (k & 3));
+        }
+        // looping channels stopped by hand with the hold bit in, without, and set later
+        for (u32 i = 0; i < 4; i++) { b.at(5800); b.w8(CH(i, 3), 0); b.chan(i, B + i * 64, 0xFE00, 0, 40, cntv(90, i, 30 * i, 0, 1, i & 1, true, i & 1)); }
+        b.at(5880); for (u32 i = 0; i < 4; i++) b.w8(CH(i, 3), 0x08 | (i & 1) << 5);
+        b.at(5900); for (u32 i = 0; i < 4; i++) b.w16(CH(i, 0), 0x8000 | 33 | i << 8);
+        b.at(5930); b.w8(CH(1, 1), 0); b.at(5960); b.w8(CH(1, 1), 0x80);
+        // channels that become too short to play and go on later, with their timers where they were
+        for (u32 i = 0; i < 6; i++) { b.at(5970); b.w8(CH(4 + i, 3), 0); b.chan(4 + i, (i % 3 == 2 ? C : B) + i * 64, 0xF123 + i * 0x111, 0, 60, cntv(100, 0, 20 * i, 0, 1, i % 3, true, i / 3)); }
+        b.at(6070); for (u32 i = 0; i < 6; i++) b.w32(CH(4 + i, 12), 0);
+        b.at(6101); for (u32 i = 0; i < 6; i++) b.w32(CH(4 + i, 12), 60);
+        b.s.init = mem_std; out.push_back(b.s);
+    }
+    {
         // Mario Kart style: channel 1 plays capture 0's buffer back
         Builder b("capture-feedback", 4000);
         b.w16(SND + 0x100, 0x907F); b.w16(SND + 0x104, 0x200);
@@ -521,6 +608,9 @@ static Scenario fuzz(u32 seed, u32 steps)
             u32 pnt = rnd(4) ? rnd(64) : rnd(3), len = rnd(4) ? rnd(600) : rnd(8);
             u32 src = base + rnd(0x80000) * 4;
             if (rnd(30) == 0) src = rnd(0x1000) * 4;      // ARM7 BIOS: zeros
+#ifdef SND_NM
+            if (rnd(4) == 0) src = rnd(3) ? rnd(0x800000) * 4 : 0x02000000 - rnd(rnd(2) ? 16 : 6000) * 4;      // nothing there, or a start just below main RAM
+#endif
             b.w8(CH(n, 3), 0);
             fmts[n] = fmt; reps[n] = rep;
             b.chan(n, src, tmr, pnt, len, cntv(rnd(128), rnd(4), rnd(128), rnd(8), rep, fmt, rnd(8) != 0, rnd(2)));
@@ -553,6 +643,17 @@ static Scenario fuzz(u32 seed, u32 steps)
     return b.s;
 }
 
+#include "ds_rows.h"
+// word 0 as the register RAM keeps it: with BUSY_RAM a ninth bit in every lane
+static u32 cnt_word(u64 m)
+{
+#ifdef SND_LANE9
+    return (u32)((m & 0xFF) | (m >> 1 & 0xFF00) | (m >> 2 & 0xFF0000) | (m >> 3 & 0xFF000000));
+#else
+    return (u32)m;
+#endif
+}
+
 static int run_scenario(const Scenario& sc)
 {
     Mem gm, rm;
@@ -560,11 +661,16 @@ static int run_scenario(const Scenario& sc)
     std::vector<std::pair<u32, u32>> gcap, rcap;
     gsnd::Golden g([&](u32 a) { return gm.rd(a); }, [&](u32 a, u32 v) { gm.wr(a, v); gcap.push_back({a, v}); });
     Rtl rtl;
+#ifdef SND_NM
+    // (SND_NM: the bus as it was, a mirror below main RAM, so silence there has to be the engine's own; the last 64 KiB are the bus's zeros)
+    rtl.fetch = [&](u32 a) { if (a < 0x01FF0000) nm_asked++; return a < 0x01FF0000 ? 0x5A3C1E77u ^ a * 0x9E3779B1u : rm.rd(a); };
+#else
     rtl.fetch = [&](u32 a) { return rm.rd(a); };
+#endif
     rtl.capw = [&](u32 a, u32 v) { rm.wr(a, v); rcap.push_back({a, v}); };
 
     size_t wi = 0;
-    u32 bad = 0, badcnt = 0;
+    u32 bad = 0, badcnt = 0; bool dumped = false;
     for (u32 s = 0; s < sc.steps; s++)
     {
         while (wi < sc.w.size() && sc.w[wi].step <= s)
@@ -584,11 +690,11 @@ static int run_scenario(const Scenario& sc)
             spu::Snap gs;
             g.save(gs);
             auto& cpu0 = rtl.m->rootp->sound__DOT__u_cpu__DOT__mem;   // word 0 of entry n at n
-            auto& run = rtl.m->rootp->sound__DOT__u_run__DOT__mem;
+            auto&& run = run_rows(rtl.m->rootp->sound__DOT__u_run__DOT__mem);
             for (int n = 0; n < 16; n++)
             {
                 const spu::ChanSnap& c = gs.ch[n];
-                u64 w0 = cpu0[n], w4 = wget(run[n], 0, 32), w5 = wget(run[n], 32, 40),
+                u64 w0 = cnt_word((u64)cpu0[n]), w4 = wget(run[n], 0, 32), w5 = wget(run[n], 32, 40),
                     w6 = wget(run[n], 72, 40), w7 = wget(run[n], 112, 24);
                 bool rbusy = (rtl.m->rootp->sound__DOT__busy >> n) & 1;
                 if (!(c.cnt >> 31) && !rbusy) continue;
@@ -617,6 +723,16 @@ static int run_scenario(const Scenario& sc)
         }
         if (go[0] != ro[0] || go[1] != ro[1])
         {
+            if (g_verbose && !dumped)   // the silent channels too: one of them may hold a level
+            {
+                dumped = true; spu::Snap gs; g.save(gs);
+                for (int n = 0; n < 16; n++)
+                {
+                    const spu::ChanSnap& c = gs.ch[n]; auto&& run = run_rows(rtl.m->rootp->sound__DOT__u_run__DOT__mem);
+                    u32 v = cnt_word((u64)rtl.m->rootp->sound__DOT__u_cpu__DOT__mem[n]); u64 w4 = wget(run[n], 0, 32), w5 = wget(run[n], 32, 40);
+                    printf("  ch%-2d CNT %08X pos %d sample %d; RTL CNT %08X nibble %d sample %d; pnt %X len %X\n", n, c.cnt, c.pos, (s16)c.cursample, v, ((s32)(w5 << 6)) >> 6, (s16)(w4 >> 16), c.looppos, c.length);
+                }
+            }
             if (bad < 5) printf("  %s step %u: melonDS %d %d, RTL %d %d\n", sc.name.c_str(), s, go[0], go[1], ro[0], ro[1]);
             bad++;
         }
@@ -812,7 +928,7 @@ int main(int argc, char** argv)
     Verilated::commandArgs(argc, argv);
     bool syn = false, lag = false;
     u32 nfuzz = 0, steps = ~0u, seed = 1;
-    std::string only;
+    std::string only, dsr, dss;
     std::vector<std::string> traces;
     for (int i = 1; i < argc; i++)
     {
@@ -825,6 +941,8 @@ int main(int argc, char** argv)
         else if (a == "--ce-half") g_cehalf = true;
         else if (a == "--ce-check") g_cehalf = g_cecheck = true;
         else if (a == "--trace") traces.push_back(next());
+        else if (a == "--ds-rows") dsr = next();
+        else if (a == "--ds-stop") dss = next();
         else if (a == "--only") only = next();
         else if (a == "--lat") g_lat = atoi(next().c_str());
         else if (a == "--jitter") g_jitter = atoi(next().c_str());
@@ -832,8 +950,10 @@ int main(int argc, char** argv)
         else if (a == "--verbose") g_verbose = true;
         else if (a == "--watch") { g_verbose = true; g_watch = atoi(next().c_str()); g_watch_from = atoi(next().c_str()); }
     }
-    if (!syn && !nfuzz && traces.empty() && !lag) { syn = true; nfuzz = 20; }
+    if (!syn && !nfuzz && traces.empty() && !lag && dsr.empty() && dss.empty()) { syn = true; nfuzz = 20; }
     int fails = 0, runs = 0;
+    if (!dsr.empty()) { runs++; fails += run_ds_rows(dsr); }
+    if (!dss.empty()) { runs++; fails += run_ds_stop(dss); }
     if (syn)
         for (auto& sc : synthetic())
             if (only.empty() || sc.name.find(only) != std::string::npos) { runs++; fails += run_scenario(sc); }

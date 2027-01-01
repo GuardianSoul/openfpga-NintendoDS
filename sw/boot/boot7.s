@@ -45,9 +45,10 @@ arm7_boot:
         @ ---- firmware header fields
         mov     r0, #0
         mov     r1, #BUF
-        mov     r2, #0x30
+        mov     r2, #0x40
         bl      fwread
         mov     r11, #BUF
+        bl      macfix
         ldrh    r4, [r11, #0x20]        @ user settings offset / 8
         mov     r4, r4, lsl #3
         ldr     r0, =0x027FF864
@@ -130,12 +131,18 @@ arm7_boot:
         add     r1, r10, #0x100
         ldr     r0, =0x8000
         strh    r0, [r1, #0x34]         @ RCNT
+        strh    r0, [r1, #0xA0]         @ AUXSPICNT
         add     r1, r10, #0x500
         ldr     r0, =0x0200
         strh    r0, [r1, #0x04]         @ SOUNDBIAS
 
         @ ---- the RTC from the APF's date and time (nds_rtc no longer loads it)
         bl      rtcset
+        @ the shared and the ARM7's own WRAM 0, the scratch too: chance after power-up, the last game's after a switch-off
+        mov     r0, #0
+        sub     r1, r11, #0x8000
+        add     r2, r11, #0x10000
+        bl      regclr1
         ldr     r12, =0x027FFE00        @ header copy (rtcset clobbers r12)
 
         @ ---- the ARM7 binary (last: it may overwrite the scratch)
@@ -145,9 +152,6 @@ arm7_boot:
         add     r2, r2, #3
         bic     r2, r2, #3
         bl      cardread
-        add     r1, r10, #0x100
-        ldr     r0, =0x8000
-        strh    r0, [r1, #0xA0]         @ AUXSPICNT
         ldr     r0, [r9]
         bic     r0, r0, #1              @ BOOTCTL: raw reads off, keep the IR flag and save type
         str     r0, [r9]
@@ -199,7 +203,9 @@ regclr: mov     r0, #0
         str     r0, [r10, #0x210]       @ IE
         str     r0, [r10, #0x304]       @ POWCNT1 / POWCNT2
         add     r1, r10, #0xB0          @ DMA, timers
-        add     r2, r10, #0x110
+        .global regclr60
+regclr60:                               @ (0x60 bytes from r1)
+        add     r2, r1, #0x60
         .global regclr1
 regclr1:
         str     r0, [r1], #4
@@ -402,39 +408,74 @@ cardread:
 @ ---------------------------------------------------------------- fwread
 @ r0 = firmware byte address, r1 = destination, r2 = byte count (> 0).
 @ SPI READ (0x03) with chip select held until the last byte. Clobbers r3, r5-r8.
-        .macro  SPIX val
-        strh    \val, [r3, #0xC2]
+spix:                                   @ byte r5 out, waits for its end (r3 + 0xC0: the SPI registers). Clobbers r8
+        strh    r5, [r3, #0xC2]
 91:     ldrh    r8, [r3, #0xC0]
         tst     r8, #0x80
         bne     91b
-        .endm
+        bx      lr
 fwread:
+        mov     r7, #3
+fwgo:                                   @ r7 = the command: 3 READ, 0x0A PW (the bytes at r1 go out, a read ignores them)
+        push    {lr}
         add     r3, r10, #0x100         @ SPI registers at r3 + 0xC0
         ldr     r5, =0x8900             @ enable, firmware, hold, 4 MHz
         strh    r5, [r3, #0xC0]
-        mov     r5, #3
-        SPIX    r5
+        mov     r5, r7
+        bl      spix
         mov     r5, r0, lsr #16
-        and     r5, r5, #0xFF
-        SPIX    r5
+        bl      spix
         mov     r5, r0, lsr #8
-        and     r5, r5, #0xFF
-        SPIX    r5
-        and     r5, r0, #0xFF
-        SPIX    r5
+        bl      spix
+        mov     r5, r0
+        bl      spix
         mov     r6, #0
 1:      cmp     r6, r2
-        bxhs    lr
+        pophs   {pc}
         sub     r7, r2, r6
         cmp     r7, #1
         ldreq   r5, =0x8100             @ last byte: release chip select after it
         strheq  r5, [r3, #0xC0]
-        mov     r5, #0
-        SPIX    r5
+        ldrb    r5, [r1, r6]
+        bl      spix
         ldrh    r5, [r3, #0xC2]
         strb    r5, [r1, r6]
         add     r6, r6, #1
         b       1b
+
+@ ---------------------------------------------------------------- macfix
+@ A firmware.bin whose network address (0x36, 6 bytes) is all zeros gets 00:09:BF:00:00:01 in the core's copy: every DS
+@ has an address, and games with the SDK's DS Protect take an empty one for an emulator (Pokemon HeartGold/SoulSilver
+@ then lose 1,016 bytes a map load until a load hangs, docs/game-faults.md). The WiFi settings' CRC16 (0x2A, over
+@ 0x2C-0x163) is linear, so it changes by a constant, 0x1E9A. r11 = the image's first 0x40 bytes, changed alike.
+@ The flash takes writes here only while BOOTCTL's raw bit is set (nds_spi boot). Clobbers r0-r8.
+macfix:
+        ldr     r0, [r11, #0x38]
+        ldrh    r1, [r11, #0x36]
+        orrs    r0, r0, r1
+        bxne    lr
+        push    {lr}
+        ldrh    r0, [r11, #0x2A]
+        eor     r0, r0, #0x9A
+        eor     r0, r0, #0x1E00
+        strh    r0, [r11, #0x2A]
+        mov     r0, #0x0900             @ 00:09
+        strh    r0, [r11, #0x36]
+        mov     r0, #0xBF               @ BF:00:00:01
+        orr     r0, r0, #0x01000000
+        str     r0, [r11, #0x38]
+        ldr     r4, [r9]                @ the raw bit set meanwhile: a firmware start-up has it off by now (boot9.s fwboot9)
+        orr     r5, r4, #1
+        str     r5, [r9]
+        mov     r5, #6                  @ WREN, chip select released after it (r3 and the control register as fwread left them)
+        bl      spix
+        mov     r0, #0x2A               @ page write 0x2A-0x3B
+        add     r1, r11, #0x2A
+        mov     r2, #0x12
+        mov     r7, #0x0A
+        bl      fwgo
+        str     r4, [r9]
+        pop     {pc}
 
 @ ---------------------------------------------------------------- ucrc
 @ r0 = user settings copy: returns r0 = 1 if CRC16(bytes 0..0x6F, 0xFFFF)

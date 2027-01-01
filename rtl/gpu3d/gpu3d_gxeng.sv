@@ -66,9 +66,41 @@ module gpu3d_gxeng #(
     parameter bit CLU1 = 1'b0,         // CLU: that unit in less room (gpu3d_gxclip1: one adder and one M10K in place of three adders and two MLABs, no waiting job)
     parameter bit LVO = 1'b0,          // LSTATE: LIGHT_VECTORs overlapped, 12 clocks each for 20 (gpu3d_gxlight3 LVO)
     parameter bit TXW = 1'b0,          // a TEXIMAGE_PARAM token writes three words, not five: 4 clocks for 6 (tools/gxasm/texpw.py)
+    parameter bit TX1 = 1'b0,      // with TXW: TEXP alone, 2 clocks for 4 (below, at the token)
+    parameter int STG = 4,         // the slot groups a triangle strip may use, 4 to 6 (CLU): 5 lets a second polygon wait for its verdict
+    parameter bit CM2 = 1'b0,      // DSA: VIEWPORT, SHININESS and a BOX_TEST outside the view at the DS's rate (narrow.py -cm2, gpu3d_gxfin VPR, gpu3d_gxlight3 SHW, gpu3d_gxfront BOXO)
+    parameter bit PSW = 1'b0,      // CM2: a SWAP_BUFFERS sorts its polygons before the VBlank it waits for (narrow.py -psw): the next frame's commands don't wait for the sort
+    // CM3 (PSW): the last slow commands at the DS's rate (narrow.py -cm3): IDENTITY makes the clip matrix, SHININESS without its loop, POS_TEST's
+    // vertex by the dispatcher's latch as a VTX_16's, VEC_TEST by a chain over a copy of the vector matrix (g_ds)
+    parameter bit CM3 = 1'b0,
+    parameter bit PCF = 1'b0,      // u_pcd in M10K, read on the falling edge (core_top_ds RAM_MOVE 4096): one register to its address, one select behind its word
+    // MRS (needs TS1): the clip matrix and the vector matrix are kept beside the test results as they are written, in rows of that M10K nothing uses, so
+    // gpu3d_geom reads them itself (mrs_ok: nothing under way, the clip matrix up to date) and the microcode is only asked to bring the clip matrix up to date
+    parameter bit MRS = 1'b0,
+    parameter bit TS1 = 1'b0,      // CM3: the test results' two halves in one M10K with byte enables, for two (core_top_ds RAM_MOVE 32768); the same words and clocks
+    parameter bit WQ40 = 1'b0,     // EPV: a vertex's last word marked in the word's number, not in a 41st bit: the front's word queue in two MLABs for three (RAM_MOVE 65536)
+    parameter bit CUF = 1'b0,      // CUL1: a polygon every 19 clocks for 29 (gpu3d_gxcull1 FAST), the DS's culled strip
     parameter bit MTF = 1'b0,          // MPC, LFU: a matrix command and the polygon behind it 9 to 12 clocks shorter: the finish unit's key goes before the collected parameters,
                                        // and the vertex asks for the clip matrix in the command's own DISP (tools/gxasm/mtxclk.py)
     parameter bit DSCNT = 1'b0,        // CLU: RAM_COUNT counts on past the RAMs and the overflow flag comes with the 2,048th polygon (R218)
+    // FILL (CM3): Fill Screen (image up3mz5, narrow.py -fill): while `fill` is on, the clip matrix's y column times 5/6 whenever it is made under
+    // a projection with a perspective (element 3, 7 or 11 not 0), so the picture's 192 lines show 6/5 of the DS's height. `fill` counts from a
+    // swap on (docs/results/fill-screen-20261231)
+    parameter bit FILL = 1'b0,
+    // BOXT (FILL): a BOX_TEST takes the DS's time (R208): the microcode (image up3mz6, narrow.py -boxt) sums its six faces' cycles, box_end hands them
+    // to the timing model (gpu3d_gxfront BOXT), which waits for them
+    parameter bit BOXT = 1'b0,
+    // F230 (FILL, BOXT): Fill Screen with 230 real lines (image up3mz7, narrow.py -f230; docs/results/fill-230-20261231), in place of FILL's 5/6: under
+    // a perspective and with a viewport of the whole height the y column times 192/230 (13677/16384) and in gpu3d_gxfin a viewport of 230 lines, so
+    // that a corner's line is the DS's + 19; every other polygon's line + 19. The lists' lines are 0 to 229 then, the DS's picture 19 to 210
+    parameter bit F230 = 1'b0,
+    // F230S (F230): Fill + Stretch: while `fill_s` is on too (it counts from the same swaps) the lists keep the DS's 192 lines, for a picture stretched
+    // behind the core: F230's matrix, no line + 19 and no viewport of 230 (docs/results/fill-stretch-20261231)
+    parameter bit F230S = 1'b0,
+    // F230R: a POS_TEST and the clip matrix read back give the DS's values under F230's rule too: the query a test or a read makes (cond DIRTY, xarg 1; 3: the
+    // read service, a vertex's request excepted) asks for the matrix without the 192/230, CLIPUPD then ends before that pass, and a vertex finds it dirty
+    parameter bit F230R = 1'b0,
+    parameter bit OCM = 1'b0,          // SPLIT, NALU: the vertex groups' outcodes in one MLAB, a job's list read one entry a clock (g_pu, below)
     parameter bit CULU = 1'b0,         // CLU: the polygons' facing from a unit of its own, beside the microcode (gpu3d_gxcull, gpu3d_gxrom_up3mu)
     parameter bit TGN = 1'b0,         // texture coordinates from the normal (mode 2) by the front's TEXCOORD sequence, not the microcode (needs CMX, FF_TC1)
     parameter bit TG3 = 1'b0,          // texture coordinates from the vertex (mode 3) by the same sequence, before the vertex's transform (needs TGN, CULU, SPLIT)
@@ -121,6 +153,11 @@ module gpu3d_gxeng #(
     parameter bit PFM = 1'b0,
     parameter bit TSP = 1'b0,          // timing only: CurVertex's latches from the microcode's own write, the one those words have; gpu3d_gxfin TSP
     parameter bit TSP3 = 1'b0,         // timing only: gpu3d_gxfin TSP3
+    parameter bit LFR = 1'b0,          // the light's four bits below red's five, to a toon or highlight polygon's records (gpu3d_gxfin LFR; needs LPIPE, LFU, CLRF)
+    parameter bit CLXY = 1'b0,         // gpu3d_gxclip1 CLXY: a clipped vertex's X, Y and W rounded as the DS's (needs CLU1)
+    parameter bit CLRF = 1'b0,         // gpu3d_gxclip1 CLRF: a clipped vertex's red from (c << 12) | 0FFh, as the DS's (needs CLU1)
+    parameter bit CLTU = 1'b0,         // gpu3d_gxclip1 CLTU: a clipped vertex's texture coordinates rounded up, as the DS's (needs CLU1)
+    parameter bit VTXZ = 1'b0,         // gpu3d_gxfin VTXZ: the DS's vertex depth (needs LFU)
     parameter bit TSP2 = 1'b0,         // timing only: the freed groups from a register, the lighting unit's normal without its start, the finish unit's first rows' select a clock early
     // SPLIT (PAR 3 with PU, C1, C2, LUNIT; engine31 step 2, docs/plan-next.md §27): a hardwired vertex front beside the
     // microcode. The front pops COLOR, TEXCOORD (modes 0, 1), NORMAL (the lighting unit), the vertex commands of separate
@@ -225,13 +262,21 @@ module gpu3d_gxeng #(
     input  logic [23:0]  zerodot,
     input  logic         zdw,           // LFU: DISP_1DOT_DEPTH is written
     input  logic         swap_go,       // VBlank with a flush pending
+    input  logic         fill,          // FILL: Fill Screen is on
+    input  logic         fill_s,        // F230S: its picture is stretched
     output logic         swap_ack,
+    output logic         l_f230,        // F230: the swapped list's polygons have lines 0 to 229 (from swap_ack on)
     // polygon outcomes to the timing model
     output logic         oc_valid,
     output logic         oc_rej,
     output logic         oc_quad,
+    output logic         oc_clp,        // (gpu3d_gxfront PTM: the clip worked on it, and the corners it left)
+    output logic [2:0]   oc_ln,
     // GXSTAT, RAM counts, DISP3DCNT overflow
     output logic         boxres,
+    output logic         box_out,        // CM2: a BOX_TEST's box is outside one plane
+    output logic         box_end,        // BOXT: a BOX_TEST is done; its cycles
+    output logic [10:0]  box_cyc,
     output logic         test_done,     // a test command's results are in
     output logic [11:0]  npoly,
     output logic [12:0]  nvert,
@@ -244,7 +289,9 @@ module gpu3d_gxeng #(
     output logic         mrd_ack,
     output logic [31:0]  mrd_data,      // R: the result in the clock mrd_cap is high (gpu3d_geom captures it)
     output logic         mrd_cap,
-    input  logic [2:0]   tst_ra,        // GX_PAR TEST: the POS_TEST / VEC_TEST result word (POSTEST + tst_ra) to read
+    output logic         mrs_ok,        // MRS
+    output logic         mrs_dirty,
+    input  logic [5:0]   tst_ra,        // GX_PAR TEST: the POS_TEST / VEC_TEST result word (POSTEST + tst_ra) to read
     output logic [31:0]  tst_q,         //   as written (combinational: an MLAB)
     // polygon records: header beat then vertex beats (gpu3d_raster ps_* format)
     output logic         po_valid,
@@ -351,6 +398,12 @@ module gpu3d_gxeng #(
     localparam bit M3X = M32 && TVI && FDX;
     localparam int DXW_UP3MX = 20;      // (its image, TG3's groups)
     localparam int DXW_UP3MY = 20;      // (NALU's image: narrow.py)
+    localparam int DXW_UP3MZ2 = 20;     // (CM2's: narrow.py -dsa -cm2)
+    localparam int DXW_UP3MZ3 = 20;     // (PSW's: narrow.py -dsa -cm2 -psw)
+    localparam int DXW_UP3MZ4 = 20;     // (CM3's: narrow.py -dsa -cm2 -psw -cm3)
+    localparam int DXW_UP3MZ5 = 20;     // (FILL's: narrow.py -dsa -cm2 -psw -cm3 -fill)
+    localparam int DXW_UP3MZ7 = 20;     // (F230's: -f230 as well)
+    localparam int DXW_UP3MZ6 = 20;     // (BOXT's: narrow.py -dsa -cm2 -psw -cm3 -fill -boxt)
     localparam int DXW_UP3MZ = 20;      // (DSA's: narrow.py -dsa)
     localparam bit M32_BAD = M32 && !M3X;
 `ifdef ALTERA_RESERVED_QIS
@@ -421,7 +474,43 @@ module gpu3d_gxeng #(
                                                   .b_q(ub_q), .b_p(ub_p), .t_idx(imi_n), .t_imm(t_imm),
                                                   .h(e_data[37:32]), .h_dx(dx_h), .k_reset, .k_dparam, .k_subv, .k_sv1, .k_subp(), .k_subpc(), .k_subpr());
         end else if (TVI) begin : g_p3mt
-            if (DSX) begin : g_z
+            if (DSX && CM2 && PSW && CM3 && FILL && BOXT && F230) begin : g_z7
+            gpu3d_gxrom_up3mz7d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX && CM2 && PSW && CM3 && FILL && BOXT) begin : g_z6
+            gpu3d_gxrom_up3mz6d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX && CM2 && PSW && CM3 && FILL) begin : g_z5
+            gpu3d_gxrom_up3mz5d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX && CM2 && PSW && CM3) begin : g_z4
+            gpu3d_gxrom_up3mz4d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX && CM2 && PSW) begin : g_z3
+            gpu3d_gxrom_up3mz3d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX && CM2) begin : g_z2
+            gpu3d_gxrom_up3mz2d #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
+                                                    .b_q(nw_q), .b_p(nw_p),
+                                                    .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
+                                                    .k_subpr(k_subpr), .k_subpc(k_subpc));
+            assign ub_q = n2b(nw_q); assign ub_p = n2b(nw_p); assign t_imm = '0;
+            end else if (DSX) begin : g_z
             gpu3d_gxrom_up3mzd #(.B2(SMALL)) u_rom (.clk(clk), .s_addr(upc_n[9:0]), .s_dx(dx_s), .dx(dx_n), .dre, .a_q(ua), .a_tdx(dx_t),
                                                     .b_q(nw_q), .b_p(nw_p),
                                                     .h(h_in), .h_dx(dx_h), .k_reset(k_reset), .k_dparam(k_dparam),
@@ -767,6 +856,7 @@ module gpu3d_gxeng #(
     logic [31:0] x_c0, x_c1, x_c2, x_t0, x_t1, x_vl;   // FF: at_q's and vx_q's sources for xo's folded selects (od.xt, od.xv)
     logic [15:0] at_v [3];             // FF: CurVertex's latch (x, y, z)
     logic [2:0]  v_row;                // FF: the vector MAC's row of the instruction in O
+    logic        vt_c;                 // CM3: the chain under way is the vector matrix's
     logic [1:0]  ds_k;                 // DSA: the factor a chain takes this clock (0..3)
     logic        fl_nrm, fl_lv, fl_mat; // LFP: the front pops a NORMAL, a LIGHT_VECTOR, a material
     logic        f_hs1;                // C0R: f_hs is due in the next clock
@@ -778,6 +868,7 @@ module gpu3d_gxeng #(
     logic        fpop;                  // the front pops the head entry
     logic        fp_tx1, fp_vs;         // ... a mode 1 TEXCOORD, a vertex's last word (the same pop, by a shorter way)
     logic        sp_mf;                 // MFIRST: the microcode takes the head (or the CLIPUPD request) before the tokens
+    logic        sp_mbz;                // the microcode runs a command it popped
     logic        sp_fpm;                // MPC: the front collects a matrix command's parameter
     logic        sp_creq;               // the front asks for CLIPUPD (a vertex at the head, the clip matrix dirty)
     logic        sp_bar;                // the head stops the front, which is drained, and no token waits: the microcode pops it
@@ -860,6 +951,7 @@ module gpu3d_gxeng #(
     logic [15:0] tx_t1;                // lane 1's bits 12..27 (lane 0's are acc's)
     logic [11:0] mpfit, mvfit;          // VMM: the position and the vector matrix's rows 0-2, each word within 16 bits
     logic        s_aff, s_m12;          // VMM: the parameter matrix: a 4x4 with column 3 (0, 0, 0, 0x1000); a 4x3 or 3x3
+    logic        vc_old;                // CM3: a pair write went past the copy of the vector matrix since its last whole writing
     logic        s_seq;                 // VMM: the lanes hold every parameter so far (else the scalar products, from the register file)
     logic [15:0] pfit;                 // MS: each projection word within 16 bits (sign-extended), from its register-file writes
     logic [3:0]  phfit;                // MS: the translation row's words (12-15) as hi << 16 + lo, both within 16 bits
@@ -938,7 +1030,88 @@ module gpu3d_gxeng #(
 `endif
     // NALU: the matrix read's selector by bits (5: past the matrices), no 1-dot test in force, and a list full: 2,048 polygons, or more than
     // 6,144 vertices with this polygon's (at most ten)
-    logic pu_ocmz, fu_zdr, n_zdc, n_pvf, n_simp;
+    logic pu_ocx;                       // CM3: rejected by a plane, and the list crosses another
+    logic pu_ocm2, pu_ocmz, fu_zdr, n_zdc, n_pvf, n_simp;
+    // FILL: the option as the last swap found it (a swap's handler runs with the front stopped, so the clip matrix is remade like behind a matrix
+    // command, and a list is of one kind), and which of the projection's elements 3, 7 and 11 are not 0, from the words written
+    logic       fl_q;
+    logic [2:0] fl_nz;
+    logic       fl_b, fl_bs, fl_bn;     // F230: a list's lines are of one rule, fl_go at its BEGIN. A matrix command goes before the waiting tokens (MFIRST), so a
+                                        // token's CATTR would find the next list's: a BEGIN that changes the rule stops the front, the microcode's own (VNIP) takes it
+    logic       fl_s;                   // F230S: fill_s as the last swap found it
+`ifdef GXENG_F230SL_MUT
+    wire        fl_x = 1'b0;            // (mutant: a stretched picture's lists with the 230 lines)
+`else
+    wire        fl_x = fl_s;
+`endif
+    logic       fl_t, fl_u;             // F230R: this CLIPUPD is a test's or a read's; the clip matrix is up to date for those, without the 192/230
+    wire        fl_rd = F230R && a_xarg[0] && !(a_xarg[1] && sp_creq);
+    logic       fl_vf, fl_vn;           // F230: the viewport is 192 lines from line 0 on; a VIEWPORT changes that
+    generate if (FILL) begin : g_fill
+        always_ff @(posedge clk)
+            if (rst) begin fl_q <= 1'b0; fl_nz <= 3'd0; end
+            else begin
+                if (out_m == O_SWAP) fl_q <= fill;
+                if (we_m && wa_m[10:4] == 7'd0 && wa_m[1:0] == 2'd3 && wa_m[3:2] != 2'd3)          // (the microcode alone writes it: checked)
+`ifdef GXENG_FILLP_MUT
+                    fl_nz[wa_m[3:2]] <= R[15:0] != 16'd0;                    // (mutant: the low half alone, a multiple of 16.0 is none)
+`else
+                    fl_nz[wa_m[3:2]] <= R != 32'd0;
+`endif
+            end
+`ifndef SYNTHESIS
+        initial if (!(CM3 && DSX)) $error("gpu3d_gxeng FILL: needs CM3 and DSA");
+        always_ff @(posedge clk) if (!rst && rf_we && !we_m && rf_wa[10:4] == 7'd0) $error("gpu3d_gxeng FILL: word %03x of the projection written by a unit", rf_wa);
+`endif
+    end else begin assign fl_q = 1'b0; assign fl_nz = 3'd0; end endgenerate
+`ifdef GXENG_F230V_MUT
+    wire  fl_go = FILL && fl_q && fl_nz != 3'd0;                                 // (mutant: whatever the viewport)
+`else
+    wire  fl_go = FILL && fl_q && fl_nz != 3'd0 && (!F230 || fl_vf);
+`endif
+    generate if (F230) begin : g_f230
+        wire vw = we_m && wa_m == FU_A_VP, vf = R[15:8] == 8'd0 && R[31:24] == 8'd191;
+        always_ff @(posedge clk) if (rst) fl_vf <= 1'b0; else if (vw) fl_vf <= vf;
+`ifdef GXENG_F230D_MUT
+        assign fl_vn = 1'b0;                                                     // (mutant: the matrix made before the viewport changed stays)
+`else
+        assign fl_vn = vw && vf != fl_vf;
+`endif
+        always_ff @(posedge clk) if (rst) l_f230 <= 1'b0; else if (out_m == O_SWAP) l_f230 <= fl_q && !fl_s;
+`ifdef GXENG_F230SQ_MUT
+        assign fl_s = F230S && fill_s;                                           // (mutant: in the middle of a picture's lists)
+`else
+        always_ff @(posedge clk) if (rst || !F230S) fl_s <= 1'b0; else if (out_m == O_SWAP) fl_s <= fill_s;
+`endif
+        logic [2:0] mb;                                                          // (a write lands and is compared up to three clocks after its command's end)
+        always_ff @(posedge clk) begin
+            mb <= rst ? 3'd7 : {mb[1:0], sp_mbz};
+            if (rst) fl_b <= 1'b0; else if (we_m && wa_m == PU_A_VNIP) fl_b <= fl_go;
+            fl_bn <= fl_go != fl_b;
+        end
+        assign fl_bs = !(|mb);
+`ifndef SYNTHESIS
+        initial if (!(FILL && BOXT && CM2 && PSW && NX)) $error("gpu3d_gxeng F230: needs FILL, BOXT, CM2, PSW and NALU");
+`endif
+        if (F230R) begin : g_rd
+            always_ff @(posedge clk)
+                if (rst) begin fl_t <= 1'b0; fl_u <= 1'b0; end
+                else begin
+                    if ((a_nx == NX_JC || a_nx == NX_JNC) && a_cond == C_DIRTY) fl_t <= fl_rd && fl_go;
+`ifdef GXENG_F230RK_MUT
+                    if (a_xop == X_DIRTY && !(LUNIT && a_xarg[1]) && !a_xarg[0]) fl_u <= fl_t && !a_xarg[2];            // (mutant: kept over a matrix command)
+`else
+                    if (a_xop == X_DIRTY && !(LUNIT && a_xarg[1])) fl_u <= fl_t && a_xarg[2:0] == 3'd0;
+`endif
+                    if (fl_new || fl_vn) fl_u <= 1'b0;
+                end
+        end else begin assign fl_t = 1'b0; assign fl_u = 1'b0; end
+    end else begin assign fl_vf = 1'b0; assign fl_vn = 1'b0; assign l_f230 = 1'b0; assign fl_s = 1'b0; assign fl_t = 1'b0; assign fl_u = 1'b0; assign fl_b = 1'b0; assign fl_bs = 1'b1; assign fl_bn = 1'b0; end endgenerate
+`ifdef GXENG_FILLD_MUT
+    wire  fl_new = 1'b0;                                                         // (mutant: a matrix made before the option changed stays)
+`else
+    wire  fl_new = FILL && out_m == O_SWAP && fill != fl_q;
+`endif
     wire  n_sel = a_xarg[4] ? (a_xarg[2] ? |mrd_sel[10:5] : mrd_sel[4]) : mrd_sel[{1'b0, a_xarg[3:2]}];
     always_ff @(posedge clk) n_zdc <= &zerodot;
     always_comb begin
@@ -961,9 +1134,14 @@ module gpu3d_gxeng #(
             // is 0 while executed entries still wait in the gather or SDRAM ring or were written < 2 clocks ago
             C_MREQ:     cond = mrd_req && !mrd_ack && !e_more && !(SP && (!sp_drained || q_ne)) || sp_creq;   // (SPLIT: all executed)
             // (sp_creq: the front's head is a vertex and the clip matrix is dirty: NOENT's service runs CLIPUPD alone)
-            C_SWAPGO:   cond = swap_go && !(VFU && FU_BG && fu_bgb);   // (FU_BG: the last records out first)
+            // (FU_BG: the last records out first. PSW, xarg 1: the sort may write the store's order table)
+            C_SWAPGO:   cond = (PSW && a_xarg[0] ? !s_draw : swap_go) && !(VFU && FU_BG && fu_bgb);
             C_SORTBUSY: cond = NX ? fu_zdr : M3X || sort_busy;             // NC_ZDR
-            C_DIRTY:    cond = dirty;
+`ifdef GXENG_F230RU_MUT
+            C_DIRTY:    cond = fl_rd && fl_go ? dirty && !fl_u : dirty;                                      // (mutant: a scaled matrix is up to date for a read)
+`else
+            C_DIRTY:    cond = fl_rd && fl_go ? !fl_u : dirty;
+`endif
 `ifndef GXENG_DSR_MUT
             C_DSR:      cond = NX ? n_pvf : CUX ? cu_mm[a_xarg[0]] : RLEG && (a_xarg[1] ? DS_CLIPRED : a_xarg[0] ? DS_FARREJ : DS_STRIPCLIP);   // (CUX: the matrix mode's bit)   // the DS rule named by the bit argument
 `else
@@ -971,9 +1149,9 @@ module gpu3d_gxeng #(
 `endif
             C_LBUSY:    cond = NX ? n_simp : M3X || lu_busy;                // NC_SIMP
             C_SDRAW:    cond = s_draw;
-            C_PSTEP:    cond = M3X || PU && pu_done;
+            C_PSTEP:    cond = CM3 ? vc_old : M3X || PU && pu_done;        // (CM3: the vector matrix's copy is out of date)
             C_PTRIV:    cond = PU && pu_triv;
-            C_TEX3:     cond = M3X || at_m == 2'd3;
+            C_TEX3:     cond = FILL ? fl_go && !fl_t : M3X || at_m == 2'd3;         // NC_FILL
             C_VBUSY, C_VARM: cond = M3X || vf_busy;
             C_FRUN:     cond = VFU && fu_cond;
 `ifdef GXENG_M32_SEQ_MUT
@@ -1171,7 +1349,12 @@ module gpu3d_gxeng #(
 `endif
 `endif
 `endif
-    wire ff_hw  = ff_col || ff_tex || ff_vtx;
+`ifdef GXENG_CM3P_MUT
+    wire ff_pos = CM3 && popu && e_hidx == PX_HPOS;                                // (mutant: POS_TEST's first word taken as its last)
+`else
+    wire ff_pos = CM3 && popu && e_hidx == PX_HPOS && mp_lv;                       // CM3: POS_TEST's last word, a vertex as VTX_16's for the latch alone
+`endif
+    wire ff_hw  = ff_col || ff_tex || ff_vtx || ff_pos;
     // PU: a vertex command goes straight to the transform (SV1) with X1 set to its slot group, unless it must
     // wait for the lighting unit or the clip matrix, or a TEXM write is in flight (the transform tests TEXM's
     // latch): then to SUBV
@@ -1308,9 +1491,15 @@ module gpu3d_gxeng #(
                 endcase
                 X_LCI:   lc <= a_xarg[5:0];
                 X_LCR:   if (RLEG) lc <= R[5:0];
-                X_DIRTY: if (!(LUNIT && a_xarg[1])) dirty <= a_xarg[0];   // LUNIT: xarg 2 opens lu_win (below)
+`ifdef GXENG_F230RD_MUT
+                X_DIRTY: if (!(LUNIT && a_xarg[1])) dirty <= a_xarg[0] || FILL && a_xarg[2] && fl_go;    // (mutant: a vertex takes the read's matrix)
+`else
+                X_DIRTY: if (!(LUNIT && a_xarg[1])) dirty <= a_xarg[0] || FILL && a_xarg[2] && fl_go || fl_t && !a_xarg[2];
+`endif
+                                                                                       // LUNIT: xarg 2 opens lu_win (below); FILL: 4
                 default: ;
             endcase
+            if (fl_new || fl_vn && fl_q) dirty <= 1'b1;       // (F230 off: the viewport doesn't matter to the matrix)
             // PU: the dispatcher's vertex sets X1 to its slot group; a completed polygon sets X1..X3 to its
             // slots 0..2 (after the step instruction's own X1 use)
             // (M32: no word of its image reads them before a SETX of its own: tools/gxasm/ucode.py checks)
@@ -1328,9 +1517,29 @@ module gpu3d_gxeng #(
 `else
     wire   idle_w = NALU && a_nx == NX_JC && a_cond == C_MREQ && !e_more;
 `endif
-    assign idle = (a_nx == NX_DISP && !e_more || idle_w || a_nx == NX_JNC && a_cond == C_SWAPGO && !swap_go) &&
+    assign idle = (a_nx == NX_DISP && !e_more || idle_w || a_nx == NX_JNC && a_cond == C_SWAPGO && !swap_go && !(PSW && a_xarg[0] && !s_draw)) &&
                   ssp == 3'd0 && !we_o && !we_m && out_m == O_NONE && !lu_busy && !vf_busy && !(VFU && FU_BG && fu_bgb) &&
                   !(SP && (!sp_drained || q_ne));
+    // MRS: a read waits until every entry is executed and the microcode's writes are done. Not for the front's vertices, tokens and polygons still under way,
+    // as the microcode's own read (C_MREQ) and idle do: they read the matrices and never write them (checked at the copy), and the DS's read doesn't wait
+    // for them either (R397: the new matrix once its command is done, whatever is queued behind it). Beside a long strip that was 135 clocks a read
+`ifdef GXENG_MRSQ_MUT
+    wire   mrs_e = 1'b0;                                                    // (mutant: an entry the front has released and nobody has executed is passed over)
+`else
+    wire   mrs_e = e_more;
+`endif
+    wire   mrs_i = (a_nx == NX_DISP || NALU && a_nx == NX_JC && a_cond == C_MREQ || a_nx == NX_JNC && a_cond == C_SWAPGO && !swap_go && !(PSW && a_xarg[0] && !s_draw)) &&
+                   !mrs_e && ssp == 3'd0 && !we_o && !we_m && out_m == O_NONE;
+`ifdef GXENG_MRSD_MUT
+    always_ff @(posedge clk) mrs_ok <= MRS && !rst && mrs_i;                // (mutant: a clip matrix not brought up to date is read)
+`else
+    always_ff @(posedge clk) mrs_ok <= MRS && !rst && mrs_i && !mrs_dirty;
+`endif
+`ifdef GXENG_F230RM_MUT
+    assign mrs_dirty = dirty;                                // (mutant: the copy's 192/230 read back)
+`else
+    assign mrs_dirty = F230R && fl_go ? !fl_u : dirty;       // (F230R: the copy holds the DS's clip matrix after a read's CLIPUPD alone)
+`endif
 
     // ------------------------------------------------------------------
     // register file
@@ -1396,7 +1605,7 @@ module gpu3d_gxeng #(
     // EPV: the finish unit's words on the second write when the first is taken and the second is idle, unless the first
     // carries a write the units watching the second must see repeated there (the lighting unit's snooped words, the
     // microcode's position words) or a beat word (the unit's beat store takes one write a clock)
-    wire         w2_keep = we_m && (wa_m[10:4] == LU_A_VEC[10:4] || wa_m == LU_A_CATTR || wa_m == LU_A_USETAB ||
+    wire         w2_keep = we_m && (wa_m[10:4] == LU_A_VEC[10:4] || MRS && wa_m[10:4] == 7'h04 || wa_m == LU_A_CATTR || wa_m == LU_A_USETAB ||
                            (wa_m >= LU_A_MEMI && wa_m < LU_A_MEMI + 11'd3) || wa_m[10:6] == LU_A_LIGHT[10:6] ||
                            wa_m[10:7] == LU_A_SHIN[10:7] || out_m == O_VPOS ||
                            wa_m[10:9] == 2'b01 && (wa_m[3:0] == 4'd7 || wa_m[3:0] >= 4'd10));
@@ -1420,6 +1629,8 @@ module gpu3d_gxeng #(
     // the writes before it). Readers of these words read the latches (XS = ATR; ucode.py ATR_ADDR)
     generate if (FF) begin : g_ff
         logic [4:0]  at_c [3];
+        logic [3:0]  at_f;              // LFR: red's four bits below, a NORMAL's (0 from COLOR and DIF_AMB)
+        wire  [11:0] at_l = {LFR ? at_f : 4'hF, 8'hFF};
         logic [15:0] at_t [2];
         // the command in O and M: 0 COLOR, 1 TEXCOORD, 2..7 VTX_16, 10, XY, XZ, YZ, DIFF; its parameter is P
         // in O (P holds the popped entry until the next pop), and the latch write is decoded in M
@@ -1427,7 +1638,7 @@ module gpu3d_gxeng #(
         logic [2:0]  ffk_o, ffk_m;
         logic [31:0] vp0;               // ExecParams[0] (VTX_16), whatever entry filled it; [1] is the entry whose pop starts
                                         // the command, still in the command's parameter (ffd_v), so it needs no register of its own
-        wire  [2:0]  ffk_n = ff_col ? 3'd0 : ff_tex ? 3'd1 : e_hidx == FF_HV16 ? 3'd2 : e_hidx == FF_HV10 ? 3'd3 :
+        wire  [2:0]  ffk_n = ff_col ? 3'd0 : ff_tex ? 3'd1 : e_hidx == FF_HV16 || CM3 && e_hidx == PX_HPOS ? 3'd2 : e_hidx == FF_HV10 ? 3'd3 :
                              e_hidx == FF_HVXY ? 3'd4 : e_hidx == FF_HVXZ ? 3'd5 : e_hidx == FF_HVYZ ? 3'd6 : 3'd7;
         assign fft_m = ffk_m == 3'd1;
         assign fft_o = ffw_o && ffk_o == 3'd1;
@@ -1491,6 +1702,7 @@ module gpu3d_gxeng #(
             if (rf_we) begin
                 for (int k = 0; k < 3; k++) if (!TSP && rf_wa == FF_A_CURV + 11'(k)) at_v[k] <= rf_wd[15:0];
                 for (int k = 0; k < 3; k++) if (rf_wa == FF_A_CURCOL + 11'(k)) at_c[k] <= rf_wd[16:12];
+                if (rf_wa == FF_A_CURCOL) at_f <= 4'd0;
                 for (int k = 0; k < 2; k++) begin
                     if (!TVX && rf_wa == FF_A_TEXC + 11'(k)) at_t[k] <= rf_wd[15:0];   // (TG3: only the reset's, below)
                 end
@@ -1511,6 +1723,7 @@ module gpu3d_gxeng #(
 `ifndef GXENG_LU2_LATCH_MUT
             // LU2: the lighting unit's CURCOL words on the second write (mutant: the latch misses them)
             if (lu_w2) for (int k = 0; k < 3; k++) if (lu_cwa == FF_A_CURCOL + 11'(k)) at_c[k] <= lu_cwd[16:12];
+            if (lu_w2 && lu_cwa == FF_A_CURCOL) at_f <= lu_cwd[11:8];
 `endif
             // SPLIT: TEXIMAGE_PARAM's texture mode as the front pops it (the microcode's TEXPARAM runs later, from a token)
             if (SP && rst) at_m <= 2'd0;
@@ -1530,15 +1743,18 @@ module gpu3d_gxeng #(
                 at_t[0] <= ffd_m[15:0]; at_t[1] <= ffd_m[31:16];
             end else if (ffw_m && !ffv_m) begin
                 at_c[0] <= ffd_m[4:0]; at_c[1] <= ffd_m[9:5]; at_c[2] <= ffd_m[14:10];
+`ifndef GXENG_LFR_MUT
+                at_f <= 4'd0;                                                          // (mutant: a COLOR keeps the last NORMAL's)
+`endif
             end
             if (TVX && rst) begin at_t[0] <= '0; at_t[1] <= '0; end
         end
         // xsh: 0-2 CURCOL, 3-4 TEXC (ucode.py ATR_ADDR); RawTexCoords lives in the vector MAC's lanes (row 7);
         // PU: 7 the polygon unit's register named by the immediate (asm.py PU_XSH)
-        assign x_c0 = {15'd0, at_c[0], 12'hFFF}, x_c1 = {15'd0, at_c[1], 12'hFFF}, x_c2 = {15'd0, at_c[2], 12'hFFF};
+        assign x_c0 = {15'd0, at_c[0], at_l}, x_c1 = {15'd0, at_c[1], 12'hFFF}, x_c2 = {15'd0, at_c[2], 12'hFFF};
         assign x_t0 = {{16{at_t[0][15]}}, at_t[0]}, x_t1 = {{16{at_t[1][15]}}, at_t[1]};
         always_comb case (b_xsh)
-            3'd0:    at_q = {15'd0, at_c[0], 12'hFFF};
+            3'd0:    at_q = {15'd0, at_c[0], at_l};
             3'd1:    at_q = {15'd0, at_c[1], 12'hFFF};
             3'd2:    at_q = {15'd0, at_c[2], 12'hFFF};
             3'd3:    at_q = {{16{at_t[0][15]}}, at_t[0]};
@@ -1668,7 +1884,7 @@ module gpu3d_gxeng #(
     generate if (LPX) begin : g_lu
         gpu3d_gxlight3 #(.A_VEC(LU_A_VEC), .A_CATTR(LU_A_CATTR), .A_USETAB(LU_A_USETAB), .A_MEMI(LU_A_MEMI),
                          .A_CURCOL(LU_A_CURCOL), .A_LIGHT(LU_A_LIGHT), .A_SHIN(LU_A_SHIN), .LDIR(LU_LDIR),
-                         .LRECIP(LU_LRECIP), .LDL(LU_LDL), .LSL(LU_LSL), .LAL(LU_LAL), .LMF(BEGX), .LST(LSX), .LVO(LVO), .LTM(LTM)) u_light (
+                         .LRECIP(LU_LRECIP), .LDL(LU_LDL), .LSL(LU_LSL), .LAL(LU_LAL), .LMF(BEGX), .LST(LSX), .LVO(LVO), .LTM(LTM), .SHW(CM2), .LFR(LFR)) u_light (
             .clk, .clk_2x, .rst, .lm_we, .lm_d, .we(we_m), .wa(rf_wa2), .wd(rf_wd2), .start(lu_start || lu_slv), .nrm(e_data[29:0]), .hold(lu_hold),
             .start_lv(lu_slv), .st_we(ls_pop), .st_k(2'(e_hidx - LS_HDIF)), .st_d(e_data[31:0]), .lvb(lu_lvb),
             .dv_ok(!dv_v), .dv_we, .dv_a(dv_an), .dv_d(dv_dn), .rdy(lu_rdy), .land(lu_land), .busy(lu_busy), .fin(lu_fin), .nr(lu_nr), .cw(lu_cw), .cwa(lu_cwa), .cwd(lu_cwd));
@@ -1718,8 +1934,9 @@ module gpu3d_gxeng #(
         always_ff @(posedge clk) pst <= rst ? 2'd0 : {pst[0], pu_step};
         gpu3d_gxfin #(.A_LA(FU_A_LA), .A_LN(FU_A_LN), .A_CS(FU_A_CSP), .A_FATTR(FU_A_FATTR), .A_VP(FU_A_VP), .A_TEXPAL(FU_A_TEXPAL),
                       .A_FACING(FU_A_FACING), .A_CATTR(LU_A_CATTR), .A_TEXP(FU_A_TEXP), .A_TRT(FU_A_TRT), .A_TRA(FU_A_TRA), .A_KEY(FU_A_T), .A_VNIP(PU_A_VNIP),
-                      .FDIV(FDX), .TSP(TSP), .DV0(CLX), .TRAC(NX), .FACI(NX), .HLD2(NX || LHLD)) u_fu (
-            .clk, .rst, .zdl(zerodot[23:9]), .zdw, .we(rf_we), .wa(rf_wa), .wd(rf_wd), .we_u(we_m), .wa_u(wa_m), .f_u2, .we_m(we_m || cl_cw), .wa2(rf_wa2), .wd2(rf_wd2),
+                      .FDIV(FDX), .TSP(TSP), .VTXZ(VTXZ), .LFR(LFR), .DV0(CLX), .TRAC(NX), .FACI(NX), .TRTT(TX1), .VPR(CM2), .BGF(PSW), .HLD2(NX || LHLD), .F230(F230)) u_fu (
+            .f_on(fl_q && !fl_x), .f_go(fl_b && !fl_x),
+            .clk, .rst, .zdl(zerodot[23:9]), .zdw, .we(rf_we), .wa(rf_wa), .wd(rf_wd), .we_u(we_m), .wa_u(wa_m), .wd_u(R), .f_u2, .we_m(we_m || cl_cw), .wa2(rf_wa2), .wd2(rf_wd2),
             .ev(fu_ev || pst[1]), .disp(a_nx == NX_DISP), .hold(fu_hold),
             .run(fu_run && !fu_kill), .xarg(a_xarg[0]), .kill(fu_kill), .can(!we_o && !we_m), .fac_i(cu_jfac),
             .cond(fu_cond), .busy(fu_busy), .bgb(fu_bgb), .hcap(fu_hcap), .rd(fu_rd), .ra(fu_ra), .qa,
@@ -1847,7 +2064,11 @@ module gpu3d_gxeng #(
             if (v_in) begin cu_jrej <= rej; cu_jfac <= fac; end
         end
         if (CUL1) begin : g_one
-            gpu3d_gxcull1 u_cu (.clk, .rst, .we(f_w && f_vp), .wa({f_wa[6:4], f_wa[1:0]}), .wd(f_wd),
+`ifdef GXENG_CU13
+            gpu3d_gxcull #(.G_P(4'd0)) u_cu (.clk, .rst, .we1(1'b0), .wa1('0), .wd1('0), .we2(f_w && f_vp), .wa2({4'b0100, f_wa[6:4], 2'b00, f_wa[1:0]}), .wd2(f_wd),   // (simulation: a polygon every 13 clocks)
+`else
+            gpu3d_gxcull1 #(.FAST(CUF)) u_cu (.clk, .rst, .we(f_w && f_vp), .wa({f_wa[6:4], f_wa[1:0]}), .wd(f_wd),
+`endif
                 .push(cu_push), .pg(cu_pg), .pa(ca67), .land(cu_land), .dead(owe != 3'd0 || out && jend), .take(v_in || cu_vv && owe != 3'd0), .vv(cu_vv), .rej, .fac);
 `ifndef ALTERA_RESERVED_QIS
             // synthesis translate_off
@@ -1868,11 +2089,16 @@ module gpu3d_gxeng #(
     // CLU: the clip unit. The microcode waits at jc CLW while it runs, so the read ports, the scalar MAC (the accumulator
     // loads a product three clocks after its operands) and the divider are its own; it writes on the first write port in
     // clocks the front (cl_cwn) and the finish unit's early runs leave
+`ifndef SYNTHESIS
+    initial if (BOXT && !(FILL && CLU1)) $error("gpu3d_gxeng: BOXT needs FILL and CLU1");
+    initial if (LFR && !(LPX && LFX && CLRF)) $error("gpu3d_gxeng: LFR needs LPIPE, LFU and CLRF");
+    initial if ((CLTU || CLRF || CLXY) && !(CLX && CLU1)) $error("gpu3d_gxeng: CLTU, CLRF and CLXY need CLU and CLU1");
+`endif
     generate if (CLX) begin : g_clu
         wire cl_run = a_nx == NX_JC && a_cond == C_CLW && !a_xarg[0] && !a_xarg[2];
         if (CLU1) begin : g_one
             gpu3d_gxclip1 #(.A_LA(FU_A_LA), .A_LN(FU_A_LN), .A_POOL(PU_A_POOL), .A_OCM(CL_A_OCM), .A_CATTR(LU_A_CATTR), .G_P(FU_G_P), .G_C(VF_G_C),
-                           .G_T(VF_G_T), .CLIPRED(DS_CLIPRED), .CWN(CWN), .CWR(CWR)) u_cl (
+                           .G_T(VF_G_T), .CLIPRED(DS_CLIPRED), .CWN(CWN), .CWR(CWR), .CLTU(CLTU), .CLRF(CLRF), .CLXY(CLXY), .BOXT(BOXT), .LFR(LFR)) u_cl (
                 .clk, .rst, .we(rf_we), .wa(rf_wa), .wd(rf_wd), .l_la(fu_lla), .l_ln(fu_lln), .l_cs(fu_lcs), .run(cl_run), .box(a_xarg[1]),
                 .can(!we_o && !we_m && !cl_cw), .fin(cl_fin), .none(cl_none), .ovf(cl_ovf), .rd(cl_rd), .ra(cl_ra), .rb(cl_rb), .qa, .qb,
                 .cw(cl_cw), .cw_n(cl_cwn), .cwa(cl_cwa), .cwd(cl_cwd), .mo(cl_mo), .mao(cl_ma), .mbo(cl_mb), .acc(acc),   // (acc is signed here: Quartus takes no implicit connection)
@@ -2145,14 +2371,14 @@ module gpu3d_gxeng #(
         // a unit reads, or a vertex's outcodes while they are made
         localparam logic [31:0] N_CS = 32'd1 << NC_R0 | 32'd1 << NC_R12 | 32'd1 << NC_R13 | 32'd1 << NC_R16 | 32'd1 << NC_SEL | 32'd1 << NC_MB0 | 32'd1 << NC_MB1 |
                                        32'd1 << NC_SEND | 32'd1 << NC_OCMZ | 32'd1 << NC_ZDC | 32'd1 << NC_ZDR | 32'd1 << NC_PVF | 32'd1 << NC_SIMP | 32'd1 << C_MREQ | 32'd1 << C_SWAPGO |
-                                       32'd1 << C_DIRTY | 32'd1 << C_SDRAW | 32'd1 << C_PTRIV | 32'd1 << C_FRUN | 32'd1 << C_MFIT | 32'd1 << C_DSC | 32'd1 << C_CLW;
+                                       32'd1 << C_DIRTY | 32'd1 << C_SDRAW | 32'd1 << C_PTRIV | 32'd1 << C_FRUN | 32'd1 << C_MFIT | 32'd1 << C_DSC | 32'd1 << C_CLW | 32'(CM3) << C_PSTEP | 32'(FILL) << NC_FILL;
         always_ff @(posedge clk) if (!rst) begin
             if ((a_nx == NX_JC || a_nx == NX_JNC) && !N_CS[a_cond]) $error("gpu3d_gxeng NALU: condition %0d (upc %03x)", a_cond, upc);
             if (a_xop == X_ADDX || a_xop == X_MOVX || a_xop == X_LCR || (a_xop == X_SETX || a_xop == X_SETXI) && (a_xarg[1:0] == 2'd0 || a_xarg[1:0] == 2'd3))
                 $error("gpu3d_gxeng NALU: index operation %0d, %02x (upc %03x)", a_xop, a_xarg, upc);
             if (a_xop == X_SETXI && u_rd) $error("gpu3d_gxeng NALU: an index address beside a unit's read (upc %03x)", upc);
             if (n_xl == 2'd0 && n_ps == 4'(NPS_VW) && vst != 4'd0 && vst != 4'd7) $error("gpu3d_gxeng NALU: a vertex's outcodes read at step %0d (upc %03x)", vst, upc);
-            if (b_acc == 3'(ACC_SUB) || b_mb != 2'(MB_QB) && b_acc != 3'(ACC_VLD) && b_acc != 3'(ACC_VADD)) $error("gpu3d_gxeng NALU: lane step %0d, factor %0d (upc %03x)", b_acc, b_mb, upc);
+            if (b_acc == 3'(ACC_SUB) && !CM3 || b_mb != 2'(MB_QB) && b_acc != 3'(ACC_VLD) && b_acc != 3'(ACC_VADD) && b_acc != 3'(ACC_SUB)) $error("gpu3d_gxeng NALU: lane step %0d, factor %0d (upc %03x)", b_acc, b_mb, upc);
         end
         // synthesis translate_on
 `endif
@@ -2382,11 +2608,76 @@ module gpu3d_gxeng #(
         // synthesis translate_on
 `endif
 `ifdef GXENG_A3_MUT
-        gpu3d_lram #(.W(32), .AW(3)) u_tst (.clk, .we(tw), .waddr(rf_wa[2:0] + 3'd1), .wdata(rf_wd), .raddr(tst_ra), .rdata(tst_q));   // (mutant: word + 1)
+        gpu3d_lram #(.W(32), .AW(3)) u_tst (.clk, .we(tw), .waddr(rf_wa[2:0] + 3'd1), .wdata(rf_wd), .raddr(tst_ra[2:0]), .rdata(tst_q));   // (mutant: word + 1)
 `else
         // (an M10K, read synchronously: gpu3d_geom holds tst_ra from the read's request and takes the word a clock or
         // more later, once tpend is 0; its a3 check compares every word taken with the registers it replaced)
-        gpu3d_lram #(.W(32), .AW(3), .SY(1'b1)) u_tst (.clk, .we(tw), .waddr(rf_wa[2:0]), .wdata(rf_wd), .raddr(tst_ra), .rdata(tst_q));
+        if (CM3) begin : g_th
+            // CM3: a VEC_TEST's words come as they are summed, 13 bits (the DS repeats bit 12 above it): x and z to the lower halves of words 4 and 5,
+            // y, written to word 0, to the upper half of 4. (The upper half of 5 keeps the reset's 0)
+            logic t_v;
+            always_ff @(posedge clk) if (rst) t_v <= 1'b0; else if (popu) t_v <= e_hidx == PX_HVEC;
+`ifdef GXENG_CM3S_MUT
+            wire [15:0] vl = rf_wd[15:0];                                                       // (mutant: bit 12 not repeated)
+`else
+            wire [15:0] vl = {rf_wd[15:13] | {3{t_v && rf_wd[12]}}, rf_wd[12:0]};
+`endif
+            wire  [2:0] ta = {rf_wa[2] || t_v, rf_wa[1:0]};
+            wire        tl = !(t_v && !rf_wa[2]), th = !(t_v && rf_wa[2]);      // the lower, the upper half is written
+            if (TS1) begin : g_one
+                wire [39:0] q;
+`ifdef GXENG_TS1_MUT
+                wire  [3:0] be = {{2{tl}}, {2{th}}};                            // (mutant: the halves' enables exchanged)
+`else
+                wire  [3:0] be = {{2{th}}, {2{tl}}};
+`endif
+                if (MRS) begin : g_mrs
+                    // rows 16 to 31 the clip matrix, 32 to 47 the vector matrix. Every write of theirs is the microcode's, and shows on the second
+                    // write (rf_wa2: the pair copies' vector word is there alone; the lighting unit's copy is taken there too), checked below
+`ifdef GXENG_MRS_MUT
+                    wire mw = we_m && rf_wa2[10:4] == 7'h04 || rf_we && we_m && rf_wa[10:4] == 7'h02;       // (mutant: the pair copies' vector words missed)
+`else
+                    wire mw = we_m && (rf_wa2[10:4] == 7'h04 || rf_wa2[10:4] == 7'h02);
+`endif
+                    gpu3d_ram_be40 #(.AW(6)) u_ts (.clk, .we(tw || mw), .be(be | {4{mw}}), .waddr(mw ? {rf_wa2[5], rf_wa2[6], rf_wa2[3:0]} : {3'd0, ta}),
+                        .wdata(mw ? {4'd0, rf_wd2[31:16], 4'd0, rf_wd2[15:0]} : {4'd0, t_v ? vl : rf_wd[31:16], 4'd0, vl}), .raddr(tst_ra), .rdata(q));
+`ifndef SYNTHESIS
+                    // synthesis translate_off
+                    logic [31:0] mref [0:31];                                   // the register file's words, whichever write they come by
+                    wire         m1 = rf_we  && (rf_wa[10:4]  == 7'h04 || rf_wa[10:4]  == 7'h02);
+                    wire         m2 = rf_we2 && (rf_wa2[10:4] == 7'h04 || rf_wa2[10:4] == 7'h02);
+                    logic  [5:0] ra_q;
+                    always_ff @(posedge clk) begin
+                        if (m1) mref[{rf_wa[5], rf_wa[3:0]}] <= rf_wd;
+                        if (m2) mref[{rf_wa2[5], rf_wa2[3:0]}] <= rf_wd2;
+                        ra_q <= tst_ra;
+                        if (!rst && we_m && wa_m[10:4] == 7'h04 && (rf_wa2 != wa_m || rf_wd2 != R)) $error("gpu3d_gxeng MRS: clip matrix word %03x not on the second write", wa_m);
+                        if (!rst && tw && mw) $error("gpu3d_gxeng MRS: a test's word and a matrix's in one clock");
+                        if (!rst && mrs_ok && ra_q[5:4] != 2'd0 && tst_q != mref[{ra_q[5], ra_q[3:0]}]) $error("gpu3d_gxeng MRS: row %0d %08x, the register file %08x", ra_q, tst_q, mref[{ra_q[5], ra_q[3:0]}]);
+                    end
+                    // a read is served with vertices, tokens or polygons under way: until they are through (or an entry comes, or the clip matrix has to be
+                    // made anew) nothing may write either matrix, or the microcode's read, which waits for them, would return another word
+                    logic mw_a; int mw_n = 0, mw_bad = 0;
+                    wire  mw_b = mrs_i && !mrs_dirty && !sp_creq && SP && (!sp_drained || q_ne);
+                    always_ff @(posedge clk) begin
+                        mw_a <= !rst && !e_more && !mrs_dirty && !sp_creq && SP && (!sp_drained || q_ne) && (mw_b || mw_a);
+                        if (!rst && mw_b && !mw_a) mw_n <= mw_n + 1;
+                        if (!rst && mw_a && !e_more && !mrs_dirty && !sp_creq && (m1 || m2)) begin mw_bad <= mw_bad + 1; $error("gpu3d_gxeng MRS: a matrix word written by what a read has passed over"); end
+                    end
+                    final if ($test$plusargs("mrsprof")) $display("MRS: %0d times a read could pass what is under way, %0d matrix words written by it", mw_n, mw_bad);
+                    // synthesis translate_on
+`endif
+                end else begin : g_nmrs
+                gpu3d_ram_be40 #(.AW(3)) u_ts (.clk, .we(tw), .be, .waddr(ta), .wdata({4'd0, t_v ? vl : rf_wd[31:16], 4'd0, vl}), .raddr(tst_ra[2:0]), .rdata(q));
+                end
+                assign tst_q = {q[35:20], q[15:0]};
+            end else begin : g_two
+            gpu3d_lram #(.W(16), .AW(3), .SY(1'b1)) u_tsl (.clk, .we(tw && tl), .waddr(ta), .wdata(vl), .raddr(tst_ra[2:0]), .rdata(tst_q[15:0]));
+            gpu3d_lram #(.W(16), .AW(3), .SY(1'b1)) u_tsh (.clk, .we(tw && th), .waddr(ta), .wdata(t_v ? vl : rf_wd[31:16]), .raddr(tst_ra[2:0]), .rdata(tst_q[31:16]));
+            end
+        end else begin : g_tw
+        gpu3d_lram #(.W(32), .AW(3), .SY(1'b1)) u_tst (.clk, .we(tw), .waddr(rf_wa[2:0]), .wdata(rf_wd), .raddr(tst_ra[2:0]), .rdata(tst_q));
+        end
 `endif
 `ifndef SYNTHESIS
         // synthesis translate_off
@@ -2394,8 +2685,13 @@ module gpu3d_gxeng #(
         logic [191:0] tst_res;
         always_ff @(posedge clk)
             if (rst) tst_res <= '0;
-            else for (int k = 0; k < 6; k++) if (tw && rf_wa[2:0] == 3'(k)) tst_res[32 * k +: 32] <= rf_wd;
-        wire [31:0] tst_old = tst_res[32 * tst_ra +: 32];
+            else if (CM3 && tst_vt) begin                       // CM3: a VEC_TEST's words from its sums: y to word 0, x and z to 4 and 5
+                if (tw && rf_wa[2:0] == 3'd0) tst_res[159:144] <= {rf_wd[15:13] | {3{rf_wd[12]}}, rf_wd[12:0]};
+                if (tw && rf_wa[2:0] == 3'd4) tst_res[143:128] <= {rf_wd[15:13] | {3{rf_wd[12]}}, rf_wd[12:0]};
+                if (tw && rf_wa[2:0] == 3'd5) tst_res[175:160] <= {rf_wd[15:13] | {3{rf_wd[12]}}, rf_wd[12:0]};
+            end else for (int k = 0; k < 6; k++) if (tw && rf_wa[2:0] == 3'(k)) tst_res[32 * k +: 32] <= rf_wd;
+        logic tst_vt; always_ff @(posedge clk) if (rst) tst_vt <= 1'b0; else if (popu) tst_vt <= e_hidx == PX_HVEC;
+        wire [31:0] tst_old = tst_res[32 * tst_ra[2:0] +: 32];
         // synthesis translate_on
 `endif
     end else begin : g_notres
@@ -2643,7 +2939,12 @@ module gpu3d_gxeng #(
         wire  [7:0] amask = BGS && pm[1] ? (CLX && pm[0] ? 8'hFF : 8'h0F) :              // (mutant: a quad strip in the tests' groups)
                                            (pu_done ? 8'hFF : 8'h3F) & (BGS && !CLX && lk != 3'd0 ? 8'hCF : 8'hFF);
 `else
-        wire  [7:0] amask = BGS && pm[1] ? (CLX && pm[0] ? 8'h3F : 8'h0F) : (pu_done ? 8'hFF : 8'h3F) & (BGS && !CLX && lk != 3'd0 ? 8'hCF : 8'hFF);
+`ifdef GXENG_STG_MUT
+        wire  [7:0] amask = BGS && pm[1] ? (CLX && pm[0] ? 8'h3F : CLX && STG == 6 ? 8'hFF : 8'h0F) :     // (mutant: a triangle strip in the tests' groups)
+                                           (pu_done ? 8'hFF : 8'h3F) & (BGS && !CLX && lk != 3'd0 ? 8'hCF : 8'hFF);
+`else
+        wire  [7:0] amask = BGS && pm[1] ? (CLX && pm[0] ? 8'h3F : CLX && STG == 5 ? 8'h1F : CLX && STG == 6 ? 8'h3F : 8'h0F) : (pu_done ? 8'hFF : 8'h3F) & (BGS && !CLX && lk != 3'd0 ? 8'hCF : 8'hFF);
+`endif
 `endif
 `endif
 `ifdef GXENG_SP_RING_MUT
@@ -2734,14 +3035,15 @@ module gpu3d_gxeng #(
 `endif
         end
         // the list's outcodes: entries clipstart..LN - 1 (CULLOK, CR3)
-        logic [5:0] ocm, sa;
+        logic [5:0] ocm, sa;            // what the flags below take: the array's (oc), or with OCM the sums' (g_ocm)
         logic       fbz;                // every list vertex beyond the far plane (z > w: plain outcode bit 2)
+        logic [5:0] oa_m, oa_s; logic oa_f;
         // SPLIT: the list's groups as a mask over the 8 groups, then each group's outcodes taken under it (OR and AND
         // are the same over a set as over the list, repeats included): 12 eight-way AND-ORs, not 4 x 12 eight-to-one
         // muxes and their 4-way reductions
         logic [7:0] om;
         always_comb begin
-            ocm = 6'd0; sa = 6'h3F; om = 8'd0; fbz = 1'b1;
+            oa_m = 6'd0; oa_s = 6'h3F; om = 8'd0; oa_f = 1'b1;
             if (SP) begin
                 for (int k = 0; k < 4; k++)
 `ifdef GXENG_OCPK_MUT
@@ -2752,18 +3054,82 @@ module gpu3d_gxeng #(
                     if ((k >= 2 || !cs) && (k < 3 || jq)) om[pl[k]] = 1'b1;
 `endif
 `ifdef GXENG_FARREJ_MUT
-                for (int g = 0; g < 8; g++) if (om[g]) begin ocm = ocm | oc[g][5:0]; sa = sa & oc[g][11:6]; end
-                fbz = ocm[2];                                                    // (mutant: a polygon merely crossing far)
+                for (int g = 0; g < 8; g++) if (om[g]) begin oa_m = oa_m | oc[g][5:0]; oa_s = oa_s & oc[g][11:6]; end
+                oa_f = oa_m[2];                                                  // (mutant: a polygon merely crossing far)
 `else
-                for (int g = 0; g < 8; g++) if (om[g]) begin ocm = ocm | oc[g][5:0]; sa = sa & oc[g][11:6]; fbz = fbz & oc[g][2]; end
+                for (int g = 0; g < 8; g++) if (om[g]) begin oa_m = oa_m | oc[g][5:0]; oa_s = oa_s & oc[g][11:6]; oa_f = oa_f & oc[g][2]; end
 `endif
             end else
             for (int k = 0; k < 4; k++)
 `ifdef GXENG_OCPK_MUT
-                if ((k >= 2 || !cs) && (k < 3 || q4)) begin ocm = ocm | oc[pl[k] ^ 3'd1][5:0]; sa = sa & oc[pl[k] ^ 3'd1][11:6]; fbz = fbz & oc[pl[k] ^ 3'd1][2]; end   // (mutant: the neighbouring group's outcodes)
+                if ((k >= 2 || !cs) && (k < 3 || q4)) begin oa_m = oa_m | oc[pl[k] ^ 3'd1][5:0]; oa_s = oa_s & oc[pl[k] ^ 3'd1][11:6]; oa_f = oa_f & oc[pl[k] ^ 3'd1][2]; end   // (mutant: the neighbouring group's outcodes)
 `else
-                if ((k >= 2 || !cs) && (k < 3 || q4)) begin ocm = ocm | oc[pl[k]][5:0]; sa = sa & oc[pl[k]][11:6]; fbz = fbz & oc[pl[k]][2]; end
+                if ((k >= 2 || !cs) && (k < 3 || q4)) begin oa_m = oa_m | oc[pl[k]][5:0]; oa_s = oa_s & oc[pl[k]][11:6]; oa_f = oa_f & oc[pl[k]][2]; end
 `endif
+        end
+        // OCM: the groups' outcodes in one MLAB instead of oc's registers and the eight-way ANDs and ORs over them. The running job's list is read one
+        // entry a clock. Clock 0 is the job's DISP (s_tp): it comes a clock after its last vertex's w word at the earliest (tp_r), so that
+        // vertex's outcodes are written in clock 6 at the latest and can be read in clock 7; the other vertices' are there before the job. The first
+        // to look is PTRIV, the eighth word of a polygon's program (tools/gxasm/narrow.py SUBPC). Clocks 4 and 5 read entries 0 and 1 (clipstart is
+        // there from clock 2 on), clock 6 a quad's other vertex of entries 2 and 3, clock 7 the last vertex (entry 3 of a separate quad, else 2).
+        // Until clock 1 the sums hold the last job's result: its report (O_OC) reads the flags of the clock after its next DISP at the latest.
+        // A polygon that its facing culls reports before the sums are done, but its report reads none of them (the front takes the corners of a
+        // kept polygon alone, and R[0] says that no plane rejected this one)
+        if (OCM) begin : g_ocm
+            logic [2:0]  oq;                    // clocks since the DISP, 0 when done
+            logic [10:0] od_q;                  // strong bits (none for z > w), weak bits
+            logic [5:0]  sm;                    // OR of the weak bits
+            logic [4:0]  sn;                    // some vertex without the strong bit
+            logic        sf;                    // some vertex not beyond the far plane
+            wire         js = jpm[1];
+            wire  [1:0]  oe = {oq[1], oq[1] ? jq && (oq[0] ^ js) : oq[0]};
+            wire         ot = oq[2] && (oq[1] ? oq[0] || jq : !cs);
+`ifdef GXENG_OCM_AGE_MUT
+            wire  [2:0]  og = pl[{oe[1], oe[0] ^ (oq[1] && jq)}];                          // (mutant: a quad's last vertex read first)
+`else
+            wire  [2:0]  og = pl[oe];
+`endif
+            gpu3d_lram #(.W(11), .AW(3)) u_oc (.clk, .we(vwe && !vg[4] && !vg[3]), .waddr(vg[2:0]),
+                                               .wdata({vstrong[5:3] & {3{vok}}, vstrong[1:0] & {2{vok}}, vweak}), .raddr(og), .rdata(od_q));
+            always_ff @(posedge clk) begin
+                oq <= rst ? 3'd0 : s_tp ? 3'd1 : oq == 3'd0 ? 3'd0 : oq + 3'd1;
+                if (!oq[2] && oq[1:0] != 2'd0) begin sm <= 6'd0; sn <= 5'd0; sf <= 1'b0; end
+`ifdef GXENG_OCM_CS_MUT
+                else if (oq[2] && (!oq[1] || oq[0] || jq)) begin                            // (mutant: the reused pair counted as well)
+`elsif GXENG_OCM_TRI_MUT
+                else if (oq[2] && (oq[1] || !cs)) begin                                     // (mutant: a triangle's entry 2 before it is in)
+`else
+                else if (ot) begin
+`endif
+                    sm <= sm | od_q[5:0]; sn <= sn | ~od_q[10:6]; sf <= sf | !od_q[2];
+                end
+            end
+            assign ocm = sm;
+            assign sa  = {~sn[4:2], 1'b0, ~sn[1:0]};
+            assign fbz = !sf;
+`ifndef SYNTHESIS
+            // synthesis translate_off
+            initial if (!(SP && NX && CMX)) $error("gpu3d_gxeng OCM: needs SPLIT, NALU and PU_CM");
+            // every look at a flag against the array's: PTRIV's own clock, and the clock before a registered flag is taken
+            logic [5:0] oa_md, oa_sd, ocm_d, sa_d;
+            wire lk_c = a_nx == NX_JC || a_nx == NX_JNC;
+            wire lk_o = out_m == O_OC;
+            always_ff @(posedge clk) begin
+                {oa_md, oa_sd} <= {oa_m, oa_s}; {ocm_d, sa_d} <= {ocm, sa};
+                if (!rst && pu_step) $error("gpu3d_gxeng OCM: a polygon stepped by the microcode");
+                if (!rst && lk_c && a_cond == 5'(C_PTRIV) && !cs && {oa_s & PU_TRIVM, oa_f} != {sa & PU_TRIVM, fbz})
+                    $error("gpu3d_gxeng OCM: strong %02x far %b, the array's %02x %b (clock %0d)", sa, fbz, oa_s, oa_f, oq);
+                if (!rst && lk_c && (a_cond == 5'(NC_OCMZ) || a_cond == 5'(NC_SIMP)) && oa_md != ocm_d)
+                    $error("gpu3d_gxeng OCM: weak %02x, the array's %02x", ocm_d, oa_md);
+                if (!rst && pu_rd && pu_sel == 4'd6 && oa_m != ocm)
+                    $error("gpu3d_gxeng OCM: the microcode reads weak %02x, the array's %02x (clock %0d)", ocm, oa_m, oq);
+                if (!rst && lk_o && !(R[4] && !R[0]) && {oa_md, oa_sd & PU_TRIVM} != {ocm_d, sa_d & PU_TRIVM})
+                    $error("gpu3d_gxeng OCM: at the report weak %02x strong %02x, the array's %02x %02x", ocm_d, sa_d, oa_md, oa_sd);
+            end
+            // synthesis translate_on
+`endif
+        end else begin : g_noocm
+            assign ocm = oa_m; assign sa = oa_s; assign fbz = oa_f;
         end
         // the trivial reject (PTRIV, clipstart 0): wholly outside one plane by more than the clip's rounding (the strong
         // bits, PU_TRIVM: not z > w), or every vertex beyond the far plane (z > w), which the DS drops whatever POLYGON_ATTR
@@ -2776,6 +3142,8 @@ module gpu3d_gxeng #(
 `else
         always_ff @(posedge clk) pu_ocmz <= NX && ocm == 6'd0;
 `endif
+        always_ff @(posedge clk) pu_ocx  <= CM3 && (ocm & ~sa & PU_TRIVM) != 6'd0;     // (not the far plane: it keeps no strong bit)
+        always_ff @(posedge clk) pu_ocm2 <= CM2 && (ocm & (ocm - 6'd1)) != 6'd0;
 `ifdef GXENG_PVF_MUT
         assign n_pvf = np_r[11];                                                                  // (mutant: the vertex RAM's limit not seen)
 `else
@@ -2962,7 +3330,7 @@ module gpu3d_gxeng #(
         // synthesis translate_on
 `endif
     end else begin : g_nopu
-        assign pu_done = 1'b0; assign pu_triv = 1'b0; assign pu_q = '0; assign pu_ocmz = 1'b0; assign n_pvf = 1'b0; assign n_simp = 1'b0;
+        assign pu_done = 1'b0; assign pu_triv = 1'b0; assign pu_q = '0; assign pu_ocmz = 1'b0; assign pu_ocm2 = 1'b0; assign pu_ocx = 1'b0; assign n_pvf = 1'b0; assign n_simp = 1'b0;
         assign pu_cur = '0; assign pu_x1 = '0; assign pu_x2 = '0; assign pu_x3 = '0;
         assign pu_q4 = 1'b0; assign pu_vn0 = 1'b1; assign pu_bok = 1'b0; assign pu_opn = '0; assign pu_fst = 1'b0;
         assign pu_strip = 1'b0; assign pu_set_ok = 1'b0; assign pu_tok = '0; assign pu_fg = '0; assign pu_tnc = 1'b0;
@@ -3165,8 +3533,10 @@ module gpu3d_gxeng #(
         wire k_beg = BEGX && !mp && e_hidx == 6'd31;
 `ifdef GXENG_BEGF_OPEN_MUT
         wire b_ok  = !e_data[1] && !pu_strip;                       // (mutant: taken with a polygon open)
+`elsif GXENG_F230T_MUT
+        wire b_ok  = BGS ? pu_bok : !e_data[1] && !pu_strip && pu_vn0;                    // (mutant: a BEGIN that changes the lines' rule is a token)
 `else
-        wire b_ok  = BGS ? pu_bok : !e_data[1] && !pu_strip && pu_vn0;
+        wire b_ok  = (BGS ? pu_bok : !e_data[1] && !pu_strip && pu_vn0) && !(F230 && fl_bs && fl_bn);
 `endif
         // anything else, and these in a mode the front leaves to the microcode, stop the front
 `ifdef GXENG_SP_NOSTRIP
@@ -3228,7 +3598,7 @@ module gpu3d_gxeng #(
             cr_q <= !rst && creq;
         end
         assign sp_mf = mg_q;
-        assign sp_fpm = fpm;
+        assign sp_fpm = fpm; assign sp_mbz = mbusy;
         assign sp_creq = cr_q && dirty;                     // (ends with the rebuild)
         // (MPC: already while the matrix command before the vertex runs, so NOENT finds it at that command's dispatch)
         // (MTF: without asking for the flag, which sp_creq has: a product sets it beside its DISP, and the idle loop asks in the next clock)
@@ -3304,7 +3674,7 @@ module gpu3d_gxeng #(
                              !(mp && !pc_ok) :
 `endif
                      k_tok ? qc < 4'd7 :
-                     k_beg ? qc < 4'd7 && (LPX || !lu_busy) :
+                     k_beg ? qc < 4'd7 && (LPX || !lu_busy) && (!F230 || !fl_q && !fl_b || fl_bs) :
                      1'b1;
         // the microcode runs a command it popped: the front waits until it is back at a dispatch (DISP)
         logic mbusy;
@@ -3340,7 +3710,12 @@ module gpu3d_gxeng #(
                                      (hc0 && wc <= 5'd7 || hc == 4'd10 && wc <= 5'd6) && (LCOL ? cl_ok : !lu_busy);
         (* keep = 1 *) wire go_vl  = go_vtx && !(pu_done && (tp_b || qc >= 4'd7));     // ... its last word
         wire go_tok = go_h1 && qc < 4'd7;
-        wire go_beg = go_tok && (LPX || !lu_busy) && (BGS ? pu_bok : !pu_strip && pu_vn0);   // (BEGF; and the parameter's bit 1 clear)
+`ifdef GXENG_F230T_MUT
+        wire go_f230 = 1'b1;
+`else
+        wire go_f230 = !F230 || !fl_q && !fl_b || fl_bs && !fl_bn;
+`endif
+        wire go_beg = go_tok && (LPX || !lu_busy) && (BGS ? pu_bok : !pu_strip && pu_vn0) && go_f230;   // (BEGF; and the parameter's bit 1 clear)
         wire fp_tex = ev_q && k_tex && go_tex;
         wire fp_vtx = ev_q && k_vtx && (!mp && go_vl || mp && mp_lv && pc_ok && go_vl);   // (k_vtx: mp_lv is mp_last)
 `ifdef GXENG_FPF_MUT
@@ -3395,7 +3770,13 @@ module gpu3d_gxeng #(
         assign f_hs = hc == 4'd2;
         assign f_hs1 = hc == 4'd1;
         assign f_lo = hl || tx_on;
-        assign f_mb = tx_on && !(TVX && tx_v) ? tx_mb[15:0] : mb3_s;
+`ifdef GXENG_CM3F_MUT
+        wire [9:0] vt_f = P[10 * (ds_k == 2'd2 ? 1 : ds_k) +: 10];                  // (mutant: y for z)
+`else
+        wire [9:0] vt_f = ds_k == 2'd0 ? P[9:0] : ds_k == 2'd1 ? P[19:10] : P[29:20];
+`endif
+        // CM3: a VEC_TEST's field, 1.12 for its 1.9; none for the fourth
+        assign f_mb = tx_on && !(TVX && tx_v) ? tx_mb[15:0] : CM3 && vt_c ? {{3{vt_f[9]}}, vt_f, 3'd0} & {16{ds_k != 2'd3}} : mb3_s;
         always_ff @(posedge clk) begin
             f_lm  <= !rst && f_lo;
             f_ldm <= tx_on ? tx_k == 3'd1 : hc == 4'd2;
@@ -3504,7 +3885,7 @@ module gpu3d_gxeng #(
             case (hc)
                 // a colour word, from its latch: a COLOR waits at hc 1 and 2, so that the latches hold until the last is queued
                 4'd0, 4'd1, 4'd2, 4'd3, 4'd4:
-                         wq_d = {cw_l && cl_h[3] && cp_i == 2'd2, cw_l ? cl_h[2:0] : hg, 2'b01, cw_i, {15'd0, g_ff.at_c[cw_i], 12'hFFF}};
+                         wq_d = {cw_l && cl_h[3] && cp_i == 2'd2, cw_l ? cl_h[2:0] : hg, 2'b01, cw_i, {15'd0, g_ff.at_c[cw_i], cw_i == 2'd0 ? g_ff.at_l : 12'hFFF}};
                 4'd5:    wq_d = {1'b0, hg, 4'd8, {{16{g_ff.at_t[0][15]}}, g_ff.at_t[0]}};
                 4'd6:    wq_d = {1'b0, hg, 4'd9, {{16{g_ff.at_t[1][15]}}, g_ff.at_t[1]}};
                 4'd10:   wq_d = {htag && !hlt, hg, 4'(hc - 4'd7), f_rsum[43:12]};
@@ -3515,7 +3896,28 @@ module gpu3d_gxeng #(
         // EPV: a vertex's last word (its w with the colour queued before it, else its last late colour word) beside it
         wire        wq_ve = hc == 4'd10 ? !hlt : cp_e;
         wire        wq_vh;
-        if (EPV) begin : g_wqv
+        if (EPV && WQ40) begin : g_wq40
+            // a vertex's last word is its w (3) or its third late colour word (6). Marked: bit 3 of the number set too, 11 or 14, which no
+            // word has: 8 and 9, the texture coordinates, are the only ones with bit 3, and their bit 1 is 0
+            wire [39:0] h;
+            gpu3d_lram #(.W(40), .AW(4)) u_wq (.clk, .we(wq_we), .waddr(wr), .wdata({wq_d[39:36], wq_d[35] || wq_ve, wq_d[34:0]}), .raddr(wd_p), .rdata(h));
+`ifdef GXENG_WQ40_MUT
+            assign wq_vh = h[35] && h[34];                                      // (mutant: only a colour as the last word)
+`else
+            assign wq_vh = h[35] && h[33];
+`endif
+            assign wq_h  = {h[39:36], h[35] && !h[33], h[34:0]};
+`ifndef SYNTHESIS
+            // synthesis translate_off
+            logic [40:0] s [0:15];                                              // the 41-bit words, read the same way
+            always_ff @(posedge clk) begin
+                if (wq_we) s[wr] <= {wq_ve, wq_d};
+                if (!rst && wq_we && wq_ve && wq_d[35:32] != 4'd3 && wq_d[35:32] != 4'd6) $error("gpu3d_gxeng WQ40: word %0d as a vertex's last", wq_d[35:32]);
+                if (!rst && fgo && {wq_vh, wq_h} !== s[wd_p]) $error("gpu3d_gxeng WQ40: %011x for %011x", {wq_vh, wq_h}, s[wd_p]);
+            end
+            // synthesis translate_on
+`endif
+        end else if (EPV) begin : g_wqv
             gpu3d_lram #(.W(41), .AW(4)) u_wq (.clk, .we(wq_we), .waddr(wr), .wdata({wq_ve, wq_d}), .raddr(wd_p), .rdata({wq_vh, wq_h}));
         end else begin : g_wq
             gpu3d_lram #(.W(40), .AW(4)) u_wq (.clk, .we(wq_we), .waddr(wr), .wdata(wq_d), .raddr(wd_p), .rdata(wq_h));
@@ -3544,7 +3946,11 @@ module gpu3d_gxeng #(
 `ifdef GXFIN_YVEC_MUT
         wire yv_o = 1'b0;                                      // (mutant: over a vector matrix word of the microcode's)
 `else
-        wire yv_o = wa_o[10:4] == LU_A_VEC[10:4];
+`ifdef GXENG_MRSH_MUT
+        wire yv_o = wa_o[10:4] == LU_A_VEC[10:4];              // (mutant: over a clip matrix word of the microcode's: MRS's copy misses it)
+`else
+        wire yv_o = wa_o[10:4] == LU_A_VEC[10:4] || MRS && wa_o[10:4] == 7'h04;       // (MRS: its copy takes the clip matrix's words from those pins)
+`endif
 `endif
         wire fgo = wc != 5'd0 && !pair_o && (W2X ? !(LU2 && !LFX && lu_fin) && !fu_hold && !(LFX && (we_o && (wa_o[10:9] == 2'b01 || yv_o) || cl_cwn)) : !we_o && !lu_fin) &&
                    !(wq_p && wq_w[1:0] == 2'd0 && (FWX ? vst_b : vst_n != 4'd0)) && !tw_busy;
@@ -3582,9 +3988,9 @@ module gpu3d_gxeng #(
         wire         pc_s = pc_m0 ? 1'b0 : pc_m1 ? 1'b1 : pc_v[0];   // the slot a collect takes
         wire         pc_ok = pc_m0 || pc_m1 || !pc_v[0] || !pc_v[1];
 `ifdef GXENG_PCM_MUT
-        gpu3d_lram #(.W(32), .AW(1)) u_pcd (.clk, .we(fpop && collect), .waddr(1'b0), .wdata(e_data[31:0]), .raddr(pc_k), .rdata(pc_q));   // (mutant: one slot)
+        gpu3d_lram #(.W(32), .AW(1), .FE(PCF)) u_pcd (.clk, .we(fpop && collect), .waddr(1'b0), .wdata(e_data[31:0]), .raddr(pc_k), .rdata(pc_q));   // (mutant: one slot)
 `else
-        gpu3d_lram #(.W(32), .AW(1)) u_pcd (.clk, .we(fpop && collect), .waddr(pc_s), .wdata(e_data[31:0]), .raddr(pc_k), .rdata(pc_q));
+        gpu3d_lram #(.W(32), .AW(1), .FE(PCF)) u_pcd (.clk, .we(fpop && collect), .waddr(pc_s), .wdata(e_data[31:0]), .raddr(pc_k), .rdata(pc_q));
 `endif
         logic f_tag;
         assign f_vp_o = fgo && wq_p;
@@ -3706,11 +4112,14 @@ module gpu3d_gxeng #(
         logic [31:0] tw_d;
         // TXW: TEXP, TEXM and TRT alone. T and T + 1 are TEXPARAM's scratch: nothing reads them before writing them (texpw.py; the finish
         // unit's key, in T, is written by it for each job)
+        // TX1: TEXP alone. TRT's reader, the finish unit, takes the bit from TEXP's own write (gpu3d_gxfin TRTT). TEXM is the microcode's, in
+        // its TEXCOORD and NORMAL handlers: with TGN the front takes every one of these, by its own latch at_m (checked below)
         logic [2:0]  tw_i;
+        initial if (TX1 && !(TXW && TGX && LFU)) $error("gpu3d_gxeng: TX1 needs TXW, TGN and LFU");
 `ifdef GXENG_TXW_MUT
         assign       tw_i = TXW ? tw_n + 3'd2 : tw_n;            // (mutant: T + 1's word last, not TRT's)
 `else
-        assign       tw_i = TXW && tw_n != 3'd1 ? tw_n + 3'd2 : tw_n;
+        assign       tw_i = TX1 ? 3'd5 : TXW && tw_n != 3'd1 ? tw_n + 3'd2 : tw_n;
 `endif
         always_comb case (tw_i)
 `ifdef GXENG_SSW_MUT
@@ -3725,7 +4134,7 @@ module gpu3d_gxeng #(
         endcase
         always_ff @(posedge clk)
             if (rst) tw_n <= 3'd0;
-            else if (tk_hw) tw_n <= TXW ? 3'd3 : 3'd5;
+            else if (tk_hw) tw_n <= TX1 ? 3'd1 : TXW ? 3'd3 : 3'd5;
             else if (twgo) tw_n <= tw_n - 3'd1;
 `ifdef GXENG_SP_ORD_MUT
         assign q_rdy = q_ne;                                    // (mutant: a polygon token taken before its last vertex is in)
@@ -3778,6 +4187,7 @@ module gpu3d_gxeng #(
             if (TVX && t3_d && (tx_k != 3'd0 || ff_tx1 || fp_txn)) $error("gpu3d_gxeng TG3: a vertex's sequence over another (tx_k %0d)", tx_k);
             if (TVX && tx_on && tx_v && ffw_m && fft_m) $error("gpu3d_gxeng TG3: a raw coordinate written under the sequence");
             if (TVX && at_m == 2'd3 && ev && ff_isv) $error("gpu3d_gxeng TG3: a mode 3 vertex for the microcode");
+            if (TX1 && pop && !mp && (e_hidx == FF_HTEXC || e_hidx == LU_HNORMAL)) $error("gpu3d_gxeng TX1: a TEXCOORD or NORMAL for the microcode, whose TEXM nobody writes");
             if (TVX && (t3_c ? hc != (DSX ? 4'd2 : 4'd3) : (t3_h && !(DSX && tx_k == 3'd7) || t3_r) && tx_k != 3'd0)) $error("gpu3d_gxeng TG3: the sequence's capture at hc %0d (tx_k %0d)", hc, tx_k);
             if (TVX && (t3_c && (!DSX || fft_m) || t3_h || t3_r) && ffw_m && !ffv_m) $error("gpu3d_gxeng TG3: a COLOR or TEXCOORD while the parameter latch keeps TexCoords");
             if (TVX && rf_we && (rf_wa == FF_A_TEXC || rf_wa == FF_A_TEXC + 11'd1) && rf_wd != 32'd0) $error("gpu3d_gxeng TG3: the microcode writes TexCoords");
@@ -3863,7 +4273,7 @@ module gpu3d_gxeng #(
     end else begin : g_nosp
         assign lu_quiet = 1'b0; assign lu_hold = 1'b0;
         assign t3_h = 1'b0; assign t3_r = 1'b0;
-        assign fpop = 1'b0; assign fp_tx1 = 1'b0; assign fp_vs = 1'b0; assign fp_beg = 1'b0; assign sp_mf = 1'b0; assign sp_creq = 1'b0; assign sp_fpm = 1'b0; assign tk_hold = 1'b0; assign cu_push = 1'b0; assign cu_pg = '0; assign cu_land = 1'b0; assign sp_bar = 1'b0; assign q_ne = 1'b0; assign q_rdy = 1'b0; assign tk_poly = 1'b0; assign tk_hidx = '0;
+        assign fpop = 1'b0; assign fp_tx1 = 1'b0; assign fp_vs = 1'b0; assign fp_beg = 1'b0; assign sp_mf = 1'b0; assign sp_creq = 1'b0; assign sp_mbz = 1'b0; assign sp_fpm = 1'b0; assign tk_hold = 1'b0; assign cu_push = 1'b0; assign cu_pg = '0; assign cu_land = 1'b0; assign sp_bar = 1'b0; assign q_ne = 1'b0; assign q_rdy = 1'b0; assign tk_poly = 1'b0; assign tk_hidx = '0;
         assign tk_par = '0; assign tk_grp = '0; assign tk_nc = 1'b0; assign sp_drained = 1'b1; assign f_w = 1'b0; assign pw_w = 1'b0; assign pw_a = '0; assign pw_d = '0; assign sv_v = 1'b0; assign dv_v = 1'b0; assign f_vend = 1'b0; assign f_w3 = 1'b0; assign f_wa = '0; assign f_wd = '0;
         assign f_vp = 1'b0; assign f_vp_o = 1'b0; assign f_vp_oa = '0; assign f_lo = 1'b0; assign f_lm = 1'b0; assign f_mb = '0;
         assign f_hs = 1'b0; assign f_hs1 = 1'b0; assign fl_nrm = 1'b0; assign fl_lv = 1'b0; assign fl_mat = 1'b0; assign f_ldm = 1'b0; assign f_enm = '0; assign Pf = '0; assign f_rl = '0; assign f_rd = 1'b0; assign hs_row = '0;
@@ -3936,7 +4346,7 @@ module gpu3d_gxeng #(
 `else
         wire        v_r27  = NX && s_m12 && vcnt4 == 5'd19;
 `endif
-        wire  [4:0] v_row4 = NX ? (b_acc == 3'(ACC_LD) ? 5'd0 : b_acc == 3'(ACC_ADD) ? 5'd24 : b_acc == 3'(ACC_VLD) ? {1'b0, b_mb == 2'(MB_QB), 3'd0} :
+        wire  [4:0] v_row4 = NX ? (b_acc == 3'(ACC_LD) ? 5'd0 : CM3 && b_acc == 3'(ACC_SUB) ? 5'd20 : b_acc == 3'(ACC_ADD) ? 5'd24 : b_acc == 3'(ACC_VLD) ? {1'b0, b_mb == 2'(MB_QB), 3'd0} :
                                    b_acc == 3'(ACC_VLDT) ? 5'd16 : {vcnt4[4], vcnt4[3] || v_r27, vcnt4[2:0]}) :
                              (b_acc == 3'(ACC_VLD) && b_mb == MB_QB) ? 5'd8 : b_acc == 3'(ACC_VLD) ? 5'd0 :
                              (VMX && b_acc == 3'(ACC_VLDT) && b_mb == MB_QB) ? 5'd16 : b_acc == 3'(ACC_VLDT) ? 5'd4 : vcnt4;
@@ -4103,11 +4513,12 @@ module gpu3d_gxeng #(
             wire rf_sm   = sm_we && sm_r == 2'(vc) && (M3X || sm_c != 2'd3);
 `endif
             // NALU: lane r, rows 24-27: the words 060 to 06F, four a row
-            wire rf_tmp  = NX && ln_we && ln_wa[10:4] == FU_A_T[10:4] && ln_wa[1:0] == 2'(vc);
-            wire [VAW-1:0] wa_l = rf_tmp ? VAW'({3'b110, ln_wa[3:2]}) : rf_sm ? VAW'({3'b100, sm_c}) : rf_s12 ? VAW'(12) : rf_pos ? VAW'({2'b10, ln_wa[1:0]}) : rf_t12 ? VAW'(TC_T12) :
+            wire rf_tmp  = NX && ln_we && ln_wa[10:4] == FU_A_T[10:4] && ln_wa[1:0] == 2'(vc) && (!DSX || ln_wa[1:0] == 2'd0 || ln_wa[3:2] == 2'd3);   // (DSX: the words g_ds keeps)
+            wire rf_vec  = CM3 && we_m && wa_m[10:4] == LU_A_VEC[10:4] && wa_m[3:2] != 2'd3 && wa_m[1:0] == 2'(vc);    // CM3: rows 20-22
+            wire [VAW-1:0] wa_l = rf_vec ? VAW'({3'b101, wa_m[3:2]}) : rf_tmp ? VAW'({3'b110, ln_wa[3:2]}) : rf_sm ? VAW'({3'b100, sm_c}) : rf_s12 ? VAW'(12) : rf_pos ? VAW'({2'b10, ln_wa[1:0]}) : rf_t12 ? VAW'(TC_T12) :
                                   (rf_raw || hw_raw) ? VAW'(7) : VAW'({rf_tex, ln_wa[3:2]});
             wire [31:0] wd_l = hw_raw ? {{4{hraw[15]}}, hraw, 12'd0} : rf_raw ? {rf_wd[19:0], 12'd0} : rf_wd;
-            gpu3d_lram #(.W(32), .AW(VAW), .FE(1'b1)) u_vm (.clk, .we(rf_clip || rf_tex || rf_raw || hw_raw || rf_t12 || rf_pos || rf_s12 || rf_sm || rf_tmp), .waddr(wa_l),
+            gpu3d_lram #(.W(32), .AW(VAW), .FE(1'b1)) u_vm (.clk, .we(rf_clip || rf_tex || rf_raw || hw_raw || rf_t12 || rf_pos || rf_s12 || rf_sm || rf_tmp || rf_vec), .waddr(wa_l),
                                                           .wdata(wd_l), .raddr(vr_l), .rdata(vm_q[vc]));
             // a1x: lanes 1-3's two sums in two DSP blocks each (gpu3d_lmac: altera_mult_add with its accumulator),
             // operands taken as vma and mb are, stepped in M: VLD/VLDT load the products, VADD adds them
@@ -4150,7 +4561,7 @@ module gpu3d_gxeng #(
 `ifndef SYNTHESIS
             // synthesis translate_off
             always_ff @(posedge clk)
-                if (!rst && hw_raw && (rf_clip || rf_tex || rf_raw || rf_t12 || rf_pos || rf_s12 || rf_sm || rf_tmp)) $error("gpu3d_gxeng FF: lane %0d write conflict", vc);
+                if (!rst && hw_raw && (rf_clip || rf_tex || rf_raw || rf_t12 || rf_pos || rf_s12 || rf_sm || rf_tmp)) $error("gpu3d_gxeng FF: lane %0d write conflict (upc %03x, word %03x)", vc, upc, ln_wa);
             // synthesis translate_on
 `endif
         end
@@ -4231,6 +4642,7 @@ module gpu3d_gxeng #(
         // Blocks 0 to 2 add in every clock. Behind a chain's last result their RAMs are read at group 7, where they hold 0, so the chain
         // is empty when the last block steps by itself (seven clocks after a chain's first step: checked)
         logic [43:0] vs_d;
+        logic  [1:0] vs_t;                                                             // F230R: the sum's bits 45, 44 (the clip matrix's y column by 13677 has 46)
         if (DSX) begin : g_ds
             wire        tx_s = FF && FF_TC1 && (ff_tx1 || fp_txn || t3_d);
             (* preserve, dont_merge *) logic c0_r = 1'b0, tx1_r = 1'b0;                // C0R: f_hs || tx1, and tx1
@@ -4248,12 +4660,13 @@ module gpu3d_gxeng #(
 `endif
             wire        o_c  = b_acc == 3'(ACC_LD), o_v = b_acc == 3'(ACC_VLD), o_p = b_acc == 3'(ACC_VLDT);
             wire        o_t  = b_acc == 3'(ACC_ADD), o_n = b_acc == 3'(ACC_ADDM), o_a = b_acc == 3'(ACC_VADD);
-            wire        c0   = c0_f || o_c || o_v || o_p && s_ch && !s_33;      // a chain's first step, at block 0
+            wire        o_x  = CM3 && b_acc == 3'(ACC_SUB);                            // CM3: over the vector matrix, group 6
+            wire        c0   = c0_f || o_c || o_v || o_x || o_p && s_ch && !s_33;      // a chain's first step, at block 0
             wire        c1   = o_p && s_33;                                            // ... at block 1 (its others need no word: the chain runs on)
             wire        s0   = o_p && !s_ch || o_t;                                    // the last block by itself: a group's first word
             logic       sg;                                                            // the last start was one of those
             wire        s1   = s0 || o_n || o_a && sg;                                 // ... and the words behind it
-            wire  [1:0] cg   = {o_v && b_mb == 2'(MB_QB) || o_p, tx1 || o_p};          // the chain's group
+            wire  [1:0] cg   = {o_v && b_mb == 2'(MB_QB) || o_p || o_x, tx1 || o_p};          // the chain's group
 `ifdef GXENG_DSA_MUT
             wire        cx   = tx1 && (tx_n || tx_v);                                  // (mutant: a 4x3's fourth column from its parameters)
 `else
@@ -4262,12 +4675,13 @@ module gpu3d_gxeng #(
             logic [5:0] a0_q, a1_q, a2_q;                                              // {cx, group, result}; a2_q: {one of a chain's, RAM 3's group, result}
             logic [2:0] sa;                                                            // the last block's next word by itself: {group 6, number}
             wire        ae   = &a0_q[1:0];
-            wire  [5:0] a0   = c0 ? {cx, 1'b0, cg, 2'd0} : c1 ? {4'b0100, 2'd1} : {a0_q[5], a0_q[4:2] | {3{ae}}, a0_q[1:0] + 2'd1};
+            wire  [5:0] a0   = c0 ? {cx, o_x, cg, 2'd0} : c1 ? {4'b0100, 2'd1} : {a0_q[5], a0_q[4:2] | {3{ae}}, a0_q[1:0] + 2'd1};
             wire  [5:0] a1   = c1 ? {4'b0100, 2'd0} : a0_q;
             wire  [2:0] sn   = s0 ? {o_t, 2'd0} : sa;
             wire  [4:0] ra [4];
             assign ra[0] = a0[4:0], ra[1] = a1[4:0], ra[2] = a1_q[4:0], ra[3] = s1 ? {1'b1, sn[2], 1'b0, sn[1:0]} : a2_q[4:0];
             assign ds_k = a0[1:0];
+            assign vt_c = CM3 && a0[4:2] == 3'd6;
             logic       c0_q, e1_q, e2_q, en, ac;                                      // the factors' enables down the chain; the last block's sum in M
             wire        e1   = c1 || c0_q;
             always_ff @(posedge clk) begin
@@ -4287,7 +4701,20 @@ module gpu3d_gxeng #(
             wire        w_t  = ln_we && ln_wa[10:4] == FU_A_T[10:4] && (wn[1:0] == 2'd0 || wn[3:2] == 2'd3);
             wire        w_r  = ln_we && ln_wa[10:1] == FF_A_RAWTC[10:1];               // (the reset's zeros)
             wire        w_m  = sm_we && (!s_ch ? sm_wa[3:2] == 2'd0 : !s_33 || sm_r != 2'd3);
-            wire        wl   = w_ct || w_p || w_t || w_r || w_m;
+            // CM3: the vector matrix's rows 0 to 2 in group 6 of the RAMs 0 to 2 (word 4 k + r), as the microcode writes it word by word; a pair
+            // write (IDENTITY, the loads, POP, RESTORE) goes past them, and VEC_TEST then writes the nine words again (vc_old)
+            wire        w_v  = CM3 && we_m && wa_m[10:4] == LU_A_VEC[10:4] && wa_m[3:2] != 2'd3;
+`ifdef GXENG_CM3V_MUT
+            wire        vc_end = w_v && wn == 4'd0;                             // (mutant: up to date with its first word)
+`else
+            wire        vc_end = w_v && wn == 4'd10;                            // (every writer has written the others by then)
+`endif
+            if (CM3) begin : g_vc
+                always_ff @(posedge clk)
+                    if (rst || pair2) vc_old <= 1'b1;
+                    else if (vc_end) vc_old <= 1'b0;
+            end else assign vc_old = 1'b0;
+            wire        wl   = w_ct || w_p || w_t || w_r || w_m || w_v;
             wire        tg   = tp && !hs && !wl;
             wire [15:0] wh   = hs ? ffd_m[15:0] : x_t1[15:0];
             wire [31:0] wd   = hs || tg ? {{4{wh[15]}}, wh, 12'd0} : rf_wd;
@@ -4297,6 +4724,7 @@ module gpu3d_gxeng #(
                 wk = 2'd3; wa = {3'd5, 1'b0, !hs && (!w_r || wn[0])};
                 if (w_ct) begin wk = wn[3:2]; wa = {2'b00, ln_wa[4], wn[1:0]}; end     // (word 4 k + r)
                 if (w_p)  begin wk = wn[1:0]; wa = {3'd2, wn[3:2]}; end                // (word 4 r + k)
+                if (w_v)  begin wk = wn[3:2]; wa = {3'd6, wn[1:0]}; end
                 if (w_t)  wa = wn[3:2] == 2'd3 ? {3'd7, wn[1:0]} : {3'd6, wn[3:2]};
                 if (w_m) begin
                     wk = !s_ch ? 2'd3 : sm_c + 2'(s_33);
@@ -4309,17 +4737,23 @@ module gpu3d_gxeng #(
             for (k = 0; k < 4; k++) begin : g_m
                 gpu3d_lram #(.W(32), .AW(5), .FE(1'b1), .Z(1'b1)) u_dm (.clk, .we((hs || tg || wl) && wk == 2'(k)), .waddr(wa), .wdata(wd), .raddr(ra[k]), .rdata(dv[k]));
             end
-            logic [43:0] dm;
-            logic [16:0] dx;
+            logic [45:0] dm;
+            logic [18:0] dx;
             gpu3d_lchain u_c (.clk, .v(dv), .w(lw), .ew({s1 || e2_q, e1_q, e1, c0}), .en, .ac, .m(dm), .x(dx));
-            assign vs_d = {dm[43:27] + dx, dm[26:0]};
+            wire [18:0] dh = F230R ? dm[45:27] + dx : {2'd0, dm[43:27] + dx[16:0]};
+            assign vs_d = {dh[16:0], dm[26:0]};
+`ifdef GXENG_F230RW_MUT
+            assign vs_t = {2{dh[16]}};                                                 // (mutant: the two bits lost)
+`else
+            assign vs_t = F230R ? dh[18:17] : {2{dh[16]}};
+`endif
 `ifndef SYNTHESIS
             // synthesis translate_off
             // the four lanes (above) run beside the chain here: every sum that is read must be theirs
             logic [31:0] vx_o;
             logic  [5:0] cb = '0;                                                      // the clocks behind a chain's first step
             always_ff @(posedge clk) begin
-                vx_o <= xsh_n[2] ? {{16{vs_o[39]}}, vs_o[39:24]} : vs_o[43:12];
+                vx_o <= F230 && xsh_n[2] && xsh_n[0] ? {vs_t, vs_o[43:14]} : xsh_n[2] ? {{16{vs_o[39]}}, vs_o[39:24]} : vs_o[43:12];
                 cb   <= {cb[4:0], c0 || c1};
                 if (!rst) begin
                     if ((n_xl == 2'd2 || n_uh == 2'd2) && vx_l != vx_o) $error("gpu3d_gxeng DSA: the microcode's sum %08x, lane %0d %08x (upc %03x)", vx_l, b_xsh[1:0], vx_o, upc);
@@ -4336,7 +4770,7 @@ module gpu3d_gxeng #(
             // synthesis translate_on
 `endif
         end else begin : g_nds
-            assign vs_d = '0; assign ds_k = '0;
+            assign vs_d = '0; assign vs_t = {2{vs_o[43]}}; assign ds_k = '0; assign vt_c = 1'b0; assign vc_old = 1'b0;
         end
         wire  [43:0] vs = DSX ? vs_d : vs_o;
         assign f_rsum = vs;
@@ -4353,7 +4787,8 @@ module gpu3d_gxeng #(
         // synthesis translate_on
 `endif
         logic [31:0] vx_l;
-        always_ff @(posedge clk) vx_l <= xsh_n[2] ? {{16{vs[39]}}, vs[39:24]} : vs[43:12];
+        // F230: lane 1's select 5 is the sum two bits higher (the clip matrix's y column by 13677/16384; no image reads lane 1 as [39:24])
+        always_ff @(posedge clk) vx_l <= F230 && xsh_n[2] && xsh_n[0] ? {vs_t, vs[43:14]} : xsh_n[2] ? {{16{vs[39]}}, vs[39:24]} : vs[43:12];
         assign vx_q = M3X || b_xsh[1:0] != 2'd0 ? vx_l : b_xsh[2] ? {{16{acc[39]}}, acc[39:24]} : acc[43:12];
         assign x_vl = vx_l;
 `ifndef SYNTHESIS
@@ -4376,7 +4811,7 @@ module gpu3d_gxeng #(
                 if (vacc[c] != va_q[c]) $error("gpu3d_gxeng a1: lane %0d DSP sums %011x, vacc %011x (upc %03x)", c, va_q[c], vacc[c], upc);
         // the select it replaces (vacc's lane at ub's xsh, this clock): equal at every clock after the first reset
         wire [43:0] o_vsel = b_xsh[1:0] == 2'd0 ? acc[43:0] : vacc[b_xsh[1:0]];
-        wire [31:0] o_vxq  = b_xsh[2] ? {{16{o_vsel[39]}}, o_vsel[39:24]} : o_vsel[43:12];
+        wire [31:0] o_vxq  = F230 && b_xsh[2] && b_xsh[0] ? {{2{o_vsel[43]}}, o_vsel[43:14]} : b_xsh[2] ? {{16{o_vsel[39]}}, o_vsel[39:24]} : o_vsel[43:12];
         logic vx_seen = 1'b0;
         always_ff @(posedge clk) begin
             if (rst) vx_seen <= 1'b1;
@@ -4394,7 +4829,7 @@ module gpu3d_gxeng #(
 `endif
     end else begin : g_novx
         assign x_vl = '0; assign tx_t0f = '0; assign f_rsum = '0;
-        assign ds_k = '0;
+        assign ds_k = '0; assign vt_c = 1'b0; assign vc_old = 1'b0;
         assign vx_q = '0; assign v_row = '0; assign v_opo = 1'b0; assign vm0_q = '0; assign tx_t1 = '0;
         assign pfit = '1; assign phfit = '1; assign pcfit = '1; assign ms_sp = '0;
         assign mpfit = '0; assign mvfit = '0; assign s_aff = 1'b0; assign s_m12 = 1'b0; assign s_seq = 1'b0;
@@ -4530,7 +4965,7 @@ module gpu3d_gxeng #(
         assign po_data = {o3, o2, o1, o0};                  // (nothing reads it: nds_g3d_store VTX_FIN needs WORDS)
 `else
         // (simulation: a record as the old unit wrote it; a vertex record's last word is written in the clock of its po_valid)
-        gpu3d_gxfin_rec u_rec (.vtx(po_type), .k({fu_ow && fu_owk == 2'd3 ? fu_owd : o3, fu_ow && fu_owk == 2'd2 ? fu_owd : o2,
+        gpu3d_gxfin_rec #(.LFR(LFR)) u_rec (.vtx(po_type), .k({fu_ow && fu_owk == 2'd3 ? fu_owd : o3, fu_ow && fu_owk == 2'd2 ? fu_owd : o2,
                                                   fu_ow && fu_owk == 2'd1 ? fu_owd : o1, o0}), .o(po_data));
 `endif
     end else begin : g_po
@@ -4552,10 +4987,11 @@ module gpu3d_gxeng #(
     assign po_index = (VFU && FU_BG) ? pidx : np_r[10:0];
 `endif
     assign ks_idx   = np_r[10:0];
+    always_ff @(posedge clk) begin oc_clp <= CM2 && (CM3 && R[4] ? R[0] && pu_ocx : !pu_ocmz); oc_ln <= !CM2 ? 3'd0 : pu_ocm2 ? 3'd5 : R[2:0]; end     // (cut by two planes costs as five corners do)
     assign sort_n   = np_r;
     always_ff @(posedge clk) begin
         ks_we <= 1'b0; oc_valid <= 1'b0; ovf_set <= 1'b0; swap_ack <= 1'b0; sort_go <= 1'b0;
-        test_done <= 1'b0; mrd_ack <= 1'b0;
+        test_done <= 1'b0; box_out <= CM2 && !BOXT && out_m == O_BOX && R[1]; box_end <= BOXT && out_m == O_BOX; box_cyc <= BOXT ? R[11:1] : '0; mrd_ack <= 1'b0;
         if (rst) begin
             po_valid <= 1'b0; np_r <= 12'd0; nv_r <= 13'd0; cnp <= 12'd0; cnv <= 13'd0; cm_ovr <= 1'b0; box_r <= 1'b0; sort_manual <= 1'b0;
         end else begin

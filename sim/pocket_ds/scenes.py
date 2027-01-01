@@ -373,7 +373,9 @@ def main():
     OPT['tag'], OPT['core_param'], OPT['plus'], OPT['diag'] = a.tag, a.core_param, a.plus, a.diag
     OPT['define'] = a.define
     OPT['slack_update'] = a.slack_update
-    rows = read_table()
+    rows = read_table(); names = [s['name'] for s in rows]
+    if len(set(names)) < len(names):      # two runs of one scene would write the same files
+        sys.exit('scenes.txt lists twice: ' + ', '.join(sorted({n for n in names if names.count(n) > 1})))
     if a.gate:
         gl = [l.split(':', 1)[1].strip() for l in TABLE.read_text().splitlines() if l.startswith('# gate:') and ',' in l]
         if not gl:

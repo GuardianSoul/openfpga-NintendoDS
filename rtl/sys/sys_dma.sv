@@ -65,7 +65,41 @@ module sys_dma #(
     // HBM: an ARM9 channel in HBlank mode whose destination, as latched when it is enabled, is palette, VRAM or OAM starts on
     // trig9_hbm; every other one on trig9[2]. (nds_disp holds the first kind until the line's BG jobs are done; the second,
     // into registers, must be done before the DS's latch point for BGxX/BGxY and WIN0H.) 0: all on trig9[2]
-    parameter bit HBM = 0
+    parameter bit HBM = 0,
+    // RST: a channel that is enabled starts a new run with CNT's count (R430). 0: one stopped in the middle of a run (a GX FIFO DMA between
+    // two of its chunks, its enable bit cleared by the CPU) kept the old run's rest and took only the new addresses
+    parameter bit RST = 0,
+    // CLR: a CPU's write of 0 to CNT in the clock of the channel's start or just after it, before the engine has read CNT, ends the run there. 0: the
+    // engine took that 0 for a count, 2,097,152 units (sim/ds/dma_engine/chan.sh; NDS_MiSTer 1604cd0651 keeps the old CNT for it). A stop that
+    // leaves the count in CNT (the SDK's) runs as before: on the DS the transfer is over by then
+    parameter bit CLR = 0,
+    // NXT: a channel that follows another one (its end, or a break-in) is picked and its CNT read in the clock the old one is saved, and SAD/DAD are
+    // read again only for a reload: 2 clocks from the last unit to the next channel's first, 3 with a reload, for 6 (the DS: none, R433). The start of
+    // a DMA on its own keeps its clocks (8 cycles, the DS 9)
+    parameter bit NXT = 0,
+    // P7F: a DMA of each CPU, both with an address in main RAM: EXMEMCNT bit 15 (prio7) says whose units go first, at every unit (R432); where both
+    // start in one clock with nothing running, one unit of the ARM7's goes before that (R433: its access is there a cycle sooner). The rule and `um`
+    // are NDS_MiSTer's (1604cd0651, sys_dma.sv). Others as before: the ARM9's first. 0: the ARM9's always first
+    parameter bit P7F = 0,
+    // HBN: an ARM9 HBlank channel into main RAM or WRAM, not from VRAM, starts on trig9_now, at the HBlank itself (the DS: 1,605 of the line; the
+    // held pulse, trig9[2], comes at 2,087 and later). The 2D engine reads neither. VRAM as a source keeps the held pulse (the capture writes line y
+    // after its HBlank here), and so does a channel behind a lower one that waits for it (its order, and what that one reads, stay)
+    parameter bit HBN = 0,
+    // LQ (with HBM; nds_disp LQ): trig9[2] comes right behind the HBlank, trig9_hbm once the line is drawn, which may be some lines later. So the channels out
+    // of VRAM (captured lines) belong to trig9_hbm too. It starts none with repeat that wasn't on, as one of that kind, at the last HBlank, and none that was
+    // enabled anew in a vertical blank in which pulses of the picture were still to come (hb_wait): hb_new. (Where two lines are late, one enabled in the
+    // picture can start a line early. One without repeat always starts with the next pulse: a handler sets it again on every line.) A channel into main RAM
+    // behind a lower HBlank channel starts with trig9_hbm as well: hbn_w, it owes a start. If it still does at the next HBlank (a line that is late), it
+    // starts there: once for each HBlank, whatever becomes of the lower one. m_run: a channel of the late kind works; one that waits for a lower channel
+    // doesn't count. m_pend: the next late pulse would be lost on a channel that still works or waits. HBA has no effect with LQ
+    parameter bit LQ = 0,
+    // RUN: m_sfix and m_dfix say of each address that it does not count up, fixed or down: main RAM then opens a row for every unit (dstrip2 on a DS,
+    // 2026-12-31). 0: m_sfix a fixed source only, m_dfix 0
+    parameter bit RUN = 0,
+    // OPN: a run of the ARM9's out of main RAM into palette, VRAM or OAM waits OPN clocks before its first unit, at every start and every change of channel:
+    // the DS's main RAM opens a row for it (dstrip2: one word 34 cycles where one from VRAM takes 32; the next channel 5 cycles later than its units say).
+    // 0: none. Not into the I/O registers, where short runs already take the DS's time (dma-gxword-20261230)
+    parameter integer OPN = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -85,6 +119,9 @@ module sys_dma #(
                                     // 4 main-memory display, 5 DS card, 6 GBA slot
     input  logic        hb_wait,    // HBA: the pulse (trig9[2]) of a passed HBlank is still to come
     input  logic        trig9_hbm,  // HBM: the HBlank pulse for destinations in palette, VRAM and OAM (0: ignored)
+    input  logic        trig9_now,  // HBN: a pulse at the HBlank (0: ignored)
+    output logic        m_run, m_pend,      // LQ
+    input  logic        prio7,      // P7F: EXMEMCNT bit 15, the ARM7 goes first in main RAM (0: ignored)
     input  logic        gx_low,     // level: GX FIFO under half full (mode 7)
     input  logic [7:1]  stop9,      // pulses: clear enables in that mode (3, 4)
     input  logic [3:1]  trig7,      // pulses: 1 VBlank, 2 DS card, 3 wifi/GBA slot
@@ -97,6 +134,8 @@ module sys_dma #(
     output logic [31:0] m_src,      // the source address register (m_addr whenever !m_we): nds_fabric's DMA hit test
     output logic        m_unit,     // FAST: m_addr is the source, m_dst the destination, one ack for both
     output logic [31:0] m_dst,
+    output logic        m_sfix,     // the run reads one address (the source control's "fixed"): for nds_fabric's pace
+    output logic        m_dfix,     // RUN: the destination does not count up
     output logic        m_pair,     // PAIR: the request is two 16-bit units (m_size32 is set)
     output logic [1:0]  m_ln,       // the 32-byte lines the run still reaches after this unit's (3: three or more); main-RAM sources stepping up
     output logic        m_more,     // FAST: the run reads past this unit's 16-byte quad (the fabric may read ahead)
@@ -135,12 +174,13 @@ module sys_dma #(
     assign en_q = en;
     wire [31:0] cnt_rd = reg_rd[31:0];          // CNT, when an {01,ch} read lands
 
-    // (read at ek always: the read in an enable edge's clock lands in lr_v, where nothing takes it, rtag being 0)
+    // (read at ek, or NXT's next channel, always: the read in an enable edge's clock lands in lr_v, where nothing takes it, rtag being 0)
+    logic [2:0]  rk;
     logic [7:0]  work_le;                       // the write's lanes (0-3 always)
     sys_ram #(.AW(3), .W(40)) u_work0 (.clk, .we(work_we), .waddr(work_wa), .wdata(work_wd[39:0]),
-        .raddr(ek), .rdata(work_rd[39:0]));
+        .raddr(rk), .rdata(work_rd[39:0]));
     sys_ram_l10 #(.AW(3)) u_work1 (.clk, .we(work_we), .be(work_le[7:4]), .waddr(work_wa), .wdata(work_wd[79:40]),
-        .raddr(ek), .rdata(work_rd[79:40]));
+        .raddr(rk), .rdata(work_rd[79:40]));
 
     // the enable edge's SAD/DAD read was issued last cycle
     logic        lr_v;
@@ -155,19 +195,52 @@ module sys_dma #(
 
     // HBM: the destination's kind, from the DAD the copy latches (lr_v); a pulse in that clock already sees it
     logic [3:0]  hbm_q;
-    wire         hbm_d = reg_rd[59:58] == 2'b01 && reg_rd[57:56] != 2'd0;       // 0x05, 0x06, 0x07
+`ifdef DMA_LQV_MUT
+    wire         hbm_d = reg_rd[59:58] == 2'b01 && reg_rd[57:56] != 2'd0;       // (mutant: out of VRAM, before the line is captured)
+`else
+    wire         hbm_d = reg_rd[59:58] == 2'b01 && reg_rd[57:56] != 2'd0        // 0x05, 0x06, 0x07
+                         || LQ && reg_rd[27:24] == 4'd6;
+`endif
     logic [3:0]  hbm;
     always_comb begin
         hbm = hbm_q;
 `ifndef DMA_HBM_LR_MUT
-        if (lr_v && !lr_k[2]) hbm[lr_k[1:0]] = hbm_d;
+        if (!LQ && lr_v && !lr_k[2]) hbm[lr_k[1:0]] = hbm_d;                    // (LQ: hb_new keeps a new one from it)
 `endif                                                                          // (mutant: a pulse in the copy's clock sees the old kind)
         if (!HBM) hbm = 4'd0;
     end
     always_ff @(posedge clk) if (rst || !HBM) hbm_q <= 4'd0; else if (lr_v && !lr_k[2]) hbm_q[lr_k[1:0]] <= hbm_d;
 
+    // P7F: a channel with an address in main RAM; HBN: one that starts at the HBlank itself. Both as latched when it is enabled
+    logic [7:0]  um;
+    logic [3:0]  hbn, hbn_w;        // hbn_w: this line's start waits for the held pulse behind a lower channel
+    always_ff @(posedge clk) begin
+        if (rst || !P7F) um <= 8'd0; else if (lr_v) um[lr_k] <= reg_rd[59:56] == 4'd2 || reg_rd[27:24] == 4'd2;
+        if (rst || !HBN) hbn <= 4'd0; else if (lr_v && !lr_k[2]) hbn[lr_k[1:0]] <= reg_rd[59:57] == 3'd1
+`ifndef DMA_HBNV_MUT
+            && reg_rd[27:24] != 4'd6                                            // (mutant: from VRAM too)
+`endif
+            ;
+    end
+    logic [3:0]  hbn_b;             // a lower HBlank channel waits for the held pulse
+    always_comb begin
+        hbn_b = 4'd0;
+`ifndef DMA_HBNB_MUT                                                            // (mutant: the lower channel overtaken)
+        for (int i = 1; i < 4; i++) hbn_b[i] = hbn_b[i-1] || en[i-1] && mode[i-1] == 3'd2 && !hbn[i-1];
+`endif
+    end
+
+    // OPN: the channels that open a row, as latched when they are enabled
+    logic [3:0]  uo;
+    always_ff @(posedge clk) if (rst || OPN == 0) uo <= 4'd0; else if (lr_v && !lr_k[2]) uo[lr_k[1:0]] <= reg_rd[27:24] == 4'd2
+`ifndef DMA_OPND_MUT
+        && reg_rd[59:58] == 2'b01 && reg_rd[57:56] != 2'd0                      // (mutant: into every target)
+`endif
+        ;
+    logic [4:0]  ow;                // its clocks
+
     // ---- engine
-    typedef enum logic [2:0] {E_IDLE, E_RCNT, E_RSD, E_SETUP, E_MRD, E_MWR, E_SAVE} est_t;
+    typedef enum logic [2:0] {E_IDLE, E_RCNT, E_RSD, E_SETUP, E_MRD, E_MWR, E_SAVE, E_OPN} est_t;
     (* syn_encoding = "compact" *) est_t est;
     logic [31:0] e_cnt, e_src, e_dst, e_data;
     logic [20:0] e_rem;
@@ -179,25 +252,55 @@ module sys_dma #(
     // (each read moves est on with it, so est tells which: rtag 1 / 3 before)
     logic        rtag;
 
-    // priority pick: ARM9 0..3, then ARM7 0..3
-    logic [2:0] pick;
-    logic       any;
+    // the pick: ARM9 0..3, then ARM7 0..3; P7F: the ARM7's before the ARM9's by EXMEMCNT bit 15 and at a start together
+    // (NXT, in the clock of the save: the engine's own channel is out of `run` already if it is at its end)
+    logic [2:0] npick;
+    logic       any, higher;        // higher: a channel that goes before ek is running
+    logic [7:0] rc;
+    logic [1:0] p9, p7;
+    logic       two;                // P7F: nothing ran before the channels that wait now
+    wire        a9 = |rc[3:0], a7 = |rc[7:4];
+    wire        mm = P7F && um[{1'b0, p9}] && um[{1'b1, p7}];
     always_comb begin
-        pick = '0; any = 1'b0;
-        for (int i = 7; i >= 0; i--) if (run[i]) begin pick = 3'(i); any = 1'b1; end
-    end
-    // a channel ahead of ek is running
-    logic higher;
-    always_comb begin
+        rc = run;
+`ifdef DMA_NXTK_MUT
+        if (NXT && est == E_SAVE) rc[ek] = 1'b0;                                // (mutant: nor if it gave way: a third one may go before both)
+`endif
+        p9 = 2'd0; p7 = 2'd0;
+        for (int i = 3; i >= 0; i--) begin if (rc[i]) p9 = 2'(i); if (rc[4+i]) p7 = 2'(i); end
+        any = a9 || a7;
+`ifdef DMA_P7T_MUT
+        npick = a9 && !(a7 && mm && prio7) ? {1'b0, p9} : {1'b1, p7};            // (mutant: no unit of the ARM7's first)
+`else
+        npick = a9 && !(a7 && mm && (prio7 || two)) ? {1'b0, p9} : {1'b1, p7};
+`endif
         higher = 1'b0;
-        for (int i = 0; i < 8; i++) if (run[i] && 3'(i) < ek) higher = 1'b1;
+        for (int i = 0; i < 8; i++) if (run[i] && 3'(i) < ek
+`ifndef DMA_P7H_MUT                                                             // (mutant: the ARM9's breaks in whatever the bit says)
+            && !(P7F && prio7 && ek[2] && i < 4 && um[ek] && um[{1'b0, p9}])
+`endif
+            ) higher = 1'b1;
+        if (P7F && prio7 && !ek[2] && a7 && um[ek] && um[{1'b1, p7}]) higher = 1'b1;
     end
+    always_ff @(posedge clk) two <= P7F && (rst || run == 8'd0 || two && est == E_IDLE && (lr_v || rise));
+    logic       e_nx;               // NXT: the change under way is from one channel to the next
+    wire        nx_go = NXT && est == E_SAVE && !lr_v && any && npick != ek && reg_gnt && !rise;
+    wire        nx_rl = e_res ? 1'b0 : cnt_rd[24:23] == 2'd3 || cnt_rd[22:21] == 2'd3;
+    // (a CNT without its enable bit takes the long way, for CLR)
+    wire        nx_sk = NXT && e_nx && est == E_RSD && rtag && !nx_rl && cnt_rd[31];
+    assign rk = NXT && est == E_SAVE ? npick : ek;
+`ifdef DMA_OPNN_MUT
+    wire        op = OPN != 0 && !ek[2] && uo[ek[1:0]] && !e_nx;                // (mutant: not behind another channel)
+`else
+    wire        op = OPN != 0 && !ek[2] && uo[ek[1:0]];
+`endif
+    always_ff @(posedge clk) ow <= OPN == 0 || est != E_OPN ? 5'd1 : ow + 5'd1;
 
     // register RAM reads: the enable edge's SAD/DAD read, then the engine
     // (CNT with the work word, then SAD/DAD); nds_sys grants the port when
     // the CPU is not reading it
-    wire eng_rgo = (est == E_RCNT || est == E_RSD) && reg_gnt && !rise;
-    assign reg_raddr = rise ? {cpu, 2'b00, ch} : {ek[2], est == E_RCNT ? 2'b01 : 2'b00, ek[1:0]};
+    wire eng_rgo = (est == E_RCNT || est == E_RSD && !nx_sk) && reg_gnt && !rise || nx_go;
+    assign reg_raddr = rise ? {cpu, 2'b00, ch} : {rk[2], est == E_RCNT || NXT && est == E_SAVE ? 2'b01 : 2'b00, rk[1:0]};
 
     // work RAM write port: the edge copy, then the engine's save
     wire save_go = est == E_SAVE && !lr_v;
@@ -210,7 +313,7 @@ module sys_dma #(
 `endif
     always_ff @(posedge clk) begin
         if (work_we) side[work_wa] <= side_wd;
-        side_q <= side[ek];
+        side_q <= side[rk];
     end
     // the copy's {DAD, SAD} controls from the CNT write's data, which nds_fabric holds in S_WAIT, the clock after
     // its io_req (lr_v: nds_io acks D_SYS then)
@@ -301,11 +404,20 @@ module sys_dma #(
     // the count less one (21 bits): its low 18 bits in a DSP block (nds_dsp_add; D1: blocks freed in gpu2d_bg), the
     // high 3 less the low part's borrow (no carry out of e_rem[17:0] + 0x3FFFF exactly when e_rem[17:0] is 0)
     wire  [20:0] rem_m1;
+    // RDL: the row's count (rtag: a read has landed, no unit is out then) takes the same adder, as a sum with one side 0, so e_rem has no cell
+    // behind it: a resumed or running channel's from the work RAM, else CNT's
+    wire         rem_wk  = e_res || inprog[ek];
     generate if (RDL) begin : g_rdl
-`ifdef DMA_RDL_MUT
-        assign rem_m1 = {e_rem[20:18], e_rem[17:0] + {17'h1FFFF, !pr}};       // (mutant: no borrow into the high 3 bits)
+        wire [20:0] ra = rtag ? work_rd[70:50] & {21{rem_wk}} : e_rem;
+`ifdef DMA_REMA_MUT
+        wire [20:0] rb = rtag ? cnt_rd[20:0] : {20'hFFFFF, !pr};              // (mutant: a resumed count plus CNT's)
 `else
-        assign rem_m1 = e_rem + {20'hFFFFF, !pr};                             // (less 1; a pair: less 2)
+        wire [20:0] rb = rtag ? cnt_rd[20:0] & {21{!rem_wk}} : {20'hFFFFF, !pr};
+`endif
+`ifdef DMA_RDL_MUT
+        assign rem_m1 = {ra[20:18] + rb[20:18], ra[17:0] + rb[17:0]};         // (mutant: no borrow into the high 3 bits)
+`else
+        assign rem_m1 = ra + rb;                                              // (less 1; a pair: less 2)
 `endif
     end else begin : g_rdd
         logic [18:0] rd_s;
@@ -316,7 +428,8 @@ module sys_dma #(
         assign      rem_m1  = {e_rem[20:18] - {2'd0, !rd_s[18]}, rd_s[17:0]};
 `endif
     end endgenerate
-    wire [20:0] rem_dec = rem_m1 & cmask;
+    wire [20:0] rem_dec = rem_m1 & (RDL ? cmask | {21{rtag && rem_wk}} : cmask);      // (the work RAM's count is taken as it is)
+    wire [20:0] rem_row = RDL ? rem_dec : inprog[ek] ? work_rd[70:50] : count;        // the row's count, unless e_res
     wire [6:0]  chk_dec = e_chunk - 7'd1;
     // the last unit and the chunk's last, from the registers, not from the decrements: (x - 1) & (2^k - 1) == 0 exactly
     // when x & (2^k - 1) == 1 (rel15 #2721 7asR: e_rem -> the DSP's decrement -> rem_dec == 0 -> est -0.405 ns)
@@ -327,12 +440,19 @@ module sys_dma #(
 `endif
     wire        chk_last = e_chunk == 7'd1;
     // synthesis translate_off
-    always @(posedge clk) if (rem_last !== (rem_dec == 21'd0) || chk_last !== (chk_dec == 7'd0))
+    always @(posedge clk) if ((!(RDL && rtag) && rem_last !== (rem_dec == 21'd0)) || chk_last !== (chk_dec == 7'd0))
         $display("sys_dma: ERROR: rem_last %b / chk_last %b differ from the decrements at %0t", rem_last, chk_last, $time);
     // synthesis translate_on
 
     assign m_unit   = est == E_MRD && unit;
     assign m_dst    = e_dst;
+`ifdef DMA_RUN_MUT
+    assign m_sfix   = e_sctl == 2'd2;                                           // (mutant: down as up)
+    assign m_dfix   = RUN && e_dctl == 2'd2;
+`else
+    assign m_sfix   = e_sctl == 2'd2 || RUN && s_dn;
+    assign m_dfix   = RUN && (d_dn || !d_mv);
+`endif
     assign m_pair   = pr;
     // units left after this one reach the next quad: e_rem > 4 - word (0: a full count)
     // (UALL: only an incrementing main-RAM source reads ahead)
@@ -352,14 +472,21 @@ module sys_dma #(
 
     // the finish IRQ: one pulse flag for the engine's channel ek. E_SAVE's
     // finish goes to E_IDLE, which picks a new channel a clock later at the
-    // earliest, so ek still names the finished channel while the pulse is out
+    // earliest, so ek still names the finished channel while the pulse is out (NXT: fk does)
     logic       fin_v;
+    logic [2:0] fk;
+    always_ff @(posedge clk) fk <= NXT ? ek : 3'd0;
+`ifdef DMA_NXTF_MUT
+    wire  [2:0] fin_k = ek;                                                     // (mutant: the next channel's interrupt)
+`else
+    wire  [2:0] fin_k = NXT ? fk : ek;
+`endif
     always_ff @(posedge clk) begin
         fin_v <= 1'b0;
         if (rst) begin
             en <= '0; run <= '0; inprog <= '0; resume <= '0;
             for (int i = 0; i < 8; i++) begin mode[i] <= '0; end
-            est <= E_IDLE; lr_v <= 1'b0; rtag <= 1'b0; hb_new <= 4'd0;
+            est <= E_IDLE; lr_v <= 1'b0; rtag <= 1'b0; hb_new <= 4'd0; e_nx <= 1'b0; hbn_w <= 4'd0;
         end else begin
             // engine reads land the cycle after they are issued, straight into
             // the working registers: first CNT and the work word (Start()'s
@@ -376,12 +503,10 @@ module sys_dma #(
                     e_src <= {4'd0, work_rd[24:0], side_q[2:0]};
                     e_dst <= {4'd0, work_rd[49:25], side_q[5:3]};
                     if (e_res) begin
-                        e_rem <= work_rd[70:50]; e_chunk <= work_rd[77:71];
+                        e_rem <= RDL ? rem_dec : work_rd[70:50]; e_chunk <= work_rd[77:71];
                     end else begin
-                        logic [20:0] r;
-                        r = inprog[ek] ? work_rd[70:50] : count;
-                        e_rem   <= r;
-                        e_chunk <= (gx && (r > 21'd112 || r == 21'd0)) ? 7'd112 : r[6:0];
+                        e_rem   <= rem_row;
+                        e_chunk <= (gx && (rem_row > 21'd112 || rem_row == 21'd0)) ? 7'd112 : rem_row[6:0];
                         inprog[ek] <= 1'b1;
                     end
                 end
@@ -404,22 +529,47 @@ module sys_dma #(
                 if (i < 4) t = mode[i] == 3'd7 ? gx_low : HBM && mode[i] == 3'd2 && hbm[i[1:0]] ? trig9_hbm : mode[i] != 3'd0 && trig9[mode[i]];
 `endif
                 else       t = mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]];
-                if (HBA && i < 4 && mode[i] == 3'd2 && hb_new[i[1:0]]) t = 1'b0;
+                if ((LQ ? hbm[i[1:0]] : HBA) && i < 4 && mode[i] == 3'd2 && hb_new[i[1:0]]) t = 1'b0;
+                if (HBN && i < 4 && mode[i] == 3'd2 && hbn[i[1:0]]) begin
+`ifdef DMA_LQN_MUT
+                    t = trig9_now && !hbn_b[i[1:0]] || (LQ ? trig9_hbm : trig9[2]) && hbn_w[i[1:0]];     // (mutant: a start still owed is forgotten)
+`else
+                    t = trig9_now && (!hbn_b[i[1:0]] || LQ && hbn_w[i[1:0]]) || (LQ ? trig9_hbm : trig9[2]) && hbn_w[i[1:0]];
+`endif
+`ifdef DMA_LQ2_MUT
+                    if (trig9_now) hbn_w[i[1:0]] <= en[i] && hbn_b[i[1:0]];                                     // (mutant: one owed is lost where the lower channel is gone)
+`else
+                    if (trig9_now) hbn_w[i[1:0]] <= en[i] && (hbn_b[i[1:0]] || LQ && hbn_w[i[1:0]]);            // (LQ: one owed and this line's own: the second waits on)
+`endif
+                    else if (LQ ? trig9_hbm && !run[i] : trig9[2]) hbn_w[i[1:0]] <= 1'b0;                       // (LQ: the pulse right behind the HBlank finds it at work with the one owed)
+                end
                 if (en[i] && t) run[i] <= 1'b1;
                 if (i < 4 && mode[i] != 3'd0 && stop9[mode[i]]) en[i] <= 1'b0;
             end
 
-            if (trig9[2]) hb_new <= 4'd0;        // (an enable in this clock sets it again, below: a new line's pulse may already wait)
+            if (!LQ && trig9[2]) hb_new <= 4'd0;        // (an enable in this clock sets it again, below: a new line's pulse may already wait)
+`ifndef DMA_LQE_MUT                                                             // (mutant: a late pulse starts one enabled behind its HBlank)
+            if (LQ && trig9_now) for (int i = 0; i < 4; i++) hb_new[i] <= !(en[i] && mode[i] == 3'd2 && hbm[i]);
+`else
+            if (LQ && trig9_now) hb_new <= 4'd0;
+`endif
 
             unique case (est)
-                E_IDLE: if (any && !lr_v && !rise) begin ek <= pick; e_res <= resume[pick]; est <= E_RCNT; end
+                E_IDLE: if (any && !lr_v && !rise) begin ek <= npick; e_res <= resume[npick]; est <= E_RCNT; e_nx <= 1'b0; end
                 E_RCNT:  if (eng_rgo) est <= E_RSD;
-                E_RSD:   if (eng_rgo) est <= E_SETUP;
-                E_SETUP: if (!rtag) begin
+                E_RSD:   if (nx_sk) begin resume[ek] <= 1'b0; e_fv <= 1'b0; est <= op ? E_OPN : E_MRD; end
+                         else if (eng_rgo) est <= E_SETUP;
+                E_SETUP: if (!rtag || NXT && e_nx) begin
                     resume[ek] <= 1'b0;
                     e_fv <= 1'b0;
-                    est <= E_MRD;
+                    est <= op ? E_OPN : E_MRD;
+`ifdef DMA_CLR_MUT
+                    if (CLR && e_rem == 21'd0) begin e_why <= 2'd2; est <= E_SAVE; end                  // (mutant: a full count dropped too)
+`else
+                    if (CLR && !e_cnt[31] && e_rem == 21'd0) begin e_why <= 2'd2; est <= E_SAVE; end
+`endif
                 end
+                E_OPN: if (ow == 5'(OPN)) est <= E_MRD;
                 // a word's read (E_MRD), or a unit's end: the write (E_MWR) or, FAST, a unit read and written at once (E_MRD
                 // with unit). One end-of-unit branch for both (fog room: the same assignments; an E_MRD unit that goes on
                 // stays in E_MRD, as the fall-through below gives)
@@ -442,6 +592,7 @@ module sys_dma #(
                         if (d_go) e_dst[27:2] <= dword;
                         if (d_mv && !sz32) e_dst[1] <= !e_dst[1];
                         e_rem <= rem_dec; e_chunk <= chk_dec;
+                        if (NXT && (rem_last || gx && chk_last)) run[ek] <= 1'b0;      // before the save, which picks (`busy` holds until then)
                         if (rem_last)            begin e_why <= 2'd2; est <= E_SAVE; end
                         else if (gx && chk_last)  begin e_why <= 2'd1; est <= E_SAVE; end
                         else if (higher)                 begin e_why <= 2'd0; est <= E_SAVE; end
@@ -459,6 +610,7 @@ module sys_dma #(
                         end
                     endcase
                     est <= E_IDLE;
+                    if (nx_go) begin ek <= npick; e_res <= resume[npick]; e_nx <= 1'b1; est <= E_RSD; end
                 end
                 default: est <= E_IDLE;
             endcase
@@ -471,9 +623,18 @@ module sys_dma #(
 `elsif DMA_HBA_ALL_MUT
                 if (HBA && !cpu) hb_new[ch] <= 1'b1;             // (mutant: the first pulse skipped even if its HBlank came after the enable)
 `else
-                if (HBA && !cpu) hb_new[ch] <= hb_wait;
+                if (HBA && !LQ && !cpu) hb_new[ch] <= hb_wait;
+`ifndef DMA_LQB_MUT                                                             // (mutant: and one enabled anew in the vertical blank)
+                if (LQ && !cpu && (hb_wait || !wdata[25])) hb_new[ch] <= hb_wait;   // (one without repeat: the late pulse takes it. A handler sets it again on every line)
+`endif
 `endif
                 mode[k] <= cpu ? {1'b0, wdata[29:28]} : wdata[29:27];
+`ifdef DMA_RST_MUT
+                if (RST) inprog[ek] <= 1'b0;                     // (mutant: the engine's last channel, not the one enabled)
+`else
+                if (RST) inprog[k] <= 1'b0;
+`endif
+                if (HBN && !cpu) hbn_w[ch] <= 1'b0;
 `ifndef DMA_CTL_MUT
                 if (k == ek) {e_sctl, e_dctl} <= wdata[24:21];   // the loaded channel enabled again in its run
 `endif
@@ -482,19 +643,33 @@ module sys_dma #(
         end
     end
 
-    assign busy = {|run[7:4], |run[3:0]};
-    assign dbg_run = run;
+    wire   sv = NXT && est == E_SAVE;                                            // the ended channel counts as running until it is saved
+    assign busy = {|run[7:4] || sv && ek[2], |run[3:0] || sv && !ek[2]};
+    assign dbg_run = run | {7'd0, sv} << ek;
     always_comb begin
         hb_run = 1'b0;
 `ifdef DMA_HBR_MUT
         for (int i = 0; i < 4; i++) if (run[i]) hb_run = 1'b1;                       // (mutant: any ARM9 channel)
 `else
         for (int i = 0; i < 4; i++) if (run[i] && mode[i] == 3'd2) hb_run = 1'b1;
+        if (sv && !ek[2] && mode[{1'b0, ek[1:0]}] == 3'd2) hb_run = 1'b1;
 `endif
     end
-    wire  [7:0] fin_irq = {8{fin_v}} & (8'd1 << ek);
+    always_comb begin
+        m_run = 1'b0;
+`ifdef DMA_LQR_MUT
+        for (int i = 3; i >= 0; i--) if (run[i] && mode[i] == 3'd2) m_run = hbm_q[i];                    // (mutant: a lower channel that runs isn't seen)
+`else
+        for (int i = 3; i >= 0; i--) if (run[i]) m_run = LQ && mode[i] == 3'd2 && hbm_q[i];
+`endif
+        m_pend = 1'b0;
+`ifndef DMA_LQP_MUT                                                             // (mutant: a pulse can meet a channel that hasn't done the last one)
+        for (int i = 0; i < 4; i++) if (LQ && run[i] && (mode[i] == 3'd2 && hbm_q[i] || hbn_w[i])) m_pend = 1'b1;
+`endif
+    end
+    wire  [7:0] fin_irq = {8{fin_v}} & (8'd1 << fin_k);
 `ifdef DMA_FINV_MUT
-    assign irq9 = fin_irq[3:0] | {3'd0, fin_v & ek[2]};   // (mutant: an ARM7 finish also raises ARM9 DMA 0)
+    assign irq9 = fin_irq[3:0] | {3'd0, fin_v & fin_k[2]};   // (mutant: an ARM7 finish also raises ARM9 DMA 0)
 `else
     assign irq9 = fin_irq[3:0];
 `endif

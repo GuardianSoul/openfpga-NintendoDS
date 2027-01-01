@@ -2,7 +2,7 @@
 // 0 <= W < 2^24, |X|, |Y|, |Z| <= W. One product per coordinate a * b with a = coordinate + W (one pre-adder, always a sum),
 // three 25-bit non-restoring rows a clock.   arith [CASES [SEED [BUG]]]: random; arith all: every coordinate of small W and of W around
 // the halving's border and 2^24's end. Planted bugs: 1 X's top bit kept, 2 Z a step short, 3 Z's first sign from its product, 4 Y's
-// product not doubled, 5 Z's later product bits lost
+// product not doubled, 5 Z's later product bits lost, 6 (VTXZ) u / 2^15 rounded down
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +10,7 @@
 #include <initializer_list>
 typedef uint32_t u32; typedef int32_t s32; typedef int64_t s64; typedef uint64_t u64;
 struct R { u32 fx, fy, fz; };
+static bool VZ = false;                                                        // VTXZ: z as the DS makes it
 static R oldu(s32 X, s32 Y, s32 Z, u32 W, u32 vp0, u32 vp3, u32 vp4, u32 vp5) {
     R r; W &= 0xFFFFFF;
     if (!W) { r.fx = r.fy = 0; r.fz = 0x7FFE00; return r; }
@@ -22,13 +23,14 @@ static R oldu(s32 X, s32 Y, s32 Z, u32 W, u32 vp0, u32 vp3, u32 vp4, u32 vp5) {
     u32 q = (u32)((az << 14) / W);
     u32 z = ((q ^ (n ? 0x7FFFFF : 0)) + (n ? 0x4000 : 0x3FFF)) & 0x7FFFFF;
     r.fz = (z >> 22) & 1 ? 0 : (z >> 15) & 0x7F ? 0xFFFFFF : (z & 0x7FFF) << 9;
+    if (VZ) { s64 u = (s64)((az << 17) / W); r.fz = (u32)((((n ? -u : u) + 0x20000) * 0x7FFF) >> 18) << 9; }
     return r;
 }
 static inline s64 sx(u64 v, int b) { return (s64)(v << (64 - b)) >> (64 - b); }
 // the RTL's rows: n steps from the product P (35 bits, signed): the first on P[33:9], then P[8], P[7], ... shifted in; the
 // quotient bits in one 15-bit register. sg: the first step's sign (1: the row adds)
 static int MUT = 0;
-static u32 q15; static s64 rr; static bool ng;
+static u32 q15, q19; static s64 rr; static bool ng;
 static void steps(s64 P, u32 D, int from, int n, bool first, bool maskx, bool sg, bool wz) {
     for (int k = from; k < from + n; k++) {
         s64 a; bool g;
@@ -36,13 +38,13 @@ static void steps(s64 P, u32 D, int from, int n, bool first, bool maskx, bool sg
         else { a = sx((u64)(rr << 1 | (k <= 9 ? (P >> (9 - k)) & 1 : 0)), 25); g = ng; }
         // 26-bit row: {a, 1} + {D ^ {25{!g}}, !g}: a - D or a + D, modulo 2^25; its top bit the sign
         u32 t = (u32)((a & 0x1FFFFFF) + (g ? D : (~D & 0x1FFFFFF)) + !g) & 0x1FFFFFF;
-        rr = sx(t, 25); ng = (t >> 24) & 1; q15 = (q15 << 1 | (!ng && !wz)) & 0x7FFF;
+        rr = sx(t, 25); ng = (t >> 24) & 1; q19 = (q19 << 1 | (!ng && !wz)) & 0x7FFFF; q15 = q19 & 0x7FFF;
     }
 }
 static R newu(s32 X, s32 Y, s32 Z, u32 W, u32 vp0, u32 cy, u32 vp4, s32 m5) {
     R r; bool big = (W >> 16) & 0xFF; bool wz = !W; u32 w0 = W & 1;
     u32 D = big ? W & ~1u : W;
-    s64 az = W & ~1u; q15 = 0;
+    s64 az = W & ~1u; q15 = q19 = 0;
     // X, clocks 4-6: a = X + W; W > FFFFh: its low bit cleared, as both operands' low bits X0 & W0
     u32 x0 = X & 1, l = x0 & w0;
     s64 a = sx((u32)X & 0x1FFFFFE, 25) + az + (big ? 2 * l : x0 + w0);
@@ -64,6 +66,11 @@ static R newu(s32 X, s32 Y, s32 Z, u32 W, u32 vp0, u32 cy, u32 vp4, s32 m5) {
     steps(MUT == 5 ? 0 : PZ, W, 1, MUT == 2 ? 14 : 15, false, false, false, wz);
     u32 z = (zn ? ~q15 : q15 + 0x7FFF) & 0x7FFF;
     if (wz) z &= 0x3FFF;
+    if (VZ) {                                                                  // three steps more, then u less u / 2^15 rounded up, / 8
+        steps(MUT == 5 ? 0 : PZ, W, 16, 3, false, false, false, wz);
+        s32 k = zn ? (s32)(q19 >> 15 & 7) - 7 : -(s32)((q19 >> 15) + ((q19 & 0x7FFF) != 0 && MUT != 6));
+        z = wz ? 0x3FFF : ((((q19 & 0x3FFFF) ^ (zn ? 0x3FFFF : 0)) + (u32)k) & 0x3FFFF) >> 3;
+    }
     r.fz = z << 9;
     return r;
 }
@@ -96,8 +103,20 @@ static int all() {
     }
     printf("%llu cases, %llu wrong\n", (unsigned long long)n, (unsigned long long)bad); return bad != 0;
 }
+// X = W + 1 and Y = -W - 1: a clipped vertex one step outside (gpu3d_gxclip1 CLXY: its X or Y and its W are rounded each on its own)
+static int edge() {
+    static const u32 V[][4] = {{0, 0, 256, 192}, {16, 32, 192, 128}, {0, 0, 256, 0}, {7, 9, 255, 191}, {200, 100, 1, 1}, {0, 0, 511, 255}, {3, 250, 300, 77}, {128, 0, 128, 96}};
+    u64 n = 0, bx = 0, by = 0; u32 wx = 0, wy = 0;
+    for (u32 W = 1; W < 0xFFFFFF; W += W < 300000 ? 1 : 97) for (auto& v : V) {
+        R a = oldu((s32)W + 1, -(s32)W - 1, 0, W, v[0], v[1], v[2], v[3]), b = newu((s32)W + 1, -(s32)W - 1, 0, W, v[0], (v[1] + v[3]) & 255, v[2], -(s32)v[3]); n++;
+        if (a.fx != b.fx) { bx++; wx = W; } if (a.fy != b.fy) { if (by++ < 5) printf("Y = -W - 1, W %u, height %u: DS %u, unit %u\n", W, v[3], a.fy, b.fy); wy = W; }
+    }
+    printf("edge: %llu cases, X = W + 1 wrong in %llu (largest W %u), Y = -W - 1 wrong in %llu (largest W %u)\n", (unsigned long long)n, (unsigned long long)bx, wx, (unsigned long long)by, wy); return bx || by;
+}
 int main(int c, char** v) {
+    VZ = getenv("VTXZ") != nullptr;
     if (c > 1 && !strcmp(v[1], "all")) return all();
+    if (c > 1 && !strcmp(v[1], "edge")) return edge();
     u64 n = c > 1 ? strtoull(v[1], 0, 0) : 100000000ull; if (c > 3) MUT = atoi(v[3]); if (c > 2) s ^= strtoull(v[2], 0, 0) * 0x9E3779B97F4A7C15ull;
     u64 bad = 0, badx = 0, bady = 0, badz = 0;
     for (u64 i = 0; i < n; i++) {

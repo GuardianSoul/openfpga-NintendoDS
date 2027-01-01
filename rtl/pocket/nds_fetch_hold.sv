@@ -34,9 +34,11 @@ module nds_fetch_hold #(
     parameter integer FIX = 0,
     parameter integer TS = 31, TL = 27, TG = 29, // (TS > TG > TL)
     parameter bit SQ = 0,                       // (core_top_ds LINK_FIX 8192) a save state waits for the game to end its save, not for the SD card (below)
+    parameter integer TKB = 0,                  // (core_top_ds T19) only t's bits from TKB up, counted by tk, one clock every 2^TKB: a time-out comes up to 2^TKB clocks sooner (19: 7 ms). 0: t counts every clock
     parameter [31:0] WIN = 32'h6040_0000        // the state's bridge window (4 MiB)
 ) (
     input  wire        clk, reset,              // clk_74a
+    input  wire        tk,                      // (TKB)
     input  wire        start, load,             // core_bridge_cmd: the Pocket asks (levels until the ack)
     input  wire        busy,                    // nds_ss: asked, not answered yet
     input  wire        prog,                    // nds_ss (a flop of the DS's clock): the program runs or has done a save, until the answer is out
@@ -55,7 +57,9 @@ module nds_fetch_hold #(
     wire prog_s, took_s;
     nds_sync #(.W(2)) s_prog (.clk(clk), .d({took, prog}), .q({took_s, prog_s}));
     reg isl = 1'b0, out = 1'b0, near = 1'b0, busy_d = 1'b0, rdo = 1'b0;
-    reg [TS:0] t = '0;
+    reg [TS-TKB:0] tc = '0;
+    wire [TS:0] t = (TS+1)'(tc) << TKB;
+    wire        t1 = TKB == 0 || tk;
     localparam bit RO = FIX & 1, WS = FIX >> 1 & 1, GS = FIX >> 2 & 1;
 `ifdef FH_T0_MUT
     wire t0 = 1'b0;                                                                // (mutant: an answer later than 2^TS loses the hold)
@@ -68,7 +72,13 @@ module nds_fetch_hold #(
 `ifdef FH_LAST_MUT
     wire last = bridge_rd && in;                                                   // (mutant: any read of the state)
 `else
-    wire last = bridge_rd && in && &bridge_addr[10:2] && {1'b0, bridge_addr[21:11]} + 12'd1 == pages;
+    // (the page + 1 is pages, without the adder: bit 0 differs, and each bit above differs where the one below went from 1 to 0)
+    wire [11:0] pg = {1'b0, bridge_addr[21:11]};
+`ifdef FHOLD_PAGE_MUT
+    wire last = bridge_rd && in && &bridge_addr[10:2] && (pg ^ pages ^ {pg[10:0], 1'b1}) == 12'd0;       // (mutant: where the one below was 1)
+`else
+    wire last = bridge_rd && in && &bridge_addr[10:2] && (pg ^ pages ^ {pg[10:0] & ~pages[10:0], 1'b1}) == 12'd0;
+`endif
 `endif
     wire poll = bridge_wr && bridge_addr[31:24] == 8'hF8 && bridge_addr[15:0] == 16'd0;    // the next host command
 `ifdef FH_TMR_MUT
@@ -86,7 +96,11 @@ module nds_fetch_hold #(
         rdo <= bridge_rd && !in;
         if (start || load) isl <= load;
         if (!(RO ? rr : out)) near <= 1'b0; else if (isl ? poll : last) near <= 1'b1;
-        t <= !(out || rr || ld || (WS || GS) && busy) || busy_d && !busy || (out || rr) && bridge_rd && in || FIX != 0 && (start || load || t0) ? '0 : t + 1'b1;
+`ifdef FH_TK_MUT
+        tc <= !(out || rr || ld || (WS || GS) && busy) || busy_d && !busy || (out || rr) && bridge_rd && in || FIX != 0 && (start || load || t0) ? '0 : tc + 1'b1;     // (mutant: every clock counts, 2^TKB times too fast)
+`else
+        tc <= !(out || rr || ld || (WS || GS) && busy) || busy_d && !busy || (out || rr) && bridge_rd && in || FIX != 0 && (start || load || t0) ? '0 : tc + (TS-TKB+1)'(t1);
+`endif
         out <= !reset && (rd_run || isl && busy_d && !busy || out && !done && !late && !other && !start && !load);
 `ifdef FH_RR_MUT
         rr <= RO && !reset && (rd_run || isl && busy_d && !busy || rr && !(isl ? done : near && t[TL]) && !late && !other && !start && !load);   // (mutant: as out)

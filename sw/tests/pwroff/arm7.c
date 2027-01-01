@@ -69,14 +69,27 @@ static u32 fl_write(u32 a, u32 v)
 #define SET_A 0x3FFE0u
 #define WIFI_A 0x3FAF0u
 
+/* the ARM7's RAM from this program's end to the stack: the boot program leaves it 0 (boot7.s), each switch-off below leaves it full */
+extern u32 __end[];
+#define WRAM_TOP ((volatile u32 *)0x0380FC00)
+
+static u32 wram_left(void)
+{
+    u32 n = 0;
+    for (volatile u32 *p = __end; p < WRAM_TOP; p++)
+        n |= *p;
+    return n;
+}
+
 int main(void)
 {
+    u32 wl = wram_left() != 0;
     MB->cmd = 0;
     MB->ack = 0;
     MB->val[0] = fl_word(SET_A);            /* what the last start wrote */
     /* what the last start left */
     MB->val[1] = (TM_CNT_H(1) != 0) << 0 | (DMA_CNT(2) != 0) << 1 | (IE != 0) << 2 | (R16(0x04000132) != 0) << 3 |
-                 (R32(0x04000400) != 0) << 4 | (R32(0x040004F0) != 0) << 5;
+                 (R32(0x04000400) != 0) << 4 | (R32(0x040004F0) != 0) << 5 | wl << 8;
     IPCSYNC = A7_READY << 8;
     u32 c;
     while ((c = MB->cmd) == 0)
@@ -98,6 +111,8 @@ int main(void)
     u32 w = fl_word(WIFI_A), ok = fl_write(WIFI_A, ~w) << 9;
     ok |= (fl_word(WIFI_A) == w) << 8;
     fl_write(SET_A, 0x5E770000 | ok | c);
+    for (volatile u32 *p = __end; p < WRAM_TOP; p++)
+        *p = 0xA5A5A5A5;
     pm_write(0, 0x4C);
     for (;;)
         ;

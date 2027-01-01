@@ -86,7 +86,7 @@ uint32_t rtl_to_melon(uint32_t c)
 
 struct RtlResult { Frame f; uint64_t cycles = 0; bool timeout = false; uint64_t pixels = 0;
                    uint64_t phase[8] = {}; uint64_t spans = 0, span_px = 0;
-                   uint64_t lph[192][8] = {}; int lpy = 0; size_t pf_i = 0;   // --line-profile: phases per line (the front's ps_line_y)
+                   uint64_t lph[G3D_LINES][8] = {}; int lpy = 0; size_t pf_i = 0;   // --line-profile: phases per line (the front's ps_line_y)
                    uint64_t tw_n = 0, tw_sum = 0, tw_max = 0;    // texel requests: request to answer (clocks)
                    int late = 0, late_first = -1; int64_t late_max = 0; int spilled = 0;
                    // G3D_HASH: every pixel out and texture/palette request with its clock (equal hashes from two
@@ -183,8 +183,12 @@ struct Cache2
 RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
 {
     RtlResult res;
-    res.f.assign(256 * 192, 0xDEADBEEF);
-    auto m = std::make_unique<Top>();
+    res.f.assign(256 * G3D_LINES, 0xDEADBEEF);
+    // G3D_KEEP: one raster for all scenes, reset only once, as in the console: the shadow stencil stays from frame to frame (the reference's too)
+    static const bool keep = getenv("G3D_KEEP");
+    static std::unique_ptr<Top> m;
+    const bool fresh = !m || !keep;
+    if (fresh) m = std::make_unique<Top>();
     std::mt19937 rng(seed);
 
     std::vector<PolyDerived> der;
@@ -196,7 +200,8 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
         res.cycles++;
     };
 
-    m->rst = 1; m->frame_start = 0; m->ps_valid = 0; m->tex_valid = 0; m->pal_valid = 0; m->tbl_we = 0;
+    m->l230 = G3D_LINES == 230;
+    m->rst = fresh; m->frame_start = 0; m->ps_valid = 0; m->tex_valid = 0; m->pal_valid = 0; m->tbl_we = 0;
     tick(); tick();
     m->rst = 0;
     m->dispcnt = sc.dispcnt & 0xFFFF;
@@ -227,13 +232,19 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
     std::deque<RBlk> rb;                        // RCACHE: blocks accepted on the port, in order
     uint64_t rc_tmiss = 0, rc_pmiss = 0;
     std::deque<std::pair<int, int64_t>> lreq;   // --lead: lines asked for, and when they may stream
-    std::vector<int64_t> lastpx(192, -1);
+    std::vector<int64_t> lastpx(G3D_LINES, -1);
     bool port_busy = false;
 #ifdef TCPAIR
     if (!tp) { tp = new Vnds_g3d_tcp; tp->rst = 1; for (int i = 0; i < 4; i++) { tp->clk = i & 1; tp->eval(); } tp->rst = 0; }
     int aborts = getenv("TCABORT") ? 1 + tprng() % 3 : 0;
     int64_t abort_at = tprng() % 60000;
     bool fs_wait = false;
+    // TCLATE (Fill Screen's 230 lines): the first frame has 230 lines, and the next one starts while its lines 192-229 are drawn (the raster is
+    // reset, as nds_gpu3d does) or right after its end (it is not); the frame after it has this bench's lines
+    static const bool late = getenv("TCLATE") != nullptr;
+    static uint64_t n_cut = 0, n_end = 0;
+    bool l_cut = late && tprng() % 4 != 0, l_end = late && !l_cut; int64_t late_at = -1;
+    if (late) { aborts = 0; m->l230 = 1; static const int rep = atexit(+[] { printf("late: %llu frames of 230 lines cut in lines 192-229, %llu ended before the next\n", (unsigned long long)n_cut, (unsigned long long)n_end); }); (void)rep; }
 #endif
     // one cycle of a cache: returns true (and the data) when it answers
     auto cstep = [&](CacheModel& c, bool& out, uint16_t& od, bool may_req) {
@@ -294,6 +305,7 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
 #elif defined(TCPAIR)
         // the pair's answers, and a restart
         bool give_up = aborts > 0 && (int64_t)res.cycles == abort_at;
+        if (l_cut && late_at >= 0 && (int64_t)res.cycles >= late_at) { give_up = true; l_cut = false; n_cut++; m->l230 = G3D_LINES == 230; }
         m->tex_valid = tp->t_valid; m->tex_data = tp->t_data; m->pal_valid = tp->p_valid; m->pal_data = tp->p_data;
         m->rst = give_up || tp->hold; m->frame_start = fs_wait && !m->rst;
         if (m->frame_start) fs_wait = false;
@@ -362,7 +374,7 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
         bool accept = m->ps_valid && m->ps_ready;
         res.phase[m->dbg_phase & 7]++;
         if (m->ps_line_req) res.lpy = m->ps_line_y;
-        if (res.lpy < 192) res.lph[res.lpy][m->dbg_phase & 7]++;
+        if (res.lpy < G3D_LINES) res.lph[res.lpy][m->dbg_phase & 7]++;
         res.spans += m->dbg_span;
         res.span_px += m->dbg_pixel;
         m->clk = 1; m->eval();
@@ -423,12 +435,17 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
         {
             res.omix(res.cycles << 24 | (uint64_t)m->px_y << 8 | m->px_x);
             res.omix(m->px_color);
-            res.f[m->px_y * 256 + m->px_x] = rtl_to_melon(m->px_color);
-            if (m->px_y < 192) lastpx[m->px_y] = res.cycles;
+            if (m->px_y < G3D_LINES) res.f[m->px_y * 256 + m->px_x] = rtl_to_melon(m->px_color);
+            if (m->px_y < G3D_LINES) lastpx[m->px_y] = res.cycles;
             res.pixels++;
         }
         if (m->frame_done) done = true;
 #ifdef TCPAIR
+        if (l_cut && late_at < 0 && m->px_valid && m->px_y >= 192) late_at = res.cycles + tprng() % 40000;
+        if (done && (l_cut || l_end)) {         // the 230-line frame ended: the next one without a reset
+            l_cut = l_end = false; n_end++; done = false; fs_wait = true; q.clear(); lreq.clear(); sp_gap = -1; m->l230 = G3D_LINES == 230;
+            std::fill(res.f.begin(), res.f.end(), 0xDEADBEEF); std::fill(lastpx.begin(), lastpx.end(), -1);
+        }
         if (give_up) {                  // the store starts over with the raster; so does everything recorded here
             q.clear(); lreq.clear(); sp_gap = -1; fs_wait = true; done = false; aborts--; tp_abort++;
             abort_at = res.cycles + 1 + tprng() % 60000;
@@ -442,20 +459,33 @@ RtlResult render_rtl(const Scene& sc, int maxlat, bool all_polys, uint32_t seed)
     printf("     rcache: texture misses %llu, palette misses %llu\n", (unsigned long long)rc_tmiss, (unsigned long long)rc_pmiss);
 #endif
     if (g_c2) printf("     cache2: texture misses %llu, palette misses %llu\n", (unsigned long long)c2tex.misses, (unsigned long long)c2pal.misses);
-    for (int y = 0; y < 192; y++) {
+    for (int y = 0; y < G3D_LINES; y++) {
         int64_t dl = (48 + (int64_t)y) * LINE;
         if (lastpx[y] > dl) { if (res.late_first < 0) res.late_first = y; res.late++; res.late_max = std::max(res.late_max, lastpx[y] - dl); }
     }
     res.timeout = !done;
-    m->final();
+    if (!keep) m->final();
     return res;
+}
+
+// G3D_RAW=DIR: the RTL's picture as the DS's capture has it (15-bit color, bit 15: alpha not 0), DIR/<scene>.raw
+void write_raw(const std::string& path, const Frame& f)
+{
+    FILE* o = fopen(path.c_str(), "wb");
+    if (!o) return;
+    for (uint32_t w : f)
+    {
+        uint16_t c = (w >> 1 & 31) | (w >> 9 & 31) << 5 | (w >> 17 & 31) << 10 | ((w >> 24 & 31) ? 0x8000 : 0);
+        fwrite(&c, 2, 1, o);
+    }
+    fclose(o);
 }
 
 void write_ppm(const std::string& path, const Frame& f)
 {
     FILE* o = fopen(path.c_str(), "wb");
     if (!o) return;
-    fprintf(o, "P6 256 192 255\n");
+    fprintf(o, "P6 256 %d 255\n", G3D_LINES);
     for (uint32_t p : f)
     {
         unsigned char c[3] = {(unsigned char)((p & 63) << 2), (unsigned char)(((p >> 8) & 63) << 2),
@@ -596,7 +626,7 @@ int main(int argc, char** argv)
         else g = render_golden(sc);
         RtlResult r = render_rtl(fsame, maxlat, all_polys, 1234 + si);
         int bad = 0;
-        for (int i = 0; i < 256 * 192; i++)
+        for (int i = 0; i < 256 * G3D_LINES; i++)
             if (g[i] != r.f[i])
             {
                 if (bad < 8)
@@ -623,18 +653,19 @@ int main(int argc, char** argv)
                    (unsigned long long)r.phase[1], (unsigned long long)r.phase[2], (unsigned long long)r.phase[3],
                    (unsigned long long)r.phase[4], (unsigned long long)r.phase[5], (unsigned long long)r.phase[6]);
         if (line_profile)
-            for (int y = 0; y < 192; y += 8) {
+            for (int y = 0; y < G3D_LINES; y += 8) {
                 printf("     lines %3d-%3d:", y, y + 7);
                 for (int k = 2; k <= 6; k++) { uint64_t t = 0; for (int j = y; j < y + 8; j++) t += r.lph[j][k]; printf(" %c %6llu", "  sepf  "[k], (unsigned long long)(t / 8)); }
                 printf("  (per line: stream edge span pixel final)\n");
             }
         if (profile && r.tw_n)
             printf("     texel wait %.2f (max %llu) over %llu requests\n", (double)r.tw_sum / r.tw_n, (unsigned long long)r.tw_max, (unsigned long long)r.tw_n);
+        if (getenv("G3D_RAW")) write_raw(std::string(getenv("G3D_RAW")) + "/" + sc.name + ".raw", r.f);
         if (bad || r.timeout || getenv("G3D_PPM"))   // G3D_PPM: the images of passing scenes too
         {
             fails += bad || r.timeout;
-            Frame d(256 * 192);
-            for (int i = 0; i < 256 * 192; i++) d[i] = g[i] == r.f[i] ? 0 : 0x003F3F3F;
+            Frame d(256 * G3D_LINES);
+            for (int i = 0; i < 256 * G3D_LINES; i++) d[i] = g[i] == r.f[i] ? 0 : 0x003F3F3F;
             write_ppm(outdir + "/" + sc.name + "_golden.ppm", g);
             write_ppm(outdir + "/" + sc.name + "_rtl.ppm", r.f);
             write_ppm(outdir + "/" + sc.name + "_diff.ppm", d);

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -24,9 +25,9 @@ RTL = ['arm/arm_pkg.sv', 'arm/arm_regfile.sv', 'arm/arm_mul.sv', 'arm/arm_thumb.
        'sys/sys_ram.sv', 'sys/sys_irq.sv', 'ds/nds_dsp_add.sv', 'ds/nds_dsp_add2.sv', 'sys/sys_timers.sv', 'sys/sys_ipc.sv', 'sys/sys_math.sv', 'sys/sys_dma.sv',
        'sys/nds_sys.sv', 'gpu2d/gpu2d_pkg.sv', 'gpu2d/gpu2d_ram.sv', 'gpu2d/gpu2d_cache.sv', 'gpu2d/gpu2d_bg.sv',
        'gpu2d/gpu2d_obj.sv', 'gpu2d/gpu2d.sv', 'sound/sound_ram.sv', 'sound/sound.sv',
-       'ds/nds_ram.sv', 'ds/nds_lcache.sv', 'ds/nds_arm7_port.sv', 'ds/nds_arm7_port_min.sv', 'ds/nds_fabric.sv', 'ds/nds_vram.sv', 'ds/nds_io.sv', 'ds/nds_disp_refs.sv', 'ds/nds_disp.sv',
+       'ds/nds_ram.sv', 'ds/nds_lcache.sv', 'ds/nds_arm7_port.sv', 'ds/nds_arm7_port_min.sv', 'ds/nds_fabric.sv', 'ds/nds_vram.sv', 'ds/nds_io.sv', 'ds/nds_disp_refs.sv', 'ds/nds_disp.sv', 'ds/nds_vslot.sv', 'ds/nds_ff.sv',
        'gpu3d/gpu3d_pkg.sv', 'gpu3d/gpu3d_div4.sv', 'gpu3d/gpu3d_ram.sv', 'gpu3d/gpu3d_edge.sv', 'gpu3d/gpu3d_front.sv', 'gpu3d/gpu3d_fpass.sv', 'gpu3d/gpu3d_raster.sv',
-       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxrom_up3mc.sv', 'gpu3d/gpu3d_gxrom_up3mf.sv', 'gpu3d/gpu3d_gxrom_up3mfn.sv', 'gpu3d/gpu3d_gxrom_up3mv.sv', 'gpu3d/gpu3d_gxrom_up3ml.sv', 'gpu3d/gpu3d_gxrom_up3mu.sv', 'gpu3d/gpu3d_gxrom_up3mt.sv', 'gpu3d/gpu3d_gxrom_up3mtn.sv', 'gpu3d/gpu3d_gxrom_up3mx.sv', 'gpu3d/gpu3d_gxrom_up3my.sv', 'gpu3d/gpu3d_gxrom_up3mz.sv', 'gpu3d/gpu3d_gxclip.sv', 'gpu3d/gpu3d_gxcull.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
+       'gpu3d/gpu3d_gxu_pkg.sv', 'gpu3d/gpu3d_gxrom.sv', 'gpu3d/gpu3d_gxrom_us.sv', 'gpu3d/gpu3d_gxrom_ul.sv', 'gpu3d/gpu3d_gxrom_uv.sv', 'gpu3d/gpu3d_gxrom_uw.sv', 'gpu3d/gpu3d_gxrom_uf.sv', 'gpu3d/gpu3d_gxrom_up1.sv', 'gpu3d/gpu3d_gxrom_up2.sv', 'gpu3d/gpu3d_gxrom_up3.sv', 'gpu3d/gpu3d_gxrom_up3m.sv', 'gpu3d/gpu3d_gxrom_up3mc.sv', 'gpu3d/gpu3d_gxrom_up3mf.sv', 'gpu3d/gpu3d_gxrom_up3mfn.sv', 'gpu3d/gpu3d_gxrom_up3mv.sv', 'gpu3d/gpu3d_gxrom_up3ml.sv', 'gpu3d/gpu3d_gxrom_up3mu.sv', 'gpu3d/gpu3d_gxrom_up3mt.sv', 'gpu3d/gpu3d_gxrom_up3mtn.sv', 'gpu3d/gpu3d_gxrom_up3mx.sv', 'gpu3d/gpu3d_gxrom_up3my.sv', 'gpu3d/gpu3d_gxrom_up3mz.sv', 'gpu3d/gpu3d_gxrom_up3mz2.sv', 'gpu3d/gpu3d_gxrom_up3mz3.sv', 'gpu3d/gpu3d_gxrom_up3mz4.sv', 'gpu3d/gpu3d_gxrom_up3mz5.sv', 'gpu3d/gpu3d_gxrom_up3mz6.sv', 'gpu3d/gpu3d_gxrom_up3mz7.sv', 'gpu3d/gpu3d_gxclip.sv', 'gpu3d/gpu3d_gxcull.sv', 'gpu3d/gpu3d_gxlight.sv', 'gpu3d/gpu3d_gxvfin.sv', 'gpu3d/gpu3d_gxfin.sv', 'gpu3d/gpu3d_gxdiv.sv', 'gpu3d/gpu3d_gxfront.sv', 'gpu3d/gpu3d_gxeng.sv', 'gpu3d/gpu3d_gxsort.sv', 'gpu3d/gpu3d_geom.sv', 'ds/nds_blk_arb.sv', 'ds/nds_g3d_plane.sv', 'ds/nds_l3d_xscroll.sv', 'ds/nds_fr_arb.sv', 'ds/nds_mr_arb.sv', 'ds/nds_g3d_store.sv', 'ds/nds_g3d_ring.sv', 'ds/nds_gpu3d.sv',
        'ds/nds_cart.sv', 'ds/nds_gbaslot.sv', 'ds/nds_spi.sv', 'ds/nds_rtc.sv', 'ds/nds_rtc_fw.sv', 'ds/nds_wifi.sv', 'ds/nds_wifi_mc.sv', 'ds/nds_top.sv',
        'pocket/nds_sig.sv', 'pocket/nds_cdc.sv', 'pocket/nds_sdram_mc.sv', 'pocket/nds_sdram_bus.sv', 'pocket/nds_apf_host.sv', 'pocket/nds_fetch_hold.sv', 'pocket/nds_save_read.sv', 'pocket/nds_ss.sv',
        'pocket/nds_cart_cache.sv', 'pocket/nds_cart_scpu.sv', 'pocket/nds_gba_cart.sv', 'pocket/nds_bport_share.sv', 'pocket/nds_diag.sv', 'pocket/nds_diag_lat.sv', 'pocket/nds_diag_xmem.sv', 'pocket/nds_bus_tests.sv', 'pocket/nds_log.sv', 'pocket/psx_pocket_pad_combo.sv',
@@ -75,6 +76,35 @@ def import_images(d, out):
             f'+imp_blk={w(blk):x}', f'+imp_blkn={(blkn + 3) // 4:x}', f'+imp_stubn={imp.get("stub", [0])[0] // 4:x}']
 
 
+def ss_check(plus, prog):
+    """A save state, the save program and +ss_rest must mean the same length of main RAM (sw/savestate/build.sh MAIN=). If not, the program
+    refuses the state and the run shows nothing of a load. Returns what is wrong, or None."""
+    p = dict((x.split('=', 1) + [''])[:2] for x in plus)
+    if not p.keys() & {'ss_save', 'ss_load', 'ss_wake'}:
+        return None
+    rest = int(p.get('ss_rest') or 0) or 0x400000
+    n = {'+ss_rest' if p.get('ss_rest') else 'no +ss_rest (all of main RAM)': rest}
+    k = prog.find(struct.pack('<I', 0x47464353))                    # (ss9.c cfg; a program from before it has none: not checked)
+    if k >= 0:
+        n["the save program's cfg[1]"] = struct.unpack_from('<I', prog, k + 4)[0]
+    f = Path(p.get('ss_in') or '')
+    if p.keys() & {'ss_load', 'ss_wake'} and 'ss_again' not in p:   # (+ss_again: the run itself makes the state first; the bench checks it)
+        if not f.is_file():
+            return f'+ss_in: no file {f}'
+        with open(f) as h:
+            w = [int(next(h), 16) for _ in range(6)]
+        if w[0] != 0x5353444E:
+            return f'+ss_in: {f} is no save state (first word {w[0]:08x})'
+        n["the state's main_bytes"] = w[5]
+        if rest != 0x400000 and not Path(f'{f}.main').is_file():
+            return f'+ss_rest: no file {f}.main, the rest of main RAM'
+    if len(set(n.values())) > 1:
+        want = n.get("the state's main_bytes", rest)
+        return ('the save state, the save program and +ss_rest do not fit together: ' + ', '.join(f'{a} {b}' for a, b in n.items())
+                + f'.\nThe program would refuse the state. Build it with MAIN={want} sw/savestate/build.sh DIR OUT, give it as --ss-prog, and set +ss_rest to the same')
+    return None
+
+
 def main():
     # Disk guard: the shared Desktop disk filled up three times on 2026-11-06.
     # Sim builds take 1-4 GB each; stop here rather than fill the disk.
@@ -83,7 +113,8 @@ def main():
         sys.exit(f'only {free_gb:.0f} GB free on the disk (need 30): delete finished '
                  'sim builds, or wait for the hourly nds-disk-prune timer')
     ap = argparse.ArgumentParser()
-    ap.add_argument('--tools', default=str(Path.cwd() / 'build/tools/oss-cad-suite/bin'))
+    # SIM_TOOLS=tools/clang: the same Verilator, its C++ compiled by clang (seconds where GCC 16 needs from minutes to over an hour)
+    ap.add_argument('--tools', default=os.environ.get('SIM_TOOLS') or str(Path.cwd() / 'build/tools/oss-cad-suite/bin'))
     ap.add_argument('--rom', default=str(ROOT / 'build/ds-tests/hello.nds'))
     ap.add_argument('--roms-dir', default=str(Path.home() / 'Git/NDS_Pocket/roms'))
     ap.add_argument('--frames', type=int, default=25)
@@ -135,6 +166,9 @@ def main():
     ap.add_argument('--ss-prog', help='the save states\' program (sw/savestate/ss.bin)')
     ap.add_argument('--plus', action='append', default=[], help='an extra plusarg for the testbench (e.g. --plus g3dperf); repeatable')
     a = ap.parse_args()
+    ssp = (Path(a.ss_prog) if a.ss_prog else ROOT / 'sw/savestate/ss.bin').read_bytes()
+    if e := ss_check(a.plus, ssp):
+        sys.exit('run.py: ' + e)
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     obj = (Path(a.obj_root).resolve() if a.obj_root else out) / (('obj_fst' if a.fst else 'obj') + (f'_t{a.threads}' if a.threads != 1 else '') + ('_nodebug' if a.nodebug else '')
@@ -186,7 +220,6 @@ def main():
     boot = (ROOT / 'sw/boot/bootrom.bin').read_bytes()
     scpu = (Path(a.scpu) if a.scpu else ROOT / 'sw/scpu/cache.bin').read_bytes()
     # the boot ROM slot (ID 12, nds_boot.bin as tools/ds/package.py: the boot ROM, then SERV's firmware)
-    ssp = (Path(a.ss_prog) if a.ss_prog else ROOT / 'sw/savestate/ss.bin').read_bytes()
     write_hex(out / 'boot.hex', boot.ljust(8192, b'\0') + scpu.ljust(24576, b'\0') + ssp.ljust(16384, b'\0'))
     plus = [f'+rom={out / "rom.hex"}', f'+romsize={len(rom)}', f'+bios9={out / "bios9.hex"}',
             f'+bios7={out / "bios7.hex"}', f'+fw={out / "firmware.hex"}', f'+boot={out / "boot.hex"}',

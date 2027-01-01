@@ -69,7 +69,7 @@ module tb_settings;
     wire [2:0] pip_alpha;
 
     wire [1:0] layout;
-    wire touch, cursor, pen;
+    wire touch, cursor, pen, blow;
     wire [7:0] cx, cy, px, py;
     wire [15:0] ds_keys;
     wire tp_setup;                                   // Touch: Mark Points running (the menu action)
@@ -80,7 +80,7 @@ module tb_settings;
                set_b[SET_B_IN_TOUCH_MODE_BIT +: 4], set_b[SET_A_IN_TOUCH_MODE_BIT +: 4]}),
         .dpad(set_b[SET_DPAD_CURSOR_BIT +: 2]), .rotation(screen_rotation),
         .layout_set(2'd0), .set_new(1'b0),
-        .layout, .touch, .cursor, .pen, .cur_x(cx), .cur_y(cy), .pen_x(px), .pen_y(py), .ds_keys,
+        .layout, .touch, .cursor, .pen, .cur_x(cx), .cur_y(cy), .pen_x(px), .pen_y(py), .ds_keys, .blow(blow),
         .setup_t(set_b[SET_SETUP_POINTS_BIT]), .setup(tp_setup),
         .io_we1(ctl_we1), .io_wd(ctl_wd),
         .pip_on(pip_on), .focus_on(focus_on), .focus_bot(focus_bot), .pip_show(pip_show), .pip_pos(pip_pos), .pip_alpha(pip_alpha));
@@ -146,16 +146,18 @@ module tb_settings;
     initial begin
         wait_clk(10); reset = 0; wait_clk(40);
         check("default layout", layout, 0);
-        // SELECT Combos default: SELECT+R next layout, SELECT+L previous, SELECT + A/B/X/Y touch mode
+        // SELECT Combos default: SELECT+R next layout, SELECT+L previous, SELECT + A touch mode (2026-12-28; all four face buttons before)
         combo(K_R);                    check("SELECT+R next layout", layout, 1);
         combo(K_R); combo(K_R);        check("layout wraps forward", layout, 0);
         combo(K_L);                    check("SELECT+L previous layout (wraps back)", layout, 2);
         combo(K_L);                    check("SELECT+L previous layout", layout, 1);
         combo(K_L);                    check("SELECT+L back to stacked", layout, 0);
         // the toggling press is held back from the game while SELECT is down
-        press(K_SEL); press(K_Y);      check("SELECT+Y: Y held back", ds_keys[K_Y], 0);
-        release_(K_Y); release_(K_SEL); wait_clk(8);
-        check("SELECT+Y touch mode", touch, 1);
+        press(K_SEL); press(K_A);      check("SELECT+A: A held back", ds_keys[K_A], 0);
+        release_(K_A); release_(K_SEL); wait_clk(8);
+        check("SELECT+A touch mode", touch, 1);
+        press(K_SEL); press(K_X); press(K_B); press(K_Y); check("SELECT + B, X, Y are the game's", {ds_keys[K_X], ds_keys[K_B], ds_keys[K_Y], ds_keys[K_SEL]}, 4'b1111);
+        release_(K_Y); release_(K_B); release_(K_X); release_(K_SEL); wait_clk(8); check("... and touch mode stays", touch, 1);
         press(K_RIGHT); frames(5); release_(K_RIGHT);
         check("normal speed: 3 px/frame", cx, 128 + 15);
         press(K_A);                    check("A is the pen", pen, 1);
@@ -170,14 +172,14 @@ module tb_settings;
         setting(SET_DPAD_CURSOR_IDX, 1);   // Slow
         press(K_DOWN); frames(4); release_(K_DOWN);
         check("slow speed: 1 px/frame", cy, 96 - 14);
-        combo(K_B);                    check("SELECT+B touch off", touch, 0);
+        combo(K_A);                    check("SELECT+A touch off", touch, 0);
         press(K_A);                    check("A reaches the game", ds_keys[K_A], 1);
         release_(K_A);
-        combo(K_X);                    check("SELECT+X touch on", touch, 1);
+        combo(K_A);                    check("SELECT+A touch on", touch, 1);
         combo(K_A);                    check("SELECT+A touch off", touch, 0);
         check("layout untouched by the touch combos", layout, 0);
         // top only (layout 1, from stacked 0 -> SELECT+R): normal controls, touch kept but not applied
-        combo(K_Y);                    check("touch on in stacked", touch, 1);
+        combo(K_A);                    check("touch on in stacked", touch, 1);
         check("cursor shown after the toggle", cursor, 1);
         combo(K_R);                    check("top only", layout, 1);
         check("top only: no touch", touch, 0);
@@ -194,18 +196,18 @@ module tb_settings;
         // the Touch Toggle in top only shows the stacked screens, and top only again when touch mode is turned off (the maintainer,
         // 2026-12-17); a layout chosen meanwhile stays
         combo(K_L);                    check("top only, touch mode kept", {layout, touch}, {2'd1, 1'b0});
-        combo(K_X);                    check("the toggle in top only: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
-        combo(K_X);                    check("touch off: top only again", {layout, touch}, {2'd1, 1'b0});
-        combo(K_X);                    check("and again: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
+        combo(K_A);                    check("the toggle in top only: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
+        combo(K_A);                    check("touch off: top only again", {layout, touch}, {2'd1, 1'b0});
+        combo(K_A);                    check("and again: stacked, touch on", {layout, touch}, {2'd0, 1'b1});
         combo(K_L);                    check("bottom only chosen, touch stays on", {layout, touch}, {2'd2, 1'b1});
-        combo(K_X);                    check("touch off: the chosen layout stays", {layout, touch}, {2'd2, 1'b0});
+        combo(K_A);                    check("touch off: the chosen layout stays", {layout, touch}, {2'd2, 1'b0});
         // the cursor hides 180 DS frames (3 s) after its last use
-        combo(K_B);                    check("touch on again", touch, 1);
+        combo(K_A);                    check("touch on again", touch, 1);
         frames(179); wait_clk(2);      check("cursor still shown at 179 frames", cursor, 1);
         frames(1); wait_clk(2);        check("cursor hidden at 180 frames", cursor, 0);
         press(K_UP); frames(1); release_(K_UP);
         check("moving shows the cursor again", cursor, 1);
-        combo(K_B);                    check("touch off before analog", touch, 0);
+        combo(K_A);                    check("touch off before analog", touch, 0);
         // analog sticks: ignored on the handheld (type 1), the left stick as the D-pad with type 3
         joy = 32'h8080_8010; frames(1); wait_clk(8);
         check("handheld: the stick is no D-pad", ds_keys[2], 0);
@@ -254,7 +256,7 @@ module tb_settings;
             setting(SET_SCREEN_MODE_IDX, 5);      // Rotate CCW (the old Left)
             press(K_UP); check("rotated: Up still reaches the game", ds_keys[3:0], 4'b0001);
             release_(K_UP);
-            combo(K_Y);
+            combo(K_A);
             x0 = cx; y0 = cy;
             press(K_UP); frames(1); release_(K_UP);
             check("Left rotation: D-pad Up is DS Right (x)", cx, x0 + 3);
@@ -270,7 +272,7 @@ module tb_settings;
             check("rotated pen follows cursor (x)", px, cx);
             check("rotated pen follows cursor (y)", py, cy);
             release_(K_A);
-            combo(K_Y);
+            combo(K_A);
             ctype = 4'h3;
             joy = 32'h00F0_8080; frames(1); wait_clk(8);  // screen delta (+10, -11)
             x0 = cx; y0 = cy;
@@ -300,10 +302,10 @@ module tb_settings;
         check("L/R Off: R passes with SELECT", ds_keys[K_R], 1);
         release_(K_R); release_(K_SEL); wait_clk(8);
         check("L/R Off: layout unchanged", layout, 0);
-        press(K_SEL); press(K_Y);      check("L/R Off: SELECT+Y held back", ds_keys[K_Y], 0);
-        release_(K_Y); release_(K_SEL); wait_clk(8);
-        check("L/R Off: SELECT+Y still toggles touch", touch, 1);
-        combo(K_Y);                    check("L/R Off: SELECT+Y toggles touch off", touch, 0);
+        press(K_SEL); press(K_A);      check("L/R Off: SELECT+A held back", ds_keys[K_A], 0);
+        release_(K_A); release_(K_SEL); wait_clk(8);
+        check("L/R Off: SELECT+A still toggles touch", touch, 1);
+        combo(K_A);                    check("L/R Off: SELECT+A toggles touch off", touch, 0);
         // SELECT + A/B/X/Y Off (L/R on): A/B/X/Y reach the game with SELECT, touch stays; SELECT+R still steps on
         setting(SET_SELECT_LR_IDX, 0);
         setting(SET_SELECT_ABXY_IDX, 1);
@@ -328,7 +330,7 @@ module tb_settings;
         // gestures (A/B/X/Y in Touch Mode): one point a frame from the cursor, the pen up after the last
         setting(SET_SELECT_LR_IDX, 0);
         setting(SET_SELECT_ABXY_IDX, 0);
-        combo(K_Y);                    check("gestures: touch on", touch, 1);
+        combo(K_A);                    check("gestures: touch on", touch, 1);
         setting(SET_DPAD_CURSOR_IDX, 3);   // Fast: 6 px a frame
         press(K_LEFT_); frames(60); release_(K_LEFT_);
         press(K_UP); frames(40); release_(K_UP);
@@ -457,6 +459,25 @@ module tb_settings;
             release_(K_B); release_(K_A); frames(10); wait_clk(2);  // (Rub repeats; it ends at its 8th point)
             check("takeover: the pen goes up", pen, 0);
         end
+        // Blow (2026-12-28): the microphone hears it while the button is held in touch mode; no pen, and the game doesn't get the button
+        setting(SET_B_IN_TOUCH_MODE_IDX, 9);
+        check("Blow: silent", blow, 0);
+        frames(200); wait_clk(2); check("Blow: the cursor hidden before it", cursor, 0);
+        press(K_B); frames(2); wait_clk(2);
+        check("Blow: the cursor shows", cursor, 1); check("Blow: B blows", blow, 1); check("Blow: no pen", pen, 0); check("Blow: B held back", ds_keys[K_B], 0);
+        press(K_A); frames(2); wait_clk(2);
+        check("Blow: a gesture beside it", {pen, blow}, 3);
+        release_(K_A); release_(K_B); wait_clk(2); check("Blow: silent once released", blow, 0);
+        frames(18); wait_clk(2); check("Blow: the circle is over", pen, 0);
+        setting(SET_B_IN_TOUCH_MODE_IDX, 8); press(K_B); check("Blow: Rub doesn't blow", blow, 0); release_(K_B); frames(12); wait_clk(2);
+        setting(SET_B_IN_TOUCH_MODE_IDX, 1); press(K_B); check("Blow: Touch doesn't blow", blow, 0); release_(K_B);
+        setting(SET_B_IN_TOUCH_MODE_IDX, 9);
+        combo(K_A); press(K_B); wait_clk(2);
+        check("Blow: silent with touch mode off", blow, 0); check("Blow: B reaches the game with touch mode off", ds_keys[K_B], 1);
+        release_(K_B); combo(K_A); fw(14); press(K_B); wait_clk(2);
+        check("Blow: Mark Points runs", tp_setup, 1); check("Blow: silent in Mark Points", blow, 0);
+        release_(K_B); fw(15); check("Blow: Mark Points over", tp_setup, 0); check("Blow: touch mode still on", touch, 1);
+        setting(SET_B_IN_TOUCH_MODE_IDX, 8);
         // Button: the button reaches the game in touch mode, no pen
         setting(SET_A_IN_TOUCH_MODE_IDX, 0);
         press(K_A); frames(1); wait_clk(2);
@@ -519,6 +540,11 @@ module tb_settings;
         combo3();                      check("reset: stacked", layout, 0);
         combo(K_R); combo(K_R);        check("two steps: bottom only", layout, 2);
         combo3();                      check("reset: stacked again", layout, 0);
+        combo3();                      check("SELECT + L + R: back to the bottom screen", layout, 2);
+        combo3();                      check("... and stacked", layout, 0);
+        combo(K_R); combo3();          check("top only, then stacked", layout, 0);
+        combo3();                      check("SELECT + L + R: back to the top screen", layout, 1);
+        combo3();                      check("... and stacked", layout, 0);
         // the pair pressed together is one reset and no layout step from either shoulder
         combo(K_R);                    check("no-step setup: top only", layout, 1);
         keys[K_SEL] = 1; keys[K_L] = 1; keys[K_R] = 1; wait_clk(8);
@@ -637,12 +663,13 @@ module tb_settings;
         combo(K_R);                                  check("setup: SELECT + R cancels it", tp_setup, 0);
         check("setup: SELECT + R did its normal thing", layout, 1);
         fw(14);                                      check("setup in top only: touch works", touch, 1);
-        combo3();                                    check("setup: SELECT + L + R cancels it", tp_setup, 0);
+        combo3();                                    check("setup: SELECT + L + R cancels it", tp_setup, 0); check("setup: ... from top only: stacked", layout, 0);
+        fw(14); combo3();                            check("setup from the stacked screens: they stay", {tp_setup, layout}, 0);
         check("setup: SELECT + L + R reset the layout", layout, 0);
         check("setup: a cancel leaves touch mode on", touch, 1);
         fw(14); fw(15);                              check("setup: the firmware ends it", tp_setup, 0);
         check("setup: ending did not step the layout", layout, 0); check("setup: touch mode stays on", touch, 1);
-        fw(14); combo(K_Y);                          check("setup: Touch Toggle cancels it", tp_setup, 0);
+        fw(14); combo(K_A);                          check("setup: Touch Toggle cancels it", tp_setup, 0);
         check("setup: Touch Toggle turned touch mode off", touch, 0);
         // Screen Toggle Off: the shoulders reach the game, so SELECT + L + R is no combo there
         setting(SET_SELECT_LR_IDX, 1);
@@ -656,7 +683,7 @@ module tb_settings;
         // cursor; the buttons that touch are still held back
         setting(SET_DPAD_CURSOR_IDX, 0);             // None
         check("D-Pad Cursor: 0 crosses", set_b[SET_DPAD_CURSOR_BIT +: 2], 0);
-        if (!touch) combo(K_Y);                     // (leaving setup no longer turns touch mode off, so the
+        if (!touch) combo(K_A);                     // (leaving setup no longer turns touch mode off, so the
         check("touch on for the D-pad test", touch, 1);   // state above may already be on)
         begin
             int cy0;
@@ -672,7 +699,7 @@ module tb_settings;
             release_(K_UP); wait_clk(2);
             check("D-Pad Normal: the cursor moves up", cy != cy0, 1);
         end
-        combo(K_Y);                                  check("touch off again", touch, 0);
+        combo(K_A);                                  check("touch off again", touch, 0);
         setting(SET_DPAD_CURSOR_IDX, 2);
         if (errors == 0) $display("TEST PASSED"); else $display("TEST FAILED (%0d)", errors);
         $finish;

@@ -94,12 +94,14 @@ t fab_off    pass "${B[@]}" fab off   main ""
 t fab_ra1    pass "${B[@]}" fab ra1   main RA_ADD1
 t fab_sqm    pass "${B[@]}" fab sqm   ss   SQ_M10K
 t fab_pwsd   pass "${B[@]}" fab pwsd  main PWSD
+t fab_snj    pass "${B[@]}" fab snj   main "" SN_JUNK              # (the sound's address without its copy, nds_top GL_CUT 16384: anything between two requests; docs/results/room-copies-20261230)
 t fab_207    pass "${B[@]}" fab c207  main "RA_ADD1 PWSD"          # (the card: GL_CUT 207 has no 32)
 t fab_all    pass "${B[@]}" fab all   main "RA_ADD1 SQ_M10K PWSD"
 t fab_all_ss pass "${B[@]}" fab allss ss   "RA_ADD1 SQ_M10K PWSD"
 t fab_ra1_m  fail "${B[@]}" fab ra1m  main RA_ADD1 FAB_RA1_MUT
 t fab_sqm_m  fail "${B[@]}" fab sqmm  ss   SQ_M10K FAB_SQM_MUT
 t fab_pwsd_m fail "${B[@]}" fab pwsdm main PWSD    FAB_PWSD_MUT
+t fab_snj_m  fail "${B[@]}" fab snjm  main "" SN_JUNK_MUT
 
 # ---- the timers without adders (GL_CUT 4): clock by clock, every pin
 n=1000000; [ -z "$q" ] || n=200000

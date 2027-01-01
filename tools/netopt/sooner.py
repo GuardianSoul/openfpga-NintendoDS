@@ -7,6 +7,11 @@ becomes one cell in which s chooses:  o = s ? o with s = 1 : o with s = 0.  With
 inputs, become wires, are the same for both values or exist already; cells with one reader are taken into it where that
 needs six inputs or fewer; what only the old chain needed goes. o keeps its name and its function.
 
+Where two to five nets are late together, no single one can go round. Then the cells near o are taken as one function of up to LEAVES nets, and split
+again so that all late ones go straight into o's cell:  o = top(late nets, h1(early nets), h2(early nets)).  That works where the late nets see at most four
+different functions, whatever the early ones are (Ashenhurst and Curtis); h1 and h2 say which. The ARM9's instruction tags are the example: a way is picked by four
+late comparisons and by what a fill and the valid bit say, which are early; three cells in a row become two.
+
 Which nets. HOT (hotlist.py) names the registers and the block inputs that were short of time in placed fits, each with its
 limit: how late the estimate of the delays may find it before a fit has none to spare. The limit less the estimate is an
 end's room. In nine fits, each foretold by the others, about 1.3 in 1,000 ends with 1 ns of room failed, and e times fewer
@@ -24,20 +29,22 @@ Nothing gets later but for a net more or less to drive. No path the timing analy
 is known where all values of its unknown inputs give the same. Take any mix of 0, 1 and unknown for which the old chain
 knows o. Where s is known, the cells built for that value are the old ones with s in place, and the cell that chooses
 reads only them. Where s is unknown the old chain knew o whatever s is, so both sides are known and the same, and the
-choosing cell gives that. Logic behind an asynchronous input or a pin stays as it is.
+choosing cell gives that. The split round several late nets has no such reason, so each one is tried with every mix of 0, 1 and unknown
+on the nets that can be unknown (known3) before it is made. Logic behind an asynchronous input or a pin stays as it is.
 seqeq.py proves the result; OUT.vqm.cuts names, for each net, the nets over which old and new are the same."""
-import sys, os, re, collections, heapq, math, time, pickle, multiprocessing
+import sys, os, re, collections, heapq, itertools, math, time, pickle, multiprocessing
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nl import NL, DIN, LOUT, LC, CONST, local_tt, emit
 from late import Late, PIN, SETUP, BLOCK, CARRY_IN, CARRY_BIT, CARRY_OUT
 import resplit
 def setting(k, d): return type(d)(os.environ.get(k, d))
 NEED, SPREAD = setting('NETOPT_SOON_NEED', 2.7), setting('NETOPT_SOON_SPREAD', .3)
-ALMS, WORTH, ROUNDS = setting('NETOPT_SOON_ALMS', 60.0), setting('NETOPT_SOON_WORTH', .2), setting('NETOPT_SOON_ROUNDS', 12)
+ALMS, WORTH, ROUNDS = setting('NETOPT_SOON_ALMS', 120.0), setting('NETOPT_SOON_WORTH', .2), setting('NETOPT_SOON_ROUNDS', 12)
 STEP, RISK = setting('NETOPT_SOON_STEP', 16.0), setting('NETOPT_SOON_RISK', .65)
+LAST, LEAVES = setting('NETOPT_SOON_LAST', 1), setting('NETOPT_SOON_LEAVES', 11)
 CELLS, BACK, NEAR, LEAST = setting('NETOPT_SOON_CELLS', 14), setting('NETOPT_SOON_BACK', 16), setting('NETOPT_SOON_NEAR', .8), setting('NETOPT_SOON_LEAST', .1)
 cost = resplit.cost; NEVER = 1e6
-VAR = {(i, k): sum(1 << a for a in range(1 << k) if (a >> i) & 1) for k in range(8) for i in range(k)}
+VAR = {(i, k): sum(1 << a for a in range(1 << k) if (a >> i) & 1) for k in range(max(8, LEAVES + 1)) for i in range(k)}
 def slim(names, t):
     """the function without the inputs that do not matter"""
     names = list(names); i = len(names) - 1
@@ -56,6 +63,20 @@ def put(names, t, m):
         for j, (c, p, v) in enumerate(how): i |= (c if c is not None else ((a >> p) & 1) ^ v) << j
         if (t >> i) & 1: r |= 1 << a
     return slim(new, r)
+def wide(t, args, full):
+    """the function of table t over functions given as tables of one width"""
+    if not args: return full if t & 1 else 0
+    k = len(args) - 1; h = 1 << (1 << k); a, b = wide(t % h, args[:k], full), wide(t >> (1 << k), args[:k], full); x = args[k]
+    return a if a == b else (b & x) | (a & ~x & full)
+def rails(t, args, full):
+    """(where the cell of table t can be 0, where it can be 1) for inputs given the same way: known only where all values of its unknown inputs agree"""
+    at = [full]                                                    # at[a]: where the inputs can be the values a
+    for lo, hi in args: at = [x & lo for x in at] + [x & hi for x in at]
+    c0 = c1 = 0
+    for a, x in enumerate(at):
+        if (t >> a) & 1: c1 |= x
+        else: c0 |= x
+    return c0, c1
 def risk(m):
     """how likely an end with m ns of room fails in a fit, against one with 1 ns"""
     return math.exp((1 - max(m, -1.0)) / RISK) + 25 * max(0.0, -1 - m)
@@ -189,7 +210,8 @@ def turn(N, fixed):
         del N.cells[d[0]]; N.lc.discard(d[0]); N.drv[o] = (n, d[1]); gone[o] = b; at.append(n)
     return gone, at
 class Soon:
-    def __init__(self, pkl, hotfile, fixed=()):
+    def __init__(self, pkl, hotfile, fixed=(), may=()):
+        self.may = set(may)
         START, CK, LIMIT = hot(hotfile); self.N = N = NL(pkl); self.turned, self.at = turn(N, fixed); self.L = L = Smooth(N, START, Smooth.COLD); self.F = {n: self.fn(n) for n in N.lc if N.pure(n)}; self.fixed = set(fixed); self.have = {}; self.ends = collections.defaultdict(list); there = set()
         for name, ck, nets, n in ends(L):
             if not nets or ck not in CK: continue
@@ -275,12 +297,87 @@ class Soon:
         """the change w of net o on what is there now: (new cells [(name, nets, table)], nets, table of o's cell, the cells whose place they
         take, the nets those read), or None. w: ('round', s), ('copy', x) or ('move', x, y)"""
         if w[0] == 'round': return self.round(o, w[1])
+        if w[0] == 'last': return self.last(o, *w[1])
         N, x = self.N, w[1]; d = N.drv.get(x); h = N.drv[o][0]
         if d is None or d[0] not in self.F or x not in self.F[h][0] or d[0] == h or max(len(self.F[h][0]), len(self.F[d[0]][0])) > 6: return None
         y = '\x00copy' if w[0] == 'copy' else w[2]
         if w[0] == 'copy' and self.reads(x) < 2 or w[0] == 'move' and (y not in N.drv or y in self.F[h][0]): return None
         nets, t = put(*self.F[h], {x: (y, False)})
         return [(y,) + self.F[d[0]]] if w[0] == 'copy' else [], nets, t, [d[0], h], sorted((set(self.F[d[0]][0]) | set(self.F[h][0])) - {x})
+    def cone(self, o, leaves):
+        """the plain cells between the nets LEAVES and o, each after those it reads; None where another net comes in"""
+        N = self.N; res = []; seen = set(leaves); stk = [o]
+        while stk:
+            b = stk[-1]
+            if b in seen: stk.pop(); continue
+            d = N.drv.get(b)
+            if d is None or d[0] not in self.F or len(res) > 8: return None
+            need = [x for x in self.F[d[0]][0] if x not in seen]
+            if need:
+                if len(stk) > 40: return None
+                stk.extend(need); continue
+            seen.add(b); res.append(d[0]); stk.pop()
+        return res
+    def table(self, K, names):
+        """the function of K's last cell over the nets NAMES (bit i of the row is names[i])"""
+        n = len(names); full = (1 << (1 << n)) - 1; val = {}
+        for i, b in enumerate(names): w = 1 << i; m = ((1 << w) - 1) << w; val[b] = resplit.again(m, 2 * w, 1 << n) & full
+        for c in K: val[self.N.cells[c]['ports']['combout'][0]] = wide(self.F[c][1], [val[x] for x in self.F[c][0]], full)
+        return val[self.N.cells[K[-1]]['ports']['combout'][0]]
+    def last(self, o, late, early):
+        """o with the nets LATE straight into its cell, and one or two cells that say what the nets EARLY make of them; None where that can't be"""
+        K = self.cone(o, late + early); j = len(late)
+        if K is None or len(K) < 2 or self.N.drv[o][0] != K[-1]: return None
+        t = self.table(K, late + early); m = (1 << (1 << j)) - 1; col = [(t >> (e << j)) & m for e in range(1 << len(early))]; kinds = sorted(set(col)); k = (len(kinds) - 1).bit_length()
+        if k > 2 or j + k > 6: return None
+        inside = {self.N.cells[n]['ports']['combout'][0] for n in K}; got = None
+        for code in ([tuple(range(len(kinds)))] if k < 2 else itertools.permutations(range(4), len(kinds))):
+            pos = dict(zip(kinds, code)); order = []; put_in = {}; price = 0.0
+            for i in range(k):
+                nets, h = slim(early, sum(1 << e for e, c in enumerate(col) if (pos[c] >> i) & 1)); y = '\x01%d' % i
+                if len(nets) > 6: break
+                if len(nets) < 2: put_in[y] = (nets[0], h == 1) if nets else h & 1; continue
+                nets, h = put(nets, h, {}); there = self.have.get((nets, h))
+                if there is not None and there[0] not in inside: put_in[y] = there; continue
+                order.append(('\x00%03d' % i, nets, h)); put_in[y] = ('\x00%03d' % i, False); price += cost(len(nets))
+            else:
+                if got is not None and price >= got[0]: continue
+                use = [next((c for c in (x, x ^ 1, x ^ 2, x ^ 3) if c in code), None) for x in range(1 << k)]; back = {c: q for q, c in pos.items()}
+                nets, top = put(late + tuple('\x01%d' % i for i in range(k)), sum(back[use[x]] << (x << j) for x in range(1 << k)), put_in)
+                if 2 <= len(nets) <= 6: got = price, order, nets, top
+        if got is None: return None
+        used = {b for _, ns, _ in got[1] for b in ns} | set(got[2])
+        return [c for c in got[1] if c[0] in got[2]], got[2], got[3], K, sorted(set(late + early) & (used | {b for n in K for b in self.F[n][0]}))
+    def known3(self, r):
+        """whether the change r of a net can leave it unknown, or at a value, only where the cells there now can, for every mix of 0, 1 and unknown on the nets
+        that can be unknown at all"""
+        order, nets, t, K, leaves = r; may = [b for b in leaves if b in self.may]; n = 3 ** len(may) << (len(leaves) - len(may))
+        if not may: return True
+        if n > 400000: return False
+        full = (1 << n) - 1; val = {}; w = 1
+        for b in leaves:
+            u = 3 if b in self.may else 2; one = (1 << w) - 1; per = u * w
+            val[b] = tuple(resplit.again(sum(one << (x * w) for x in xs), per, n) & full for xs in ((0, 2) if u == 3 else (0,), (1, 2) if u == 3 else (1,))); w = per
+        old = dict(val); o = self.N.cells[K[-1]]['ports']['combout'][0]
+        for c in K: old[self.N.cells[c]['ports']['combout'][0]] = rails(self.F[c][1], [old[x] for x in self.F[c][0]], full)
+        for y, ns, tt in order: val[y] = rails(tt, [val[x] for x in ns], full)
+        for x in nets:                                                       # a cell there already that says what the early nets make
+            if x not in val: f = self.F[self.N.drv[x][0]]; val[x] = rails(f[1], [val[b] for b in f[0]], full)
+        a, b = rails(t, [val[x] for x in nets], full), old[o]
+        return not (a[0] & ~b[0] or a[1] & ~b[1])
+    def splits(self, o):
+        """the (late nets, early nets) worth a try in front of o: its cell's inputs, then the latest of them in place of what they are made of, and so on"""
+        N, L = self.N, self.L; res = []; leaves = list(self.F[N.drv[o][0]][0]); t = lambda b: L.of(b) + L.wire(b)
+        for step in range(6):
+            at = sorted(leaves, key=lambda b: (-t(b), b))
+            if step and L.of(o) - t(at[0]) - PIN[0] > LEAST:
+                for j in range(2, min(5, len(at) - 1) + 1):
+                    if t(at[j - 1]) < t(at[0]) - 2 * NEAR: break
+                    if j == len(at) - 1 or t(at[j]) < t(at[0]) - .25: res.append((tuple(at[:j]), tuple(at[j:])))
+            x = next((b for b in at if N.drv.get(b, ('',))[0] in self.F and len(self.F[N.drv[b][0]][0]) > 1 and len(set(leaves) - {b} | set(self.F[N.drv[b][0]][0])) <= LEAVES), None)
+            if x is None or t(x) < t(at[0]) - 2 * NEAR: break
+            leaves = sorted(set(leaves) - {x} | set(self.F[N.drv[x][0]][0]))
+        return res
     def round(self, o, s):
         """o as a choice of s"""
         N = self.N; K = self.between(o, s)
@@ -372,7 +469,7 @@ class Soon:
         """the changes of net o worth looking at: [(worth for each ALM, w)]"""
         res = []; N, L = self.N, self.L; d = N.drv[o][0]
         if o in self.fixed or d not in self.F: return res
-        t = {x: L.of(x) + L.wire(x) for x in self.F[d][0]}; m = max(t.values(), default=0.0); W = [('round', s) for s in self.path(o)]
+        t = {x: L.of(x) + L.wire(x) for x in self.F[d][0]}; m = max(t.values(), default=0.0); W = [('round', s) for s in self.path(o)] + ([('last', x) for x in self.splits(o)] if LAST else [])
         for x in sorted(t):
             if t[x] >= m - NEAR: W += [('copy', x)] + [('move', x, y) for y in self.twins.get(self.twin.get(x, x), ()) if y != x]
         for w in W:
@@ -385,7 +482,7 @@ _G = None
 def _best(o): return o, _G.best(o)
 def main(argv):
     global _G
-    t0 = time.time(); fixed = resplit.unknowns(argv[1], argv[4], argv[5])[1] if argv[4] != '-' else (); G = Soon(argv[1], argv[6], fixed); N, L = G.N, G.L; st = collections.Counter(); n0 = len(N.lc) + len(G.at); cuts = {}; made = {}; kinds = {'split': [], 'new': [], 'turned': G.at}; idx = 0; spent = 0.0; way = []
+    t0 = time.time(); may, fixed = resplit.unknowns(argv[1], argv[4], argv[5]) if argv[4] != '-' else ((), ()); G = Soon(argv[1], argv[6], fixed, may); N, L = G.N, G.L; st = collections.Counter(); n0 = len(N.lc) + len(G.at); cuts = {}; made = {}; kinds = {'split': [], 'new': [], 'turned': G.at}; idx = 0; spent = 0.0; way = []
     first = G.total(); short = [G.short(m) for m in (1, 1.5, 2, 2.7)]
     print('%d nets at %d inputs named, %s of them with less than 1, 1.5, 2, 2.7 ns; risk %.1f; the logic of %d nets stays; %.0fs' % (len(G.hot), sum(map(len, G.ends.values())), short, first, len(G.fixed & set(N.drv)), time.time() - t0)); sys.stdout.flush()
     def over(o, K, nets):
@@ -411,6 +508,7 @@ def main(argv):
             if o in heads or o not in N.drv or any(b in there and b not in N.drv for b in w[1:]): continue
             r = G.change(o, w)                                   # again, on what is there now
             if r is None: continue
+            if w[0] == 'last' and not G.known3(r): st['refused: unknown where it was not'] += 1; continue
             order, nets, t, K, leaves = r; was = L.at[o]; won, price, a, tm, log = G.trial(r); ratio = won / max(price, .25)
             if a > was - (LEAST if price > 0 else .02) or spent + price > ALMS or ratio < bar: G.undo(log); continue
             if heap and ratio < -heap[0][0] * .95: G.undo(log); heapq.heappush(heap, (-ratio, o, w)); continue
@@ -437,6 +535,6 @@ def main(argv):
         if got == 0: break
     print('risk by ALMs spent: ' + ', '.join('%d: %.0f' % (a, min([first] + [r for x, r in way if x <= a])) for a in range(0, int(spent) + 20, 20))); N.loopcheck(); print(emit(N, argv[1], argv[2], argv[3])); kinds = {k: sorted(set(v) & set(N.cells)) for k, v in kinds.items()}
     pickle.dump(kinds, open(argv[3] + '.kinds', 'wb')); pickle.dump({o: sorted(cuts[o]) for o in sorted(cuts) if o in N.drv}, open(argv[3] + '.cuts', 'wb'))
-    print('late nets round the logic: %d nets turned round, their inverters gone; %d nets ready sooner (%d times round logic, %d copies of a late cell, %d readers moved to a copy), %d new cells, %.0f ALMs more by the prices; inputs with less than 1, 1.5, 2, 2.7 ns %s -> %s, risk %.1f -> %.1f; logic cells %d -> %d'
-          % (len(G.at), sum(o in N.drv for o in cuts), st['round'], st['copy'], st['move'], st['new cells'], spent, short, [G.short(m) for m in (1, 1.5, 2, 2.7)], first, G.total(), n0, len(N.lc)))
+    print('late nets round the logic: %d nets turned round, their inverters gone; %d nets ready sooner (%d times round logic, %d times several late nets straight in, %d copies of a late cell, %d readers moved to a copy), %d new cells, %.0f ALMs more by the prices; inputs with less than 1, 1.5, 2, 2.7 ns %s -> %s, risk %.1f -> %.1f; logic cells %d -> %d; %d splits left out as they could be unknown where the old cells were not'
+          % (len(G.at), sum(o in N.drv for o in cuts), st['round'], st['last'], st['copy'], st['move'], st['new cells'], spent, short, [G.short(m) for m in (1, 1.5, 2, 2.7)], first, G.total(), n0, len(N.lc), st['refused: unknown where it was not']))
 if __name__ == '__main__': main(sys.argv)

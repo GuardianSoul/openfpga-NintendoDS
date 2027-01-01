@@ -18,6 +18,7 @@ SND, WIF = [], []
 for k, f in (('new', sys.argv[2]), ('old', sys.argv[3])):
     snd = cut(f, '        always_ff @(posedge clk) step <= !rst && sys_f1024;     // one clk (the timers\' divider)\n', '        wire [1:0]   r_size')
     wif = cut(f, '    end else if (WIFI == 3) begin : g_wifi_store\n', '    end else begin : g_wifi_none')
+    if 'LDS' in wif: wif = "    localparam bit LDS = 0; wire ld_st = 0, ld_z = 0; logic [12:1] wl_pa;\n" + wif          # (nds_top's names outside the block)
     SND.append(f'module snd_{k} (input clk, rst, snd_req, io_ack, reg_ack_i, input [31:0] reg_rdata_i, output logic snd_ack, output logic [31:0] snd_rdata, output busy);\n'
                f'    localparam bit RDZ = 1; initial snd_rdata = 0;\n{snd}    assign reg_ack = reg_ack_i; assign reg_rdata = reg_rdata_i; assign busy = r_busy;\nendmodule\n')
     WIF.append(f'module wif_{k} (input clk, rst, wf_req, io_we, wf_on, wm_ack, input [3:0] io_be, input [23:2] io_addr, input [31:0] io_wdata, vs_rdata, output wf_ack, wf_irq, output [31:0] wf_rdata, output [1:0] wf_vr,\n'

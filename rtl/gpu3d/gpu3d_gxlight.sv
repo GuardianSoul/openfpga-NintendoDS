@@ -609,7 +609,11 @@ module gpu3d_gxlight3 #(
     parameter bit LVO = 1'b0,
     // LTM: two waits of clk_2x that ask for less, the same colours in the same clocks. The mask moves on when a light could begin, also when there
     // is none (it is 0 then, and stays 0); the material's channel is the tick's own number (the unit reads one in the ticks 4 to 6 alone)
-    parameter bit LTM = 1'b0
+    parameter bit LTM = 1'b0,
+    // SHW (LST): the shininess table comes as SHININESS's 32 parameters, four bytes a row of the RAM (rows 128..159), as the register file has it
+    parameter bit SHW = 1'b0,
+    // LFR: CURCOL's red with four bits below the five (the sum's)
+    parameter bit LFR = 1'b0
 ) (
     input  logic        clk, clk_2x, rst,
     input  logic        lm_we,
@@ -706,7 +710,7 @@ module gpu3d_gxlight3 #(
 `else
     wire  [10:0] p_dw  = (sn_we ? wd[10:0] : lc_we ? lc_d[10:0] : 11'd0) + (p_dir ? ~px_d[10:0] : 11'd0) + 11'(p_dir);
 `endif
-    wire  [39:0] p_wd  = !LST ? lwd : {1'b0, px_d[18:3], sn_we ? wd[22:20] : px_d[2:0], wd[19:15], sn_we ? wd[14:11] : lc_d[14:11], p_dw};
+    wire  [39:0] p_wd  = !LST ? lwd : {1'b0, px_d[18:12], SHW && sn_we ? wd[31:23] : px_d[11:3], sn_we ? wd[22:20] : px_d[2:0], wd[19:15], sn_we ? wd[14:11] : lc_d[14:11], p_dw};
     gpu3d_gxlram u_ltv (.clk, .clk_2x, .we(p_we), .wa(p_wa), .be(p_be), .wd(p_wd), .ra(lra), .q);
     logic [14:0] md, mam, msp;             // LST: the materials (diffuse, ambient, specular)
     logic [1:0]  lvn, jl;                  // LIGHT_VECTORs at work; the light of the one waiting
@@ -768,7 +772,9 @@ module gpu3d_gxlight3 #(
     assign cw   = |fs[3:1];
     assign land = fs[5];
     assign cwa  = A_CURCOL + {9'd0, fs[3], fs[2]};
-    assign cwd  = {15'd0, cw5, 12'hFFF};
+    // LFR: red's word with the sum's four bits below its five, for toon and highlight (gpu3d_gxfin LFR); all ones over 31
+    logic [3:0]  vof;
+    assign cwd  = {15'd0, cw5, LFR ? vof : 4'hF, 8'hFF};
 
     // ---- clk_2x: the issue
     typedef enum logic [1:0] {S_IDLE, S_NT, S_SL, S_W} st_t;
@@ -831,7 +837,7 @@ module gpu3d_gxlight3 #(
             k0 = K_NT; c0 = nc; lra = {LST ? 4'b0110 : 4'b1100, nk, nc};
         end else if (st == S_SL) case (sl)
             3'd0, 3'd1, 3'd2: begin k0 = K_DOT; c0 = sl[1:0]; if (!LST) lra = {2'b10, li0, 4'(LDIR) + {2'd0, sl[1:0]}}; end
-            3'd3:    begin k0 = K_SR; lra = {LST, shine0[8:2]}; end
+            3'd3:    begin k0 = K_SR; lra = SHW ? {3'b100, shine0[8:4]} : {LST, shine0[8:2]}; end
 `ifdef GXL3_LI_MUT
             default: begin k0 = v2 ? K_COL : K_NONE; c0 = sl[1:0]; lra = LST ? {2'b00, li0, 1'b0, sl} : {2'b10, li1, 4'(LAL) + {2'd0, sl[1:0]}}; end   // (mutant: the next light's colors)
 `else
@@ -886,6 +892,11 @@ module gpu3d_gxlight3 #(
     logic signed [29:0] p0, p1;
     gpu3d_gxl_mul2 u_mul2 (.clk(clk_2x), .a0(ma0_n), .b0(mb0_n), .a1(ma1_n), .b1(mb1_n), .p0, .p1);
     wire  dot2 = k2 == K_DOT && c2 == 2'd2;
+`ifdef GXL3_SHB_MUT
+    wire  [7:0]  shb = SHW ? q[{shine0[2], shine0[3], 3'd0} +: 8] : q[7:0];       // (mutant: bytes 1 and 2 exchanged)
+`else
+    wire  [7:0]  shb = SHW ? q[{shine0[3:2], 3'd0} +: 8] : q[7:0];                // the table's byte
+`endif
     function automatic logic [4:0] ch(input logic [14:0] v); ch = sl[1] ? v[14:10] : sl[0] ? v[9:5] : v[4:0]; endfunction
     // LST: the material times the light's colour, a channel a tick (k1, to the operands at k2)
     logic [1:0]  lcr;                      // the colour's read, on its way
@@ -928,7 +939,16 @@ module gpu3d_gxlight3 #(
         endcase
     end
     wire         first = k4 == K_DOT ? c4 == 2'd0 : n4 == 2'd0;
-    wire  [22:0] nsum = (first ? 23'd0 : nd) + (k4 == K_DOT ? 23'(p0[24:9]) : p0[22:0]) + {k4 == K_DOT ? 5'd0 : p1[4:0], 18'd0};
+    // the sum of three as one adder behind a row of carry-save cells on the five bits where p1 counts: a sum of three is two adders in a row in the
+    // fits, clk_2x's worst path in 10 of 14 (the room session's rewrite)
+    wire  [22:0] ns_a = first ? 23'd0 : nd, ns_b = k4 == K_DOT ? 23'(p0[24:9]) : p0[22:0];
+    wire  [4:0]  ns_c = k4 == K_DOT ? 5'd0 : p1[4:0];
+`ifdef GXL3_CSA_MUT
+    wire  [4:0]  ns_sv = ns_a[22:18] ^ ns_b[22:18] ^ ns_c, ns_cv = ns_a[22:18] & ns_b[22:18] | ns_c & ns_a[22:18];        // (mutant: the carry of ns_b and ns_c missed)
+`else
+    wire  [4:0]  ns_sv = ns_a[22:18] ^ ns_b[22:18] ^ ns_c, ns_cv = ns_a[22:18] & ns_b[22:18] | ns_c & (ns_a[22:18] | ns_b[22:18]);
+`endif
+    wire  [22:0] nsum = {ns_sv, ns_a[17:0]} + {ns_cv[3:0], 1'b0, ns_b[17:0]};
     // RECIP's clamp: see gpu3d_gxlight (sq * 2^18, the one SpecRecip above 18 bits, is sq moved up beside a zero product)
     wire  [9:0]  psq  = rc18b ? sq : p1[27:18];
     wire         sh8n = psq == 10'd0 && !p1[17];
@@ -972,7 +992,7 @@ module gpu3d_gxlight3 #(
         end
         if (dot2) begin rc <= q[38:20]; rc18 <= rc[18]; end
         if (k3 == K_SR) rc18b <= rc18;
-        if (k2 == K_SR) shine <= ut ? {q[7:0], 1'b0} : shine0;
+        if (k2 == K_SR) shine <= ut ? {shb, 1'b0} : shine0;
         if (k4 == K_NT || k4 == K_DOT) nd <= nsum;
         ntl <= k4 == K_NT && n4 == 2'd2;
         if (ntl) ntv[c5] <= signed'(nd[22:12]);
@@ -1023,6 +1043,11 @@ module gpu3d_gxlight3 #(
             dq <= {dq[17:0], dge};
         end
         // the colour, clamped, a channel a tick
+`ifdef GXL3_LFR_MUT
+        if (k5 == K_COL && e5p && c5 == 2'd0) vof <= vs[2][13:10];             // (mutant: a red over 31 keeps its low bits)
+`else
+        if (k5 == K_COL && e5p && c5 == 2'd0) vof <= vt > 10'd31 ? 4'hF : vs[2][13:10];
+`endif
         if (k5 == K_COL && e5p) begin vo[0] <= vo[1]; vo[1] <= vo[2]; vo[2] <= vt > 10'd31 ? 5'd31 : vt[4:0]; end
         if (rst) begin
             k1 <= K_NONE; k2 <= K_NONE; k3 <= K_NONE; k4 <= K_NONE; k5 <= K_NONE; vo_f <= 1'b0;

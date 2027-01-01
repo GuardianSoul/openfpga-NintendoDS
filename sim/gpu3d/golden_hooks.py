@@ -42,7 +42,7 @@ seed = """
         g3d_low_c = r | (g << 8) | (b << 16) | (((GPU3D.RenderClearAttr1 >> 16) & 0x1F) << 24);
         g3d_low_z = ((GPU3D.RenderClearAttr2 & 0x7FFF) * 0x200) + 0x1FF;
         g3d_low_a = (GPU3D.RenderClearAttr1 & 0x3F000000) | (GPU3D.RenderClearAttr1 & 0x8000);
-        for (int y = 0; y < 192; y++)
+        for (int y = 0; y < G3D_LINES; y++)
             for (int x = 0; x < 256; x++)
             {
                 u32 a = FirstPixelOffset + (y*ScanlineWidth) + x + BufferSize;
@@ -50,4 +50,16 @@ seed = """
             }
     }"""
 s = s[:body_end] + seed + s[body_end:]
+# G3D_LINES (scene.h): the picture's lines, 192 or Fill Screen's 230
+import re
+a = "u8 yoff = (GPU3D.RenderClearAttr2 >> 24) & 0xFF;"
+assert s.count(a) == 1
+s = s.replace(a, "u8 yoff = ((GPU3D.RenderClearAttr2 >> 24) & 0xFF) - (G3D_LINES == 230 ? 19 : 0);")
+L = {"191": "(G3D_LINES-1)", "192": "G3D_LINES", "193": "(G3D_LINES+1)", "194": "(G3D_LINES+2)"}
+s = re.sub(r"\b19[1-4]\b", lambda m: L[m.group(0)], s)
+h = p[:-3] + "h"; t = open(h).read()
+if "G3D_LINES" not in t:
+    t = t.replace("NumScanlines = 194;", "NumScanlines = G3D_LINES + 2;")
+    t = "#ifndef G3D_LINES\n#define G3D_LINES 192\n#endif\n" + t
+    open(h, "w").write(t)
 open(p, "w").write(s)

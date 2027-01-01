@@ -1,5 +1,6 @@
 // gpu3d_gxclip against ucode.py's clip (gen.py): the register file, the scalar MAC and the divider as gpu3d_gxeng gives them.
 // -DCLU1: the small unit, gpu3d_gxclip1 (its mutants: GXCLIP1_x_MUT; the clocks by new vertices print at the end, compare with a run without)
+// -DCLTU: gpu3d_gxclip1 CLTU, on cases of gen.py ... up; -DCLRF: CLRF, on cases of gen.py ... red; -DCLXY: CLXY, ... xyw
 // -DROWS: the divider is gpu3d_gxfin's rows (gpu3d_gxeng FDIV): asked for (dr), 11 clocks a division, a vertex on them now and then
 `timescale 1ns/1ps
 module tb;
@@ -18,7 +19,17 @@ module tb;
 `else
     gpu3d_gxclip
 `endif
-        #(.A_LA(A_LA), .A_LN(A_LN), .A_POOL(A_POOL), .A_OCM(A_OCM), .A_CATTR(A_CATTR)) u (
+        #(
+`ifdef CLRF
+        .CLRF(1'b1),
+`endif
+`ifdef CLXY
+        .CLXY(1'b1),
+`endif
+`ifdef CLTU
+        .CLTU(1'b1),
+`endif
+        .A_LA(A_LA), .A_LN(A_LN), .A_POOL(A_POOL), .A_OCM(A_OCM), .A_CATTR(A_CATTR)) u (
         .clk, .rst, .we(rwe), .wa(rwa), .wd(rwd), .l_la, .l_ln, .l_cs, .run, .box, .can(!we && !cw), .fin, .none, .ovf,
         .rd, .ra, .rb, .qa, .qb, .cw, .cw_n, .cwa, .cwd, .mo, .mao, .mbo, .acc, .dr, .dt, .ds, .dnum, .dden, .dbusy, .dq);
 `ifdef ROWS

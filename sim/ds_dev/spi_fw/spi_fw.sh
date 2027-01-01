@@ -11,7 +11,7 @@ run() { # name seed half define
     timeout 100 "$out/obj/Vtb_spi_fw" | grep -E '^(PASS|FAIL)' > "$out/$1.log"; rm -rf "$out/obj"
 }
 for h in 0 1; do for s in $(seq 1 "${1:-3}"); do run "ref$h$s" "$s" "$h" ""; tail -1 "$out/ref$h$s.log" | sed "s/^/HALF $h seed $s /"; grep -q '^PASS' "$out/ref$h$s.log" || bad=1; done; done
-for m in SPI_WREN_MUT:0 SPI_FWALL_MUT:0 SPI_FWHALF_MUT:1 SPI_PAGE_MUT:0 SPI_WEL_MUT:0 SR_WACK_MUT:0; do
+for m in SPI_WREN_MUT:0 SPI_FWALL_MUT:0 SPI_NOBOOT_MUT:0 SPI_FWHALF_MUT:1 SPI_PAGE_MUT:0 SPI_WEL_MUT:0 SR_WACK_MUT:0; do
     run "${m%:*}" 1 "${m#*:}" "${m%:*}"
     if grep -q '^FAIL' "$out/${m%:*}.log"; then echo "caught ${m%:*} ($(head -1 "$out/${m%:*}.log"))"; else echo "MISSED ${m%:*}"; bad=1; fi
 done

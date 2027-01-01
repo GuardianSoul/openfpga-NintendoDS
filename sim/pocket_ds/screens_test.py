@@ -9,6 +9,7 @@ tb_ds places the engines by POWCNT1 bit 15 itself, and the Pocket's video
 output (nds_video, the stacked layout) must equal one of them. (The Pocket's
 boot also clears memory, about 38 frames that tb_ds skips, and hello.nds
 prints a frame counter, so the matching tb_ds frame is searched for.)
+The core is built without its black lead line (NOLEAD=1): the first DE line after VS is the picture's first, none is dropped.
 """
 import argparse
 import concurrent.futures as cf
@@ -31,13 +32,14 @@ def ppm(path):
 # planted bugs the comparison must catch (file under rtl/, old, new)
 MUTANTS = [
     ('pocket/nds_video.sv', "wire bot_px = px_eng == top_l;", "wire bot_px = px_eng != top_l;"),
-    ('pocket/nds_video.sv', "wire de0 = show && win;", "wire de0 = show && win && !lead_line;"),
+    # the black line before the picture back: a row low, the last one lost, as the Pocket showed it
+    ('pocket/nds_video.sv', "((lead_line && !NOLEAD) || pad_line)", "(lead_line || pad_line)"),
     # (the lead line's HS position doesn't show in a picture: video_eq.py plants and catches that one)
     # the SDRAM bus (M1): read words to their owner, VRAM blocks of 32 bytes
     ('pocket/nds_sdram_bus.sv', "own[own_w] <= g;", "own[own_w] <= 0;"),
     ('pocket/core_top_ds.sv', "nds_sdram_xport #(.QW(8), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vram", "nds_sdram_xport #(.QW(4), .SHARED(1), .RREG((SD_RLAT & 2) == 0)) x_vram"),
-    # the pad line that makes a frame's DE lines even (the APF scaler)
-    ('pocket/nds_video.sv', "if (k == 8'd192) obuf <= 0;", "if (k == 8'd191) obuf <= 0;"),
+    # the picture's last line
+    ('pocket/nds_video.sv', "(k == 8'd192 || gl != 0)", "(k >= 8'd191 || gl != 0)"),
     # the bottom screen's writes through the controller's write FIFO
     ('pocket/core_top_ds.sv', ".bw_addr(bw_q[55:32])", ".bw_addr(bw_q[55:32] ^ 24'd1)"),
     # main RAM straight to the PSRAM: a line's words in order
@@ -86,7 +88,7 @@ def pocket(rom, frames, out, rtl=None):
     shutil.rmtree(out / 'pocket', ignore_errors=True)
     (out / 'pocket').mkdir(parents=True)
     r = subprocess.run([sys.executable, str(ROOT / 'sim/pocket_ds/run.py'), '--rom', rom, '--frames', str(frames),
-                        '--shots', str(out / 'pocket'), '--out', str(out / 'build'),
+                        '--shots', str(out / 'pocket'), '--out', str(out / 'build'), '--core-param', 'NOLEAD=1',
                         *(['--rtl-root', str(rtl)] if rtl else [])], capture_output=True, text=True)
     errs = [l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l]
     return errs

@@ -39,6 +39,8 @@ AREAS = ['CPU', 'Caches and memory', 'Cache misses (inferred from timing)', 'Wri
 # of that column, each in its own area (values not listed are left out);
 # 'not_implemented': text for a section whose exact checks test a feature the
 # core lacks: shown, not counted, and listed under the exact checks.
+# 'lead': timing columns that are not times but how far ahead a unit ran (RDLINES_COUNT: the 3D renderer's lines
+# of lead): shown beside the DS's, never scored or called faster/slower (a smaller lead is less margin, not speed).
 FILES = {
     'cputime.csv': ('CPU', 'ARM9 instruction timing (cycles per op x100)', ['op'], ['cyc_per_op_x100'], []),
     'cputime_timers.csv': ('Timers', 'Timer start, overflow and reload (median over repetitions; poll_step: the '
@@ -90,9 +92,46 @@ FILES = {
                   ['polys', 'verts'], {'workload': ['commands', 'words', 'entries'],
                   'note': 'Polygon counts: see RAM_COUNT above (read before the engine has stored them). t_dma is '
                           'different because on the Pocket the command FIFO holds 512 entries before it stalls the DMA, against 256 on the DS (0.5.5 no longer spills to SDRAM).'}),
-    'late3d.csv': ('3D rendering', 'Rendering against the scanline deadline', ['test'], ['rdlines_min'], ['polys', 'verts']),
+    'late3d.csv': ('3D rendering', 'Rendering against the scanline deadline (RDLINES: lines of lead)', ['test'], ['rdlines_min'],
+                   ['polys', 'verts'], {'lead': ('rdlines_min',),
+                    'note': "RDLINES_COUNT is the 3D renderer's smallest lead in a frame, in lines ahead of the line the "
+                            "display composes: not a time. The DS renders into a 48-line buffer and reads 46 when it keeps up. "
+                            "The core's raster runs ahead through a ring in SDRAM (up to the whole frame; per line it renders "
+                            "at the DS's rate, docs/core-vs-ds.md R240), and its counter takes lines finished minus the line "
+                            "composed, so a frame finished early still reads 1 at its last line where the DS reads 46 "
+                            "(core-vs-ds J19a). Shown, not scored; whether a line is drawn in time is load3d's underflow check."}),
+    'load3d4.csv': ('3D rendering', 'Render load: n quads s px wide on every line, textured or sloped (load3d v4)',
+                    ['group', 'n', 's', 'variant'], ['rdlines_min'], ['underflow', 'polys', 'verts'],
+                    {'lead': ('rdlines_min',),
+                     'note': 'underflow: whether any line was drawn late (DISP3DCNT bit 12), the render-speed check. The DS '
+                             'renders about 8.0 system ticks a polygon + 0.99 a pixel per line (R142/R240) and fetches texels '
+                             'at no cost; the core draws untextured and shared-texel loads in time but scattered texels (a new '
+                             'VRAM block every pixel) reach VRAM too slowly (the texture path, docs/core-vs-ds.md). '
+                             'rdlines_min is the lead in lines, shown, not scored (see the rendering against the deadline).'}),
     'late3d_restart.csv': ('3D rendering', 'Renderer restart after an overload', [], [], ['overload_vcount', 'light_vcount']),
     'rules3d_fog_sweep.csv': ('3D rendering', 'Depth values (fog sweep)', ['sub', 'strip', 'target_depth'], [], ['depth']),
+    # pocketops.nds (2026-12-22): the DS side of lat2d is docs/results/ds-probes-20261222/ds, of dsunits its DS run
+    'gxwords.csv': ('Geometry', 'DMA3 into the GX FIFO, per word by FIFO entries', ['case'], ['dma_x100_8_40'], []),
+    'dsunits_gx.csv': ('Geometry', 'Sustained cost of one operation in a long DMA list', ['case'], ['busy_x100', 'last_x100'],
+                       ['polys2', 'verts2'],
+                       {'note': 'busy ends at GXSTAT idle, which on the Pocket follows the DS timing model; last ends when the '
+                                'last polygon is stored, the core\'s own engine.'}),
+    'dsunits_gxstr.csv': ('Geometry', 'ARM9 stores to the geometry ports (x100)', ['port', 'nops'], ['x100_per_store'], []),
+    'dsunits_dma.csv': ('DMA and bus contention', 'DMA3 copies and fills (cycles per unit x100)', ['src', 'dst', 'bits'],
+                        ['x100_per_unit'], []),
+    'lat2d_vramload.csv': ('VRAM', 'ARM9 loads from VRAM in display (line 96) and VBlank (line 192) (x100)', ['kernel', 'line'],
+                           ['mean_cycles_per_op_x100'], []),
+    'lat2d_vramwait.csv': ('VRAM', 'ARM9 loads and stores to VRAM, palette, OAM in display and VBlank (256 of each)',
+                           ['target', 'op', 'line'], ['ticks_for_256'], []),
+    'lat2d_hblank.csv': ('Timers', 'HBlank flag and interrupt handler after the start of the line', ['line'],
+                         ['vcount_to_hblank_flag', 'vcount_to_hblank_irq'], []),
+    'lat2d_rows_crc.csv': ('VRAM', '2D register, palette, VRAM and OAM writes at each tick of a line: captured rows (lat2d)',
+                           ['row'], [], ['crc16'], {'note': 'Row checksums; 16 rows a test, tests in lat2d_writes.csv\'s order.'}),
+    'lat2d_v5_rows_crc.csv': ('VRAM', 'The same, lat2d v5\'s tests', ['row'], [], ['crc16']),
+    'lat2d_dma_crc.csv': ('VRAM', 'HBlank DMA of palette entries: the captured first pixel of each line', ['row'], [], ['crc16']),
+    'busload.csv': ('DMA and bus contention', 'ARM9 kernels while 3D and capture run', ['load', 'kernel'], ['avg_x100'], []),
+    'stress3d.csv': ('Geometry', 'Worst-case lists: DMA start to GXSTAT idle (stress3d)', ['scene'], ['t_geom'], ['polys', 'verts'],
+                     {'note': 't_engine is not compared: v3 (the DS run) counted the CPU\'s packing time in it.'}),
     'sndq_index.csv': ('Sound', 'Sound FIFO segments', ['segment', 'unit'], [], ['samples', 'unwritten_words']),
     'sndq_s1_levels.csv': ('Sound', 'PCM16 output levels', ['level_index'], [], ['pcm16']),
 }
@@ -264,7 +303,7 @@ class Score:
             for k in common:
                 for c in tcols:
                     dv, pv = num(dk[k].get(c)), num(pk[k].get(c))
-                    if dv is None or pv is None or opt.get('timeline') or dv == pv == 0:
+                    if dv is None or pv is None or opt.get('timeline') or dv == pv == 0 or c in opt.get('lead', ()):
                         continue                      # both zero: shown, not scored (says nothing about timing)
                     g = ' / '.join(k[key.index(x)] for x in GROUP.get(name, key))
                     self.rows[(name, title, k, c)] = (opt.get('inferred', {}).get(c, area), g, dv, pv / dv if dv else None)
@@ -420,6 +459,7 @@ def main():
     out += ['', '## What is not counted', '',
             '- Cumulative timelines, calibration rows and rows where both sides read 0 are shown or left out, not scored. '
             'A DS value of 0 against a non-zero Pocket value counts as slower.',
+            '- RDLINES_COUNT (3D rendering) is a lead in lines, not a time: shown beside the DS\'s, not scored.',
             '- Cache misses are inferred from timing, so they have their own row and are not in the two lists above.']
     out += [f'- Not implemented in the core: {n}.' for n in new.notimpl]
     out += [f'- Not compared (a probe version or case only one side ran): {u}.' for u in new.notes]
@@ -441,6 +481,8 @@ def main():
                         continue
                     ratio = pv / dv if dv else (1.0 if pv == 0 else None)
                     mark = verdict(ratio) if (name, title, k, c) in new.rows else ''
+                    if c in opt.get('lead', ()):
+                        ratio, mark = None, 'same' if dv == pv else 'lead, not scored'
                     ov = fmt(oldpk[k].get(c)) if k in oldpk else ''
                     tl.append(f'| {" / ".join(k) or "-"} | {c} | {fmt(dk[k][c])} |' + (f' {ov or "-"} |' if old else '')
                               + f' {fmt(pk[k][c])} | {"-" if ratio is None else f"{ratio:.3f}"} | {mark} |')

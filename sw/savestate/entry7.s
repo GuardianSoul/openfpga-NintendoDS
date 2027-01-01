@@ -32,7 +32,9 @@ entry7:
         .endr
         msr     cpsr_c, #0xD1
         ldr     r13, =SP7
-        bl      main7                   @ r0: the ARM7 was asleep and goes back to it
+        ldr     r1, =main7              @ (Thumb code. Not bl: ld.lld makes it a blx, which the ARM7TDMI does not have)
+        mov     lr, pc
+        bx      r1                      @ r0: the ARM7 was asleep and goes back to it
         mov     r8, r0
         ldr     r0, =SS7
         add     r4, r0, #60

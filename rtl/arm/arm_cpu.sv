@@ -17,18 +17,25 @@ module arm_cpu import arm_pkg::*; #(
   parameter bit          ARM9_EVBW   = 1'b0,   // arm9_mem EVBW: ... drained as one block write (b9_n8 + b9_we, b9_wnext)
   parameter bit          ARM9_BURST  = 1'b0,   // arm9_mem BURST: line fills as one request (b9_n8)
   parameter int          ARM9_RDP    = 0,      // the ARM9 at the DS's memory timing (A9_CORE): bits 1:0 arm9_mem RDP, 3:2 arm9_core BLK1,
-                                               // 7:4 arm9_mem PACE, 8 arm9_core BB, 12 arm9_mem WBB, 13 arm9_core SHA, 14 arm9_core STL
+                                               // 7:4 arm9_mem PACE, 8 arm9_core BB, 12 arm9_mem WBB, 17 arm9_mem WB10, 18 RRG, 13 arm9_core SHA, 14 arm9_core STL, 20:19 arm9_mem VPC (20 arm9_core STS too),
+                                               // 21 DS5 (both), 22 arm9_core SKP, 23 arm9_mem FWE, 24 IFW (both), 25 arm9_mem VPA, 26 VDW, 27 SNH, 28 PGX, 29 IOS, 30 CMT, 10 ICR, 11 STN
   parameter bit          A9_ONLY     = 1'b0,   // tb: the shared pipeline is the ARM9's alone (the ARM7 elsewhere)
   parameter int          A9_CUT      = 0,      // exact area cuts of the ARM9 (docs/results/room-cuts-20261223), a bit each: 1 arm9_mem CMOK,
-                                               // 2 REQ1 (both), 4 arm9_core MULH, 8 arm9_mem RBS
+                                               // 2 REQ1 (both), 4 arm9_core MULH, 8 arm9_mem RBS,
+                                               // (room-a9pc-20261227) 16 arm9_core FPR, 32 arm9_core BLS, 64 arm9_core PCK, 128 arm9_core LNK
+                                               // (room-copies-20261230) 256 arm9_core TBW (with ADR1 and 2), 512 arm9_core KIM
+                                               // (room-twice-20261231) 1024 arm9_core TLS (needs CPU_TM 131072), 2048 arm9_core KRT
   parameter int          CPU_TM      = 0,      // timing only, a bit each (docs/results/tsp-cpu-20261223): 1 arm9_core TMX, 2 arm9_mem TMX, 4 arm7_ds TMX,
                                                // (tsp2-cpu-20261223) 8 arm9_core BLT, 16 arm9_mem RMK, 32 arm9_mem SBF (and nds_fabric ACKQ), 64 arm9_core OHB, 128 arm9_mem FTG
                                                // (tsp3-cpu-20261223) 256 arm9_mem WCB, 512 arm9_mem STF, 1024 arm9_core VIS, 2048 arm9_core ROT, 4096 arm9_mem DOK, 8192 arm9_core FLR, 16384 BAE, 32768 SPS, 65536 RSC, 131072 TLX, 262144 N8R (arm9_mem),
                                                // (tsp5-cpu-20261223) 524288 arm9_core BRL, 1048576 arm9_core BTG
                                                // (tsp6-cpu-20261223) 2097152 arm9_mem RG2, 4194304 arm9_mem DE3 (and arm9_core SLC)
+                                               // (room-a9adr-20261224) 8388608 arm9_core ADR1 (needs 1 and A9_CUT 2)
   parameter bit          A7_MULH     = 1'b0,   // arm7_ds MULH
   parameter bit          A7_LOGA     = 1'b0,   // arm7_ds LOGA
   parameter bit          A7_LAR      = 1'b0,   // arm7_ds LAR
+  parameter bit          A7_FNS      = 1'b0,   // arm7_ds FNS
+  parameter int          A7_WKD      = 0,      // arm7_ds WKD
   parameter bit          A7_DS       = 1'b0,   // the ARM7 is rtl/arm/arm7_ds.sv (DS-timed), the shared pipeline is the ARM9's alone
   parameter bit          A9_SOLO     = 1'b0,   // arm_core A9_SOLO: the ARM9 alone while the ARM7 is halted
   parameter bit          A9_CORE     = 1'b0,   // 1: the ARM9 is arm9_core (stall pipeline, docs/arm9-stall.md; needs A7_DS), 0: arm_core
@@ -69,8 +76,15 @@ module arm_cpu import arm_pkg::*; #(
   output logic [3:0]  b9_be,
   output logic        b9_gx,      // arm9_mem b_gx
   output logic [3:0]  b9_tmr,     // arm9_mem b_tmr
+  output logic        b9_swp,     // a SWP's load is waiting (nds_fabric SWPL); a7_swp: the ARM7's
+  output logic        a7_swp,
+  output logic        a7_blk,     // arm7_ds d_blk
+  output logic        a7_seq,     // arm7_ds d_seq
   input  logic        b9_ack,
   input  logic        b9_pre,     // arm9_mem b_pre
+  input  logic        b9_snh,     // arm9_mem b_snh
+  input  logic        v9_ph,      // arm9_mem v_ph, v_bn
+  input  logic [2:0]  v9_bn,
   input  logic [31:0] b9_rdata,
 
   // ARM7 ports
@@ -112,12 +126,13 @@ module arm_cpu import arm_pkg::*; #(
   logic        cp_req, cp_we;
   logic [15:0] cp_op;
   logic [31:0] cp_wdata;
-  logic        i_stl;
+  logic        i_stl, i_fp;
   logic        m_i_ok, m_i_abort, m_d_ok, m_d_ok_e, m_d_ok_t, m_d_abort, m_d_wait, m_hivecs;
   assign hivecs9 = m_hivecs;
   logic [31:0] m_i_rdata, m_d_rdata;
   logic [31:0] m_lw_it, m_lw_dt, m_lw_rs, d_lw_rs;   // arm9_mem's load-word sources (arm9_core's formatter)
   logic        m_ls_it, m_ls_dt, d_ls_it, d_ls_dt;
+  logic        m_xs, m_xi;                 // DS5: the clocks the issue owes
   logic        f2_tid, wb_tid;              // which context the answer is for
   logic        haltst, halt7;               // the ARM7's HALTCNT store / accepted
 
@@ -133,21 +148,22 @@ module arm_cpu import arm_pkg::*; #(
   logic        m9_ld, m9_ldw;           // arm9_core REQ1: arm9_mem's W registers hold the waiting access
   logic [31:0] m9_wa, m9_wd;
   generate if (A9_CORE) begin : g_a9c
-  arm9_core #(.SHA(((ARM9_RDP >> 12) & 2) != 0), .STL(((ARM9_RDP >> 12) & 4) != 0), .TMX((CPU_TM & 1) != 0), .BLT((CPU_TM & 8) != 0), .OHB((CPU_TM & 64) != 0), .VIS((CPU_TM & 1024) != 0), .ROT((CPU_TM & 2048) != 0), .FLR((CPU_TM & 8192) != 0), .BAE((CPU_TM & 16384) != 0), .SPS((CPU_TM & 32768) != 0), .RSC((CPU_TM & 65536) != 0), .TLX((CPU_TM & 131072) != 0), .BRL((CPU_TM & 524288) != 0), .BTG((CPU_TM & 1048576) != 0), .SLC((CPU_TM & 4194304) != 0), .REQ1((A9_CUT & 2) != 0), .MULH((A9_CUT & 4) != 0), .RF_STYLE(A9_RF), .BLK1((ARM9_RDP >> 2) & 3), .BB(((ARM9_RDP >> 8) & 1) != 0)) u_core9 (
+  arm9_core #(.DS5(A9_CORE && ((ARM9_RDP >> 21) & 1) != 0), .SKP(A9_CORE && ((ARM9_RDP >> 22) & 1) != 0), .IFW(A9_CORE && ((ARM9_RDP >> 24) & 1) != 0), .STS(((ARM9_RDP >> 20) & 1) != 0), .SHA(((ARM9_RDP >> 12) & 2) != 0), .STL(((ARM9_RDP >> 12) & 4) != 0), .TMX((CPU_TM & 1) != 0), .BLT((CPU_TM & 8) != 0), .OHB((CPU_TM & 64) != 0), .VIS((CPU_TM & 1024) != 0), .ROT((CPU_TM & 2048) != 0), .FLR((CPU_TM & 8192) != 0), .BAE((CPU_TM & 16384) != 0), .SPS((CPU_TM & 32768) != 0), .RSC((CPU_TM & 65536) != 0), .TLX((CPU_TM & 131072) != 0), .BRL((CPU_TM & 524288) != 0), .BTG((CPU_TM & 1048576) != 0), .SLC((CPU_TM & 4194304) != 0), .ADR1((CPU_TM & 8388608) != 0), .FPR((A9_CUT & 16) != 0), .BLS((A9_CUT & 32) != 0), .PCK((A9_CUT & 64) != 0), .LNK((A9_CUT & 128) != 0), .TBW((A9_CUT & 256) != 0 && (CPU_TM & 8388608) != 0 && (A9_CUT & 2) != 0), .KIM((A9_CUT & 512) != 0), .TLS((A9_CUT & 1024) != 0), .KRT((A9_CUT & 2048) != 0), .REQ1((A9_CUT & 2) != 0), .MULH((A9_CUT & 4) != 0), .RF_STYLE(A9_RF), .BLK1((ARM9_RDP >> 2) & 3), .BB(((ARM9_RDP >> 8) & 1) != 0)) u_core9 (
       .clk(clk), .rst(SEP_RST ? rst9 : rst), .run((A7_DS || A9_ONLY) ? {1'b0, run[0]} : run), .reset_pc0(reset_pc0), .reset_pc1(reset_pc1),
       .hivecs({hivecs7, m_hivecs}), .irq(irq), .fiq(fiq),
       .halt_req({halt7, 1'b0}), .wake({wake7, irq[0]}),
       .i_req(i_req), .i_tid(i_tid), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr), .i_rdata(i_rdata), .i_fa(i_fa),
-      .i_hsel(i_hsel), .i_rhw(i_rhw), .i_rcls(i_rcls), .i_rtop(i_rtop), .i_ok(i_ok), .i_stl(i_stl), .i_abort(i_abort),
-      .d_req(d_req), .d_tid(d_tid), .d_priv(d_priv), .d_we(d_we), .d_size(d_size), .d_be(d_be),
+      .i_hsel(i_hsel), .i_rhw(i_rhw), .i_rcls(i_rcls), .i_rtop(i_rtop), .i_ok(i_ok), .i_stl(i_stl), .i_fp(i_fp), .i_abort(i_abort),
+      .d_req(d_req), .d_tid(d_tid), .d_priv(d_priv), .d_we(d_we), .d_swp(b9_swp), .d_size(d_size), .d_be(d_be),
       .d_addr(d_addr), .d_wdata(d_wdata), .d_rdata(d_rdata),
-      .d_lw_it(m_lw_it), .d_lw_dt(m_lw_dt), .d_lw_rs(d_lw_rs), .d_ls_it(d_ls_it), .d_ls_dt(d_ls_dt),
+      .d_lw_it(m_lw_it), .d_lw_dt(m_lw_dt), .d_lw_rs(d_lw_rs), .d_ls_it(d_ls_it), .d_xs(m_xs), .d_xi(m_xi), .d_ls_dt(d_ls_dt),
       .d_ok(d_ok), .d_ok_e(wb_tid ? a7_d_ok : m_d_ok_e), .d_ok_t(!wb_tid && m_d_ok_t), .d_abort(d_abort),
       .d_wait({1'b0, m_d_wait}), .d_kill(m9_kill), .d_ld(m9_ld), .d_ldw(m9_ldw), .d_wa(m9_wa), .d_wd(m9_wd), .d_hold(m9_hold), .d_seq(m9_seq), .d_cnt(m9_cnt),
       .cp_req(cp_req), .cp_we(cp_we), .cp_op(cp_op), .cp_wdata(cp_wdata),
       .dbg_wen(c_dbg_wen), .dbg_wa(c_dbg_wa), .dbg_wd(c_dbg_wd), .dbg_retire(c_dbg_retire),
       .dbg_tid(c_dbg_tid), .dbg_pc(c_dbg_pc), .dbg_cpsr(c_dbg_cpsr), .dbg_halt(c_dbg_halt));
   end else begin : g_a9b
+  assign b9_swp = 1'b0;
   assign m9_seq = 1'b0; assign m9_cnt = 4'd0; assign m9_ld = 1'b1; assign m9_ldw = 1'b1;
   assign i_addr_s = i_addr; assign i_addr_r = i_addr; assign i_rdr = 1'b0;
   assign i_hsel = 1'b0;
@@ -170,27 +186,27 @@ module arm_cpu import arm_pkg::*; #(
   assign m9_dreq  = d_req && !d_tid;
   assign m9_cpreq = cp_req && !d_tid;
 
-  arm9_mem #(.WBB(A9_CORE && ((ARM9_RDP >> 12) & 1) != 0), .TMX(A9_CORE && SLOW && (CPU_TM & 2) != 0), .RMK((CPU_TM & 16) != 0), .SBF((CPU_TM & 32) != 0), .FTG((CPU_TM & 128) != 0), .WCB(A9_CORE && SLOW && (CPU_TM & 256) != 0), .STF((CPU_TM & 512) != 0), .DOK(A9_CORE && (CPU_TM & 4096) != 0), .N8R((CPU_TM & 262144) != 0), .RG2(A9_CORE && SLOW && (CPU_TM & 2097152) != 0), .DE3(A9_CORE && SLOW && (CPU_TM & 4194304) != 0), .CMOK(A9_CORE && (A9_CUT & 1) != 0), .REQ1(A9_CORE && (A9_CUT & 2) != 0), .RBS(A9_CORE && (A9_CUT & 8) != 0), .RDP(A9_CORE ? (ARM9_RDP & 3) | ((ARM9_RDP >> 7) & 4) : 0), .PACE(A9_CORE ? (ARM9_RDP >> 4) & 15 : 0), .ITAG_ECLK(ITAG_ECLK), .RESET_CTRL(RESET_CTRL9), .WAYS(ARM9_WAYS), .IWAYS(ARM9_IWAYS != 0 ? ARM9_IWAYS : ARM9_WAYS), .BURST(ARM9_BURST), .SLOW(SLOW), .A9C_RETURN(A9_CORE), .EVB(ARM9_EVB), .EVBW(ARM9_EVBW), .EARLYD(ARM9_EARLYD), .OPT(A9_OPT), .XD(A9_XD), .XI(A9_XI)) u_mem9 (
+  arm9_mem #(.CMT(A9_CORE && ((ARM9_RDP >> 30) & 1) != 0), .ICR(A9_CORE && ((ARM9_RDP >> 10) & 1) != 0), .STN(A9_CORE && ((ARM9_RDP >> 11) & 1) != 0), .IOS(A9_CORE && ((ARM9_RDP >> 29) & 1) != 0), .PGX(A9_CORE && ((ARM9_RDP >> 28) & 1) != 0), .SNH(A9_CORE && ((ARM9_RDP >> 27) & 1) != 0), .FWE(A9_CORE && ((ARM9_RDP >> 23) & 1) != 0), .IFW(A9_CORE && ((ARM9_RDP >> 24) & 1) != 0), .VPC(A9_CORE ? (ARM9_RDP >> 19) & 3 : 0), .DS5(A9_CORE && ((ARM9_RDP >> 21) & 1) != 0), .VPA(A9_CORE && ((ARM9_RDP >> 25) & 1) != 0), .VDW(A9_CORE && ((ARM9_RDP >> 26) & 1) != 0), .WBB(A9_CORE && ((ARM9_RDP >> 12) & 1) != 0), .WB10(A9_CORE && ((ARM9_RDP >> 17) & 1) != 0), .RRG(A9_CORE && ((ARM9_RDP >> 18) & 1) != 0), .TMX(A9_CORE && SLOW && (CPU_TM & 2) != 0), .RMK((CPU_TM & 16) != 0), .SBF((CPU_TM & 32) != 0), .FTG((CPU_TM & 128) != 0), .WCB(A9_CORE && SLOW && (CPU_TM & 256) != 0), .STF((CPU_TM & 512) != 0), .DOK(A9_CORE && (CPU_TM & 4096) != 0), .N8R((CPU_TM & 262144) != 0), .RG2(A9_CORE && SLOW && (CPU_TM & 2097152) != 0), .DE3(A9_CORE && SLOW && (CPU_TM & 4194304) != 0), .CMOK(A9_CORE && (A9_CUT & 1) != 0), .REQ1(A9_CORE && (A9_CUT & 2) != 0), .RBS(A9_CORE && (A9_CUT & 8) != 0), .RDP(A9_CORE ? (ARM9_RDP & 3) | ((ARM9_RDP >> 7) & 4) : 0), .PACE(A9_CORE ? (ARM9_RDP >> 4) & 15 : 0), .ITAG_ECLK(ITAG_ECLK), .RESET_CTRL(RESET_CTRL9), .WAYS(ARM9_WAYS), .IWAYS(ARM9_IWAYS != 0 ? ARM9_IWAYS : ARM9_WAYS), .BURST(ARM9_BURST), .SLOW(SLOW), .A9C_RETURN(A9_CORE), .EVB(ARM9_EVB), .EVBW(ARM9_EVBW), .EARLYD(ARM9_EARLYD), .OPT(A9_OPT), .XD(A9_XD), .XI(A9_XI)) u_mem9 (
     .clk(clk), .clk_it(clk_it), .rst(rst),
     .i_req(m9_ireq), .i_priv(i_priv), .i_addr(i_addr), .i_addr_s(i_addr_s), .i_addr_r(i_addr_r), .i_rdr(i_rdr),
-    .i_rdata(m_i_rdata), .i_fa(i_fa), .i_hsel(i_hsel), .i_rhw(m_i_rhw), .i_rcls(m_i_rcls), .i_rtop(m_i_rtop), .i_ok(m_i_ok), .i_stl(i_stl), .i_abort(m_i_abort),
+    .i_rdata(m_i_rdata), .i_fa(i_fa), .i_hsel(i_hsel), .i_rhw(m_i_rhw), .i_rcls(m_i_rcls), .i_rtop(m_i_rtop), .i_ok(m_i_ok), .i_stl(i_stl), .i_fp(i_fp), .i_abort(m_i_abort),
     .d_req(m9_dreq), .d_kill(m9_kill), .d_ld(m9_ld), .d_ldw(m9_ldw), .d_wa(m9_wa), .d_wd(m9_wd), .d_hold(m9_hold), .d_seq(m9_seq), .d_cnt(m9_cnt), .d_we(d_we), .d_priv(d_priv), .d_be(d_be), .d_addr(d_addr),
     .d_wdata(d_wdata), .cp_req(m9_cpreq), .cp_we(cp_we), .cp_op(cp_op), .cp_wdata(cp_wdata),
-    .d_rdata_f(m_d_rdata), .d_lw_it(m_lw_it), .d_lw_dt(m_lw_dt), .d_lw_rs(m_lw_rs), .d_ls_it(m_ls_it), .d_ls_dt(m_ls_dt),
+    .d_rdata_f(m_d_rdata), .d_lw_it(m_lw_it), .d_lw_dt(m_lw_dt), .d_lw_rs(m_lw_rs), .d_ls_it(m_ls_it), .d_ls_dt(m_ls_dt), .d_xs(m_xs), .d_xi(m_xi),
     .d_ok(m_d_ok), .d_ok_e(m_d_ok_e), .d_ok_t(m_d_ok_t), .d_abort(m_d_abort), .d_wait(m_d_wait),
     .hivecs(m_hivecs),
     .b_n8(b9_n8), .b_wnext(b9_wnext), .dg_fill(dg_fill), .b_req(b9_req), .b_we(b9_we), .b_addr(b9_addr), .b_wdata(b9_wdata), .b_be(b9_be), .b_tmr(b9_tmr), .b_gx(b9_gx),
-    .b_ack(b9_ack), .b_pre(b9_pre), .b_rdata(b9_rdata));
+    .b_ack(b9_ack), .b_snh(b9_snh), .v_ph(v9_ph), .v_bn(v9_bn), .b_pre(b9_pre), .b_rdata(b9_rdata));
 
   generate if (A7_DS) begin : g_a7ds
     logic        l_wen, l_ret, l_halted;
     logic [4:0]  l_wa;
     logic [31:0] l_wd, l_pc, l_cpsr;
-    arm7_ds #(.TMX((CPU_TM & 4) != 0), .MULH(A7_MULH), .LOGA(A7_LOGA), .LAR(A7_LAR), .RHW(1'b1)) u_a7 (   // DevZelda2: the SPSRs in an MLAB (same cycles), the block to the ARM7 caches
+    arm7_ds #(.TMX((CPU_TM & 4) != 0), .MULH(A7_MULH), .LOGA(A7_LOGA), .LAR(A7_LAR), .WKD(A7_WKD), .FNS(A7_FNS), .RHW(1'b1)) u_a7 (   // DevZelda2: the SPSRs in an MLAB (same cycles), the block to the ARM7 caches
       .clk(clk), .rst(SEP_RST ? rst7 : rst), .run(run[1]), .reset_pc(reset_pc1), .hivecs(hivecs7), .irq(irq[1]), .fiq(fiq[1]),
       .wake(wake7),
       .i_req(a7_i_req), .i_addr(a7_i_addr), .i_rdata(a7_i_rdata), .i_ok(a7_i_ok), .i_hs(a7_i_hs), .i_rhw(a7_i_rhw),
-      .d_req(a7_d_req), .d_we(a7_d_we), .d_be(a7_d_be), .d_addr(a7_d_addr), .d_wdata(a7_d_wdata),
+      .d_req(a7_d_req), .d_we(a7_d_we), .d_swp(a7_swp), .d_seq(a7_seq), .d_blk(a7_blk), .d_be(a7_d_be), .d_addr(a7_d_addr), .d_wdata(a7_d_wdata),
       .d_rdata(a7_d_rdata), .d_ok(a7_d_ok),
       .dbg_wen(l_wen), .dbg_wa(l_wa), .dbg_wd(l_wd), .dbg_retire(l_ret), .dbg_pc(l_pc), .dbg_cpsr(l_cpsr),
       .dbg_halted(l_halted));
@@ -207,6 +223,9 @@ module arm_cpu import arm_pkg::*; #(
     assign a7_i_req   = i_req && i_tid;
     assign a7_i_addr  = i_addr;
     assign a7_i_hs    = 1'b0;
+    assign a7_swp     = 1'b0;
+    assign a7_seq     = 1'b0;
+    assign a7_blk     = 1'b0;
     assign a7_d_req   = d_req && d_tid;
     assign a7_d_we    = d_we;
     assign a7_d_be    = d_be;

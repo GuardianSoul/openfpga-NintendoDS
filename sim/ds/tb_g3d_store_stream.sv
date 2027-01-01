@@ -26,7 +26,10 @@
 //   +sgap=N   clocks between two sort writes (default 0: one a clock; the engine's sort takes several. ORDX: 1 or more; 8, 9: 4)
 //   +seed=N   the random scene's seed
 //   +beatlog=FILE  every beat and PSRAM access with its clock (old/new store equivalence: the logs must be identical)
-module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1'b0, parameter int SL = 5, parameter int CL = 7,
+//   -GNL=230: Fill Screen's 230 lines (l230)
+//   +scene=12 six lists of random polygons one after the other, with NL 230 each of 192 or 230 lines at random: a bucket the last
+//             lists left behind must not come back
+module tb_g3d_store_stream #(parameter int NL = 192, parameter bit STREAM = 1'b1, parameter bit DROP = 1'b0, parameter int SL = 5, parameter int CL = 7,
     parameter int WQ_AW = 4, parameter bit URG = 1'b0, parameter bit FLINK = 1'b0, parameter bit ORDX = 1'b0);
     logic clk = 0;
     always #5 clk = !clk;
@@ -62,8 +65,13 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
     logic [22:2]  p_addr;
     logic [31:0]  p_wdata, p_rdata = '0;
 
+    logic l230v = NL == 230;                               // scene 12 changes it from list to list
     nds_g3d_store #(.SL(SL), .CL(CL), .STREAM(STREAM), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG), .FLINK(FLINK), .ORDX(ORDX)) dut (.clk, .rst, .po_valid, .po_ready, .po_type, .po_data,
-        .po_index, .po_wv, .po_wk, .po_wd, .so_we, .so_pos, .so_idx, .so_done, .so_count, .drawing, .lists_bld,
+        .po_index, .po_wv, .po_wk, .po_wd, .so_we, .so_pos, .so_idx, .so_done,
+`ifndef OLD_STORE
+        .l230(l230v),
+`endif
+        .so_count, .drawing, .lists_bld,
         .frame_go, .abort, .diag_ld, .ps_line_req, .ps_line_y, .y_lim, .ps_valid, .ps_ready, .ps_type, .ps_data,
 `ifndef PS_ONE_PORT
         .ps_vdata,
@@ -105,7 +113,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
 
     // lines a polygon goes out on (nds_g3d_store: ytop to ybot - 1, at least ytop)
     function automatic bit covers(int i, int y);
-        return y >= ytop[i] && (y == ytop[i] || y < ybot[i]) && ytop[i] < 192;
+        return y >= ytop[i] && (y == ytop[i] || y < ybot[i]) && ytop[i] < NL;
     endfunction
 
     function automatic void make_header(int i);
@@ -129,20 +137,20 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
 
     // scene 0: random, the pool never more than 3/4 full on a line (counted over everything that covers it)
     function automatic void scene_random();
-        int lp [192], lv [192];
+        int lp [NL], lv [NL];
         foreach (lp[y]) begin lp[y] = 0; lv[y] = 0; end
         np = 0;
         for (int t = 0; t < 4000 && np < 600; t++) begin
             int a, h, n, ok, b;
-            a = $urandom_range(0, 191);
+            a = $urandom_range(0, (NL - 1));
             h = $urandom_range(0, 3) == 0 ? $urandom_range(0, 60) : $urandom_range(0, 6);
             n = $urandom_range(3, 10);
             ok = 1;
-            b = a + h > 191 ? 191 : a + h;
+            b = a + h > (NL - 1) ? (NL - 1) : a + h;
             ytop[np] = a; ybot[np] = b; nv[np] = n;
-            for (int y = 0; y < 192; y++) if (covers(np, y) && (lp[y] + 1 > (3 << SL) / 4 || lv[y] + n > (3 << CL) / 4)) ok = 0;
+            for (int y = 0; y < NL; y++) if (covers(np, y) && (lp[y] + 1 > (3 << SL) / 4 || lv[y] + n > (3 << CL) / 4)) ok = 0;
             if (ok) begin
-                for (int y = 0; y < 192; y++) if (covers(np, y)) begin lp[y]++; lv[y] += n; end
+                for (int y = 0; y < NL; y++) if (covers(np, y)) begin lp[y]++; lv[y] += n; end
                 np++;
             end
         end
@@ -167,10 +175,27 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         end
     endfunction
 
+    // scenes 10, 11: the restart trap: up to 1,100 quads below line 50, no line over 3/4 of the pool, so only what the loader
+    // holds ahead at the abort exceeds the pool. 10: the abort 30,000 clocks after line 49 (without PARK: STALL at line 0);
+    // 11: 20-2,000 clocks after it, a PSRAM read possibly in flight
+    function automatic void scene_trap();
+        int lp [NL], lv [NL];
+        foreach (lp[y]) begin lp[y] = 0; lv[y] = 0; end
+        np = 0;
+        for (int i = 0; i < 12; i++) begin ytop[np] = 0; ybot[np] = 6; nv[np] = 4; np++; end
+        for (int t = 0; t < 20000 && np < 1112; t++) begin
+            int ok;
+            ytop[np] = $urandom_range(50, 185); ybot[np] = ytop[np] + $urandom_range(0, 12); nv[np] = 4;
+            ok = 1;
+            for (int y = 50; y < NL; y++) if (covers(np, y) && (lp[y] + 1 > (3 << SL) / 4 || lv[y] + 4 > (3 << CL) / 4)) ok = 0;
+            if (ok) begin for (int y = 50; y < NL; y++) if (covers(np, y)) begin lp[y]++; lv[y] += 4; end np++; end
+        end
+    endfunction
+
     // scenes 5-7: n polygons of k vertex records, one or two lines each, spread down the frame
     function automatic void scene_records(int n, int k);
         np = 0;
-        for (int i = 0; i < n; i++) begin ytop[np] = (i * 3) % 192; ybot[np] = ytop[np] + (i % 2); nv[np] = k; np++; end
+        for (int i = 0; i < n; i++) begin ytop[np] = (i * 3) % NL; ybot[np] = ytop[np] + (i % 2); nv[np] = k; np++; end
     endfunction
 
     // scene 2: the 2-line band
@@ -222,7 +247,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
     // the expected beats in a queue: {type, data}
     typedef struct { logic [1:0] t; logic [127:0] d; } beat_t;
     beat_t       exp_q [$];
-    function automatic void expect_frame(int y0 = 0, int y1 = 191);
+    function automatic void expect_frame(int y0 = 0, int y1 = (NL - 1));
         for (int y = y0; y <= y1; y++) begin
             for (int p = 0; p < np; p++) begin
                 int i;
@@ -353,7 +378,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
             begin                                        // the raster goes on with the frame
                 while (line == n) @(posedge clk);
                 unchecked = 1;
-                for (int y = n + 1; y < 192; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+                for (int y = n + 1; y < NL; y++) begin ask_line(y); while (line == y) @(posedge clk); end
             end
             begin
                 foreach (first[k]) if (first[k] < np) begin sort_write(first[k]); done[first[k]] = 1; end
@@ -370,12 +395,40 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         @(negedge clk); frame_go = 0;
         expect_frame();
         unchecked = 0; line = 0; line_clk = 0; running = 1;
-        for (int y = 0; y < 192; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+        for (int y = 0; y < NL; y++) begin ask_line(y); while (line == y) @(posedge clk); end
         running = 0;
         repeat (20) @(posedge clk);
         if (exp_q.size() != 0) begin $display("FAIL: %0d beats never came", exp_q.size()); errors++; end
         $display("%s: ORDX %0d scene %0d seed %0d: sort at line %0d, %0d of its positions first; next frame %0d polygons; %0d beats, %0d errors",
                  errors == 0 ? "PASS" : "FAIL", ORDX, scene, seed, n, first.size(), np, beats, errors);
+        if (blog != 0) $fclose(blog);
+        $finish;
+    endtask
+    task automatic many_lists();
+        repeat (5) @(posedge clk);
+        @(negedge clk); rst = 0;
+        repeat (5) @(posedge clk);
+        for (int k = 0; k < 6; k++) begin
+            int nl;
+            nl = NL == 230 && $urandom_range(0, 3) == 0 ? 192 : NL;
+            scene_records($urandom_range(40, 200), 3); for (int i = 0; i < np; i++) make_header(i);
+            for (int i = 0; i < np; i++) if ($urandom_range(0, 1) == 0 && ytop[i] > 150) begin ytop[i] -= 100; ybot[i] -= 100; make_header(i); end     // (many lines without an arrival)
+            shuffle_order(); push_records();
+            for (int p = 0; p < np; p++) sort_write(p);
+            @(negedge clk); so_done = 1; so_count = 12'(np); l230v = nl == 230;
+            @(negedge clk); so_done = 0;
+            while (lists_bld || !dut.ready) @(posedge clk);
+            expect_frame(0, nl - 1);
+            @(negedge clk); frame_go = 1;
+            @(negedge clk); frame_go = 0;
+            line = 0; line_clk = 0; running = 1;
+            for (int y = 0; y < nl; y++) begin ask_line(y); while (line == y) @(posedge clk); end
+            running = 0;
+            repeat (20) @(posedge clk);
+            if (drawing) begin $display("FAIL: list %0d still drawn after its line %0d", k, nl - 1); errors++; end
+            if (exp_q.size() != 0) begin $display("FAIL: list %0d of %0d lines: %0d beats never came", k, nl, exp_q.size()); errors++; exp_q.delete(); end
+        end
+        $display("%s: scene 12 seed %0d: %0d beats, %0d errors", errors == 0 ? "PASS" : "FAIL", seed, beats, errors);
         if (blog != 0) $fclose(blog);
         $finish;
     endtask
@@ -389,9 +442,10 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         void'($urandom(seed));
         if (!$value$plusargs("sgap=%d", sgap)) sgap = scene == 8 || scene == 9 ? 4 : 0;
         if (scene == 8 || scene == 9) late_frame();
+        if (scene == 12) many_lists();
         if (scene == 0) scene_random(); else if (scene == 1) scene_horizon(); else if (scene == 2) scene_band();
         else if (scene == 5) scene_records(2048, 4); else if (scene == 6) scene_records(2048, 5);
-        else if (scene == 7) scene_records(1536, 4); else scene_restart();
+        else if (scene == 7) scene_records(1536, 4); else if (scene == 10 || scene == 11) scene_trap(); else scene_restart();
         for (int i = 0; i < np; i++) make_header(i);
         // render order: a random permutation
         for (int i = 0; i < np; i++) order[i] = i;
@@ -417,21 +471,21 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         @(negedge clk); frame_go = 1;
         @(negedge clk); frame_go = 0;
         running = 1;
-        if (scene == 4) begin
+        if (scene == 4 || scene == 10 || scene == 11) begin
             unchecked = 1;
             for (int y = 0; y < 50; y++) begin
                 @(negedge clk); ps_line_req = 1; ps_line_y = 8'(y);
                 @(negedge clk); ps_line_req = 0;
                 while (line == y) @(posedge clk);
             end
-            repeat (20) @(posedge clk);
+            repeat (scene == 10 ? 30000 : scene == 11 ? $urandom_range(20, 2000) : 20) @(posedge clk);
             // the raster restarts: abort the clock before frame_go (nds_gpu3d RESTART)
             @(negedge clk); abort = 1;
             @(negedge clk); abort = 0; frame_go = 1;
             @(negedge clk); frame_go = 0;
             unchecked = 0; line = 0; line_clk = 0;
         end
-        for (int y = 0; y < 192; y++) begin
+        for (int y = 0; y < NL; y++) begin
             @(negedge clk); ps_line_req = 1; ps_line_y = 8'(y);
             @(negedge clk); ps_line_req = 0;
             while (line == y) @(posedge clk);
@@ -439,7 +493,7 @@ module tb_g3d_store_stream #(parameter bit STREAM = 1'b1, parameter bit DROP = 1
         running = 0;
         repeat (20) @(posedge clk);
         if (scene == 2 && DROP) begin
-            if (line != 192) begin $display("FAIL: %0d lines", line); errors++; end
+            if (line != NL) begin $display("FAIL: %0d lines", line); errors++; end
             if (n_drop == 0) begin $display("FAIL: nothing dropped (the band exceeds the pool)"); errors++; end
             $display("DROP: %0d of %0d polygons dropped", n_drop, np);
         end else if (exp_q.size() != 0) begin $display("FAIL: %0d beats never came", exp_q.size()); errors++; end

@@ -37,8 +37,8 @@ module tsp_pair #(parameter bit FDIV = 1'b0, parameter bit DV0 = 1'b0) (
     logic [19:0] l_la_n;
     logic [3:0]  l_ln_n;
     // (the bench's first-port writes are all the microcode's or the front's parameters'; the unit's own key comes back on that port)
-    gpu3d_gxfin #(.FDIV(FDIV), .DV0(DV0)) o (.*, .we_u(1'b0), .wa_u(11'd0));
-    gpu3d_gxfin #(.FDIV(FDIV), .DV0(DV0), .TSP(1'b1)) n (.*, .we_u(we), .wa_u(wa), .hold(hold_n), .cond(cond_n), .busy(busy_n), .bgb(bgb_n), .hcap(hcap_n),
+    gpu3d_gxfin #(.FDIV(FDIV), .DV0(DV0)) o (.*, .we_u(1'b0), .wa_u(11'd0), .wd_u(wd));
+    gpu3d_gxfin #(.FDIV(FDIV), .DV0(DV0), .TSP(1'b1)) n (.*, .we_u(we), .wa_u(wa), .wd_u(wd), .hold(hold_n), .cond(cond_n), .busy(busy_n), .bgb(bgb_n), .hcap(hcap_n),
         .rd(rd_n), .ra(ra_n), .cw(cw_n), .cwa(cwa_n), .cwd(cwd_n), .ow(ow_n), .opush(opush_n), .optype(optype_n), .owk(owk_n), .owd(owd_n), .l_la(l_la_n),
         .l_ln(l_ln_n), .l_cs(l_cs_n), .dv_busy(dv_busy_n), .dv_q(dv_q_n));
     int cnt = 0;

@@ -15,13 +15,31 @@
 module gpu2d_obj
     import gpu2d_pkg::*;
 #(
+    parameter bit PALH = 0,         // the palette is read a color at a time (gpu2d PALH)
+    parameter bit GLF = 0,          // the caches' generation is a shift register's value, not a count (gpu2d_cgen GLF)
+    // RMP: the prefetch scan forms its block addresses in the drawing pipeline's address path (o_base, o_xo, o_bmp, o_bpp8: free until
+    // the first O_SCAN, which loads them all) in place of registers and an adder of its own; the line's clear counts in o_sx, and the
+    // address mask is j_eng's. Every request, of the same block on the same clock (docs/results/room-blocks-20261231)
+    parameter bit RMP = 0,
+    // ORW (needs RMP): an ordinary OBJ's row through the row path of the rotated ones. Both scans load every entry's base, row shift and
+    // row (o_base, o_ysh, o_ry: y in place of the texture center) and its other fields, whether or not it is drawn (the pipeline is empty
+    // in a scan), and P0 adds base and row on every pixel. The registers and the adder that formed an ordinary OBJ's row address first
+    // (d_yp, d_b, d_wl, d_bmp, d_bpp8, e_base) go; O_BASE and O_PBASE stay as clocks. The same requests and pixels on the same clocks
+    parameter bit ORW = 0,
+    // OBW (needs ORW and OMQ): the work limit, the right edge and a rotated OBJ's start offsets after the scan's clock, in the clocks that
+    // follow it anyway. work_left: a scan charges only a disabled entry; O_BASE charges the width, O_AFF 10 (k = 0) and twice the field
+    // (k = 1), one subtractor in place of two, and the pixel limit is taken from work_left before the width's or the field's charge.
+    // o_xend starts as the field's width; at the right edge o_sx reaches 256 (o_sx8), in the clock the end formed from x stopped it.
+    // dx and dy come from o_xo and from the row o_ry holds until its first product, by one circuit, in place of o_dx and o_dy: the
+    // parameters are read in the same clocks as before, and o_ry takes the texture center with that product
+    parameter bit OBW = 0,
     parameter bit ER       = 0,   // gpu2d_cache ER (nds_top G2D_ER)
     parameter bit PERSIST  = 0,
     parameter int TEX_IDXW = 6,
     parameter int EXT_IDXW = 6,
     parameter bit MOSAIC   = 1,
     parameter bit EXT_TAG_MLAB = 0,  // ext-palette cache tags in its data words (gpu2d_cache TAG_DATA)
-    parameter int OHASH = 0,         // the texel cache's index (gpu2d_cache HASH; 1: the block's upper bits, the engine with them, folded in)
+    parameter int OHASH = 0,         // the texel cache's index (gpu2d_cache HASH; 1: the block's upper bits, the engine with them, folded in; 6, TEX_IDXW 8: 64-wide OBJs' rows apart)
     // OPFT (the 2D block-read fix, alt-speed-room 2026-11-20): the prefetch scan looks each block up in the texel cache
     // (its port is free until the drawing scan) and queues only the blocks it misses: an OBJ's tile row serves 8 lines,
     // so most of a line's row blocks are cached from the line before (burnout-race: 87K of 129K OBJ prefetches)
@@ -58,6 +76,7 @@ module gpu2d_obj
     output logic [7:0]  oam_raddr,   // {engine, entry}
     input  logic [63:0] oam_rdata,
     output logic [8:0]  pal_raddr,
+    output logic        pal_rh,             // PALH: the half; pal_rdata[15:0] is the color
     input  logic [31:0] pal_rdata,
     output logic [8:0]  olb_raddr,   // {engine, x}
     input  logic [28:0] olb_rdata,
@@ -211,6 +230,7 @@ module gpu2d_obj
     logic [6:0]  o_w, o_h;
     logic [7:0]  o_xo, o_xend;      // sprite-local x, end
     logic [7:0]  o_sx;              // screen x
+    logic        o_sx8, o_dbl;      // OBW: past the right edge; the field is twice the OBJ
     logic [17:0] o_base;            // OBJ VRAM byte address of the row / sprite
     // affine: the row shift, less the bits the row value below carries: 2 for a bitmap, 5 for tiles (0..7)
     logic [2:0]  o_ysh;
@@ -297,6 +317,18 @@ module gpu2d_obj
                   : e_base[4] ? {1'b0, d_wh[6:4]} : {2'b0, d_wh[6], |d_wh[6:5]};
 `endif
     end
+    logic [17:0] p0_a, arow;        // (P0's texel address and its row: below)
+    // ORW: the same from the scan's registers, in O_PBASE, where P0 has the row's first texel
+    wire [2:0] o_lastblk = !o_bmp ? {o_w[6], |o_w[6:5], |o_w[6:4]} : p0_a[4] ? o_w[6:4] : {1'b0, o_w[6], |o_w[6:5]};
+
+    // OBW: the charge of this clock, and the pixels work_left allows a row (a rotated OBJ's cost two each)
+    wire         b_k0 = os == O_AFF && o_k == 3'd0, b_k1 = os == O_AFF && o_k == 3'd1;
+    wire  [8:0]  b_sub = os == O_BASE ? {1'b0, o_xend} : b_k1 ? {o_xend, 1'b0} : {5'd0, b_k0, 3'd2};
+    wire  [12:0] b_left = {1'b0, work_left} - {4'd0, b_sub};
+    wire  [11:0] b_pix = os == O_BASE ? work_left : {1'b0, work_left[11:1]};
+    // (o_xend is a power of two still, 8..128: no bit of b_pix at or above it is b_pix < o_xend)
+    wire         b_cut = !(|b_pix[11:7]) && !(b_pix[6] && |o_xend[6:3]) && !(b_pix[5] && |o_xend[5:3]) && !(b_pix[4] && |o_xend[4:3])
+                         && !(b_pix[3] && o_xend[3]);
 
     // ---------------------------------------------------------------- caches
     logic dirty, cclear;
@@ -323,7 +355,7 @@ module gpu2d_obj
     logic [9:0]     c_gen;
     logic [CSW-1:0] c_scrub, c_scrub_q;
     logic           c_scrub_v;
-    gpu2d_cgen #(.SW(CSW)) u_cgen (.clk, .clear(cclear), .sel(1'b0), .idle(os == O_IDLE), .gen(c_gen), .gen_o(), .scrub(c_scrub),
+    gpu2d_cgen #(.SW(CSW), .GLF(GLF)) u_cgen (.clk, .clear(cclear), .sel(1'b0), .idle(os == O_IDLE), .gen(c_gen), .gen_o(), .scrub(c_scrub),
         .scrub_q(c_scrub_q), .scrub_v(c_scrub_v));
     // VLO 13 (aa-grind 2026-12-19): every block in this cache is {SP_OBJ, engine, 0, 13 bits} (t_ablk, pf_in; fills from
     // requesters 3 and 6 carry those), so the tag keeps the engine bit and bits 12:IDXW; invalidation is by index alone
@@ -393,7 +425,41 @@ module gpu2d_obj
     logic             pf_ok;
     assign pf_ok   = os == O_PSCAN && e_on && !e_skip && !e_type[0];
     assign pf_push = os == O_PPUSH && !pf_n[PFQW];
-    assign pf_in   = {SP_OBJ, j_eng, 1'b0, 13'((p_base & o_mask_n) >> 5)};
+    blk_t pf_old;                 // (Quartus Standard refuses a wire declared with a type's name)
+    assign pf_old  = {SP_OBJ, j_eng, 1'b0, 13'((p_base & o_mask_n) >> 5)};
+    assign pf_in   = RMP ? t_ablk : pf_old;
+`ifndef ALTERA_RESERVED_QIS
+    logic [7:0]        k_end;
+    logic [11:0]       k_left;
+    logic signed [8:0] k_dx, k_dy;
+    int                k_bm [32];     // +objcov: bitmap OBJ rows in the prefetch scan, by mapping, starting byte (0, 16) and width
+    int                k_lm [4];      // +objcov: OBJs at which the work limit ends a line, by attribute 0's bits 9:8
+    initial begin for (int i = 0; i < 32; i++) k_bm[i] = 0; for (int i = 0; i < 4; i++) k_lm[i] = 0; end
+    final if ($test$plusargs("objcov")) for (int i = 0; i < 4; i++)
+        $display("gpu2d_obj work limit: %0d lines end at an OBJ of type %0d", k_lm[i], i);
+    final if ($test$plusargs("objcov")) for (int i = 0; i < 32; i++) if (k_bm[i] != 0)
+        $display("gpu2d_obj bitmap rows: DISPCNT 6:5 = %0d, from byte %0d, %0d wide: %0d", i >> 3, i[2] ? 16 : 0, 8 << i[1:0], k_bm[i]);
+`ifndef G2D_RMP_NOCHECK                     // (disp_rpr.sh mut6, mut7: the comparison with the version without RMP and ORW has to find a planted bug by itself)
+    always_ff @(posedge clk) begin
+        if (RMP && !rst && os == O_PPUSH && t_ablk != pf_old) $error("gpu2d_obj RMP: the scan's block %05x, not %05x", t_ablk, pf_old);
+        if (RMP && !rst && os == O_CLR && o_sx != clr_x) $error("gpu2d_obj RMP: the clear at %0d, not %0d", o_sx, clr_x);
+        if (RMP && !rst && pf_cv && t_cur != pf_cblk) $error("gpu2d_obj RMP: the block looked up %05x, not %05x", t_cur, pf_cblk);
+        if (OBW && !rst && os == O_DRAW && ((o_more != (o_xo < k_end)) || work_left != k_left))
+            $error("gpu2d_obj OBW: x %0d, end %0d (%b), not %0d; %0d left, not %0d", o_xo, o_xend, o_sx8, k_end, work_left, k_left);
+        if (OBW && !rst && os == O_AFF && o_k >= 3'd1 && o_k <= 3'd4 && m_d != (o_k[0] ? k_dx : k_dy))
+            $error("gpu2d_obj OBW: k %0d, offset %0d, not %0d", o_k, m_d, o_k[0] ? k_dx : k_dy);
+        if (os == O_PBASE && o_bmp) k_bm[{st.dispcnt[6:5], e_base[4], d_wl[1:0]}] <= k_bm[{st.dispcnt[6:5], e_base[4], d_wl[1:0]}] + 1;
+        if (os == O_SCAN) begin
+            k_end <= e_end; k_dx <= e_dx; k_dy <= e_dy;
+            if (work_limit && work_left != 12'd0 && ((e_on && !e_skip) || e_type == 2'd2) && (work_after_obj[12] || work_after_obj[11:0] == 12'd0))
+                k_lm[e_type] <= k_lm[e_type] + 1;
+            k_left <= !work_limit ? work_left : work_after_obj[12] ? 12'd0 : work_after_obj[11:0];
+        end
+        if (ORW && !rst && (os == O_PBASE || os == O_BASE) && 18'(o_base + (arow | {13'd0, o_bmp ? 5'd0 : o_bpp8 ? {o_ry[9:8], 3'd0} : {o_ry[10:8], 2'd0}}
+                | {12'd0, !o_bmp && o_bpp8 && o_ry[10], 5'd0})) != e_base) $error("gpu2d_obj ORW: the row at %05x + %05x, not %05x", o_base, arow, e_base);
+    end
+`endif
+`endif
     // OPFT: the candidate looked up in O_PPUSH (pf_c*) is queued a clock later if the cache missed it (t_hit is that
     // lookup's answer: no hold while the drawing pipeline is empty) and the queue still has room
     logic             pf_cv = 1'b0, pf_push_e;
@@ -405,7 +471,10 @@ module gpu2d_obj
     assign pf_push_e = OPFT ? pf_cv && !t_hit && !pf_n[PFQW] : pf_push;
     // (a candidate's engine bit is j_eng: the job's engine holds from the O_PPUSH lookup to the push, and to
     // the bypass read a clock later, so neither pf_cblk nor pf_byp keeps it)
-    assign pf_in_e   = OPFT ? {pf_cblk[17:15], j_eng, pf_cblk[13:0]} : pf_in;
+    // (RMP: the cache still has the block it looked up, t_cur: it takes a new one on every clock, and nothing holds it in the scan)
+    blk_t pf_cb;
+    assign pf_cb     = RMP ? t_cur : pf_cblk;
+    assign pf_in_e   = OPFT ? {pf_cb[17:15], j_eng, pf_cb[13:0]} : pf_in;
     // the candidate's OAM index needs no copy: p_idx changes only in O_PSCAN, and a candidate pushed a clock late
     // (pf_cv) was looked up in O_PPUSH, so p_idx still holds its entry
 `ifdef G2D_PFIDX_MUT
@@ -456,12 +525,12 @@ module gpu2d_obj
 
     // ---------------------------------------------------------------- P0: texel address
     logic        p0_v, p0_in;
-    logic [17:0] p0_a;
+    wire         o_more = o_xo < o_xend && !(OBW && o_sx8);
     logic        p0_hi;
-    logic [7:0]  tx;
-    logic [17:0] arow, p0_off;
+    logic [7:0]  tx, xq;
+    logic [17:0] p0_off;
     always_comb begin
-        p0_v = os == O_DRAW && o_xo < o_xend;
+        p0_v = os == O_DRAW && o_more;
         // horizontal flip: w - 1 - x. Only a normal OBJ flips, and it draws x below its end, at most w (a power
         // of two): x's bits below w inverted, no subtractor (the clocks with x at the end issue no P1 pixel)
 `ifdef G2D_OTX_MUT
@@ -481,7 +550,15 @@ module gpu2d_obj
         p0_hi = 1'b0;
         // one add path, base + row + offset; each offset's fields are in
         // disjoint bits, so they are ORed
-        if (!o_aff) begin
+        xq = o_aff ? o_rx[15:8] : tx;
+        if (ORW) begin                      // one offset for both kinds: the column of the one or the other, the tile's line from o_ry
+            // (an ordinary OBJ is inside: o_rx holds the center, as the scan loaded it, and o_ry a row of it)
+            p0_in = o_rx[22:15] == 8'd0 && (o_rx[14:8] & ~ones_below(o_w)) == 7'd0
+                 && o_ry[22:15] == 8'd0 && (o_ry[14:8] & ~ones_below(o_h)) == 7'd0;
+            if (o_bmp)       p0_off = {9'd0, xq, 1'b0};
+            else if (o_bpp8) p0_off = {12'd0, o_ry[10:8], 3'd0} | {7'd0, xq[7:3], 6'd0} | {15'd0, xq[2:0]};
+            else begin       p0_off = {13'd0, o_ry[10:8], 2'd0} | {8'd0, xq[7:3], 5'd0} | {16'd0, xq[2:1]}; p0_hi = xq[0]; end
+        end else if (!o_aff) begin
             if (o_bmp)       p0_off = {9'd0, tx, 1'b0};
             else if (o_bpp8) p0_off = {7'd0, tx[7:3], 6'd0} | {15'd0, tx[2:0]};
             else begin       p0_off = {8'd0, tx[7:3], 5'd0} | {16'd0, tx[2:1]}; p0_hi = tx[0]; end
@@ -498,10 +575,10 @@ module gpu2d_obj
 `ifdef G2D_OADD_MUT
         p0_a = o_base + ((o_aff ? arow >> 1 : 18'd0) | p0_off);                 // (mutant: the row half its stride)
 `else
-        p0_a = o_base + ((o_aff ? arow : 18'd0) | p0_off);
+        p0_a = o_base + ((ORW || o_aff ? arow : 18'd0) | p0_off);
 `endif
-        t_ablk  = {SP_OBJ, j_eng, 1'b0, 13'((p0_a & o_mask) >> 5)};
-        if (OPFT && os == O_PPUSH) t_ablk = pf_in;          // OPFT: the scan's candidate, answered next clock
+        t_ablk  = {SP_OBJ, j_eng, 1'b0, 13'((p0_a & (RMP ? o_mask_n : o_mask)) >> 5)};
+        if (!RMP && OPFT && os == O_PPUSH) t_ablk = pf_old;          // OPFT: the scan's candidate, answered next clock (RMP: it is p0_a's)
         t_aword = p0_a[4:3];
         t_aword_h = p0_a[2:1];
     end
@@ -529,6 +606,7 @@ module gpu2d_obj
         // gpu2d): the address of the last clock the pipeline advanced, as the held copies here gave (P2 took p1.x on
         // the clock its line-buffer read was issued; aa-grind 2026-12-19)
         pal_raddr = {j_eng, 1'b1, palidx[7:1]};
+        pal_rh    = palidx[0];
         olb_raddr = {j_eng, p1.x};
     end
 
@@ -538,7 +616,7 @@ module gpu2d_obj
     logic        pri_ok;
     always_comb begin
         col = o_bmp ? {1'b0, p2.dc[14:0]} : o_ext ? e_q[p2.ea[2:1]*16 +: 16]
-                                                 : (p2.pal_hi ? pal_rdata[31:16] : pal_rdata[15:0]);
+                                                 : (p2.pal_hi && !PALH ? pal_rdata[31:16] : pal_rdata[15:0]);
         old = olb_rdata;
         nw = old;
         pri_ok = o_prio < old[26:25];
@@ -552,7 +630,8 @@ module gpu2d_obj
     end
     logic [7:0] clr_x;
     assign olb_we    = os == O_CLR || (p2.v && !stall);
-    assign olb_waddr = os == O_CLR ? {j_eng, clr_x} : {j_eng, p2.x};
+    wire  [7:0] clr_a = RMP ? o_sx : clr_x;
+    assign olb_waddr = os == O_CLR ? {j_eng, clr_a} : {j_eng, p2.x};
     // (O_CLR, without MOSAIC: the window and opaque bits only, as the BG side's clear: gpu2d.sv)
     // (with MOSAIC, the priority and mosaic bits too: 23:0 are read only under the opaque bit)
 `ifdef G2D_OLBC_MUT
@@ -562,6 +641,14 @@ module gpu2d_obj
 `endif
 
     // ---------------------------------------------------------------- affine multiply
+    // OBW: x - bw/2 or y - bh/2 (o_k even), as e_dx and e_dy form them: the bits below the half are the value's, those from it up all copy
+    // the complement of its bit there
+    wire  [7:0]  m_v = o_k[0] ? o_xo : o_ry[15:8];
+    wire  [6:3]  m_sz = o_k[0] ? o_w[6:3] : o_h[6:3];
+    wire  [6:2]  m_hb = o_dbl ? {m_sz, 1'b0} : {1'b0, m_sz};
+    wire         m_up = !(|(m_v[6:2] & m_hb));
+    wire signed [8:0] m_d = {{3{m_up}}, m_hb[6] ? m_v[5] : m_up, |m_hb[6:5] ? m_v[4] : m_up, |m_hb[6:4] ? m_v[3] : m_up,
+                             |m_hb[6:3] ? m_v[2] : m_up, m_v[1:0]};
     logic signed [15:0] m_b, mb_q;   // parameter read last clock (OAM -> multiplier was the critical path)
     always_ff @(posedge clk) mb_q <= oam_rdata[63:48];
     logic signed [8:0]  m_a;
@@ -570,7 +657,7 @@ module gpu2d_obj
     generate if (OMQ) begin : g_omq
         always_comb begin
             m_b = $signed(oam_rdata[63:48]);
-            m_a = (o_k == 3'd1 || o_k == 3'd3) ? o_dx : o_dy;
+            m_a = OBW ? m_d : (o_k == 3'd1 || o_k == 3'd3) ? o_dx : o_dy;
             m_p = mp_q;
         end
         always_ff @(posedge clk) mp_q <= m_a * m_b;
@@ -604,6 +691,10 @@ module gpu2d_obj
         if (os == O_AFF) oam_raddr = {j_eng, o_dx_g, o_k[1:0]};
     end
     assign busy = os != O_IDLE;
+    // the texel column: a pixel on, or (RMP) in the scan a block on: 8 pixels of a tiled row (32 bytes, or 64 of 8bpp), 16 of a bitmap's
+    wire xpp = RMP && os == O_PPUSH;
+    wire [7:0] xo_n = o_xo + {3'd0, xpp && o_bmp, xpp && !o_bmp, 2'd0, !xpp};
+    wire [8:0] sx_n = {1'b0, o_sx} + 9'd1;
     logic pipe_empty;
     assign pipe_empty = !p1.v && !p2.v;
 `ifndef SYNTHESIS
@@ -623,6 +714,7 @@ module gpu2d_obj
             case (os)
                 O_IDLE: if (start) begin
                     j_eng <= eng; j_line <= line; clr_x <= 8'd0;
+                    if (RMP) o_sx <= 8'd0;
                     // a line skipped by the scheduler left its OBJs here
                     // (melonDS's OBJLine is cleared by every DrawSprites)
                     if (st.enabled && clr) os <= O_CLR;
@@ -631,7 +723,8 @@ module gpu2d_obj
                 end
                 O_CLR: begin
                     clr_x <= clr_x + 8'd1;
-                    if (clr_x == 8'd255) begin
+                    if (RMP) o_sx <= sx_n[7:0];
+                    if (clr_a == 8'd255) begin
                         if (st.obj_enable) os <= O_INIT;
                         else begin os <= O_IDLE; done <= 1'b1; end
                     end
@@ -648,17 +741,24 @@ module gpu2d_obj
 `else
                     p_s64 <= !e_bmp && a0[13];
 `endif
+                    if (RMP && !ORW) begin
+                        o_bmp <= e_bmp; o_bpp8 <= a0[13]; o_xo <= 8'd0; o_xflip <= 1'b0; o_aff <= 1'b0;
+                    end
                     if (pf_ok) os <= O_PBASE;
                     else if (n == 7'd127) begin n <= 7'd0; os <= O_REQ; end
                     if (n != 7'd127) n <= n + 7'd1;
                     if (pf_ok && n == 7'd127) p_last <= 1'b1; else p_last <= 1'b0;
                 end
-                O_PBASE: begin p_base <= e_base; p_lft <= e_lastblk[2:0]; os <= O_PPUSH; end
+                O_PBASE: begin
+                    p_base <= e_base; p_lft <= ORW ? o_lastblk : e_lastblk[2:0]; os <= O_PPUSH;
+                    if (RMP && !ORW) o_base <= e_base;
+                end
                 O_PPUSH: begin
                     // a full queue ends the scan: the rest is fetched on demand
                     if (pf_n[PFQW]) begin n <= 7'd0; os <= O_REQ; end
                     else begin
                         p_base <= p_base + p_step; p_lft <= p_lft - 3'd1;
+                        if (RMP) o_xo <= xo_n;
 `ifdef G2D_OPLF_MUT
                         if (p_lft[1:0] == 2'd0) begin
 `else
@@ -684,9 +784,10 @@ module gpu2d_obj
                     o_flag <= e_bmp ? {3'b110, &a2[15:12], a2[15] ^ &a2[14:12], a2[14] ^ &a2[13:12], a2[13] ^ a2[12], !a2[12]}
                             : (a0[11:10] == 2'd1 && !e_win) ? 8'h80 : 8'h10;
 `endif
-                    if (work_limit && ((e_on && !e_skip) || e_type == 2'd2))
+                    if (work_limit && !OBW && ((e_on && !e_skip) || e_type == 2'd2))
                         work_left <= work_after_obj[12] ? 12'd0 : work_after_obj[11:0];
                     if (work_limit && work_left == 12'd0) os <= O_DRAIN;
+                    else if (e_on && !e_skip && ORW) os <= e_type[0] ? O_AFF : O_BASE;        // (its fields: below)
                     else if (e_on && !e_skip) begin
                         o_aff <= e_type[0];
                         o_win <= e_win;
@@ -736,7 +837,7 @@ module gpu2d_obj
                         else n <= n + 7'd1;
                     end
                 end
-                O_BASE: begin o_base <= e_base; os <= O_DRAW; end
+                O_BASE: begin if (!ORW) o_base <= e_base; os <= O_DRAW; end
                 O_AFF: begin
                     // parameter k (A, B, C, D) is read at k, registered (OMQ: multiplied, the product registered), used at k + 2
                     o_k <= o_k + 3'd1;
@@ -755,9 +856,9 @@ module gpu2d_obj
                     endcase
                 end
                 O_DRAW: if (!stall) begin
-                    if (o_xo < o_xend) begin
-                        o_xo <= o_xo + 8'd1;
-                        o_sx <= o_sx + 8'd1;
+                    if (o_more) begin
+                        o_xo <= xo_n;
+                        o_sx <= sx_n[7:0]; o_sx8 <= sx_n[8];
                     end else os <= O_DRAIN;
                 end
                 O_DRAIN: if (pipe_empty) begin
@@ -767,13 +868,40 @@ module gpu2d_obj
                 default: os <= O_IDLE;
             endcase
 
+            if (ORW && (os == O_SCAN || os == O_PSCAN)) begin
+                o_aff <= e_type[0];
+                o_win <= e_win;
+                o_bmp <= e_bmp;
+                o_bpp8 <= a0[13];
+                o_ext <= !e_win && a0[11:10] != 2'd3 && a0[13] && st.dispcnt[31];
+                o_xflip <= os == O_SCAN && !e_type[0] && a1[12];               // (the prefetch scan takes a row's blocks from the left)
+                o_prio <= a2[11:10];
+                o_mos <= a0[12];
+                o_pal <= a2[15:12];
+                o_w <= e_w; o_h <= e_h;
+                o_xo <= os == O_SCAN && e_xpos[9] ? e_xneg : 8'd0;
+                o_sx <= e_xpos[9] ? 8'd0 : e_xpos[7:0]; o_sx8 <= 1'b0;
+                o_xend <= OBW ? e_bw : e_end;
+                o_dbl <= e_type[1];
+                o_base <= e_bmp ? bb : tb << 5;
+                o_ysh <= e_bmp ? (st.dispcnt[6] ? 3'({1'b0, wl[1:0]} + 3'd2) : (st.dispcnt[5] ? 3'd7 : 3'd6))
+                               : (st.dispcnt[4] ? ysh_tile(wl[1:0], a0[13]) : 3'd5);
+                o_dx <= e_dx;
+                o_k <= 3'd0;
+                o_rx <= $signed({9'd0, e_w, 7'd0});
+                o_ry <= e_type[0] && !OBW ? $signed({9'd0, e_h, 7'd0}) : $signed({7'd0, yp, 8'd0});
+            end
+            if (OBW && work_limit && (os == O_SCAN && e_type == 2'd2 || os == O_BASE || b_k0 || b_k1))
+                work_left <= b_left[12] ? 12'd0 : b_left[11:0];
+            if (OBW && work_limit && (os == O_BASE || b_k1) && b_cut) o_xend <= b_pix[7:0];
+
             // one adder per axis: the parameter products in O_AFF (k = 2, 3 for
             // x, 4, 5 for y; no fill is pending there, O_DRAIN emptied the
             // pipe), the steps PA/PC while an affine OBJ draws
-            if (os == O_AFF ? (o_k == 3'd2 || o_k == 3'd3) : (os == O_DRAW && !stall && o_aff && o_xo < o_xend))
+            if (os == O_AFF ? (o_k == 3'd2 || o_k == 3'd3) : (os == O_DRAW && !stall && o_aff && o_more))
                 o_rx <= o_rx + (os == O_AFF ? 23'(m_p) : 23'(o_pa));
-            if (os == O_AFF ? (o_k == 3'd4 || o_k == 3'd5) : (os == O_DRAW && !stall && o_aff && o_xo < o_xend))
-                o_ry <= o_ry + (os == O_AFF ? 23'(m_p) : 23'(o_pc));
+            if (os == O_AFF ? (o_k == 3'd4 || o_k == 3'd5) : (os == O_DRAW && !stall && o_aff && o_more))
+                o_ry <= (OBW && o_k == 3'd4 ? $signed({9'd0, o_h, 7'd0}) : o_ry) + (os == O_AFF ? 23'(m_p) : 23'(o_pc));
             if (!stall) begin
                 p1.v <= p0_v && p0_in;
                 p1.x <= o_sx;

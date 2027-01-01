@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""gen.py N SEED OUT: random polygons for tb_gxclip.sv and what ucode.py's clip (CLIPQ, CLIPS) makes of them.
+"""gen.py N SEED OUT [up] [red] [xyw]: random polygons for tb_gxclip.sv and what ucode.py's clip (CLIPQ, CLIPS) makes of them; red: red from (c << 12) | 0FFh (CLRF); up: texture coordinates rounded up (CLTU), exact but where
+the unit's 31-bit fraction is not enough (counted: w differences past 2^15, one sub-step); xyw: a new vertex's X, Y and W as the DS rounds them (CLXY).
 One case: a header (n cs box fara ocm), 8 groups x 9 words, then the result (none ovf n), its groups and words."""
 import random, sys
+PAST = [0, 0]
+XYW, UP, RF = "xyw" in sys.argv[4:], "up" in sys.argv[4:], 0xFF if "red" in sys.argv[4:] else 0
 M = 0xFFFFFFFF
 def s32(v):
     v &= M
@@ -38,7 +41,7 @@ def clip(rf, la, n, cs, ocm, fara, pool):
                         pool, ovf = 31, True
                     ng = pool; pool += 1; new = True
                     for v in (g, h):
-                        rf[v][4] = s32(rf[v][4] & ~0xFFF)
+                        rf[v][4] = s32(rf[v][4] & ~0xFFF | RF)
                     num, t = -e(g), e(h)
                     q = (num << 31) // (num + t) + 1
                     a, b = rf[h], rf[g]
@@ -46,6 +49,20 @@ def clip(rf, la, n, cs, ocm, fara, pool):
                         w = list(a)
                     else:
                         w = [s32(b[m] + tr((a[m] - b[m]) * q)) for m in range(9)]
+                    if UP:
+                        for m in (7, 8):
+                            x = b[m] - ((b[m] - a[m]) * num // (num + t)); p = (a[m] - b[m]) * q
+                            w[m] = a[m] if q >> 31 else b[m] + (p >> 31) + int(bool(p & 0x7FFFFFFF) if p < 0 else bool(p & 0x7FFF0000))
+                            PAST[0] += 1; PAST[1] += w[m] != x
+                            assert abs(w[m] - x) <= (num + t >= 1 << 15)
+                    if XYW and not q >> 31:
+                        for m in range(4):
+                            p = (a[m] - b[m]) * q; lo = p & 0x7FFFFFFF; hi = lo >> 16
+                            if m >= 2: r = lo >> 30                                          # Z and W to the nearest
+                            elif m == 1: r = int(p < 0 and hi == 0x7FFF)                     # Y down
+                            elif p < 0: r = int(lo != 0)                                     # X up where it falls
+                            else: r = int(hi != 0) if c == 2 else lo >> 30                   # ... and rises: near and far; top and bottom
+                            w[m] = s32(b[m] + (p >> 31) + r)
                     w[c] = w[3] if sg else -w[3]
                     rf[ng] = w; made.add(ng); res.append(ng)
             lst = res
@@ -100,6 +117,7 @@ def main():
         if not none and not ovf:
             for g in lst:
                 out.write(f"{g:08x} " + " ".join(h(v) for v in r2[g]) + "\n")
+    if UP: print("texture coordinates", PAST[0], "not exact", PAST[1])
     print("new vertices: cases", dict(sorted(st.items())))
 if __name__ == "__main__":
     main()

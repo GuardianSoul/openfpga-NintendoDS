@@ -13,6 +13,7 @@ import os, subprocess, sys
 ROOT = Path(__file__).resolve().parents[2]
 REF = next((a for a in sys.argv[1:] if not a.startswith('-')), '4fc229a7e')
 GP = [a for a in sys.argv[1:] if a.startswith('-G')]
+SEED = next((a for a in sys.argv[1:] if a.startswith('+verilator+seed+')), '')     # (two short runs side by side: -GFRAMES=80, and -GFRAMES=81 with a seed)
 MUT = [("13'd1051 : 13'd1399", "13'd1051 : 13'd1400"),
        ("t == 13'd2129", "t == 13'd2128"),
        ("gap_l ? 11'd4 : 11'd60", "gap_l ? 11'd5 : 11'd60"),
@@ -25,7 +26,8 @@ MUT = [("13'd1051 : 13'd1399", "13'd1051 : 13'd1400"),
        ("wire black = (lead_line || pad_line) && !h;", "wire black = lead_line || pad_line;"),
        ("ax5 = nx && dx[3:0] >= 4'd1", "ax5 = nx && dx[3:0] >= 4'd0"),
        ("ny && dy[3:0] <= 4'd12", "ny && dy[3:0] <= 4'd11"),
-       ("buf1 <= obuf || ov_px || fl_any", "buf1 <= obuf || ov_px")]
+       ("buf1 <= obuf || ov_px || fl_any", "buf1 <= obuf || ov_px"),
+       ("always @(posedge clk) swap_r <= swap;", "always @(posedge clk) if (px_valid) swap_r <= swap;")]      # the bit a pixel too late
 # with -GVID2X=1 -GS21=1 -GSTK_FLIP=1: the new parts leaking into the other layouts
 MUT_NEW = [("wire ph = VID2X ? ph2 && vt_s :", "wire ph = VID2X ? ph2 && !vt_s :"),           # the other phase
            ("begin hs <= 1'b0; vs <= 1'b0; skip <= 1'b1; end", "begin hs <= 1'b0; skip <= 1'b1; end"),   # VS on the skipped edge too
@@ -39,10 +41,13 @@ MUT_NEW = [("wire ph = VID2X ? ph2 && vt_s :", "wire ph = VID2X ? ph2 && !vt_s :
 # with -GSAME=1 (the old side the same parameters, a REF that has them): STK_FLIP's copy of the top screen from the live RAM
 MUT_SAME = [("S21 && s21b_l ? 13'd1543", "S21 ? 13'd1543"),                           # the stacked short lines 1,544 too
             ("s21_l && (obuf || (lt_lead && !h))", "(s21_l && obuf || dl == 2 && !h)"),  # Large Top's fast lead line in every layout
-            ("&& !(pad_now && !pad_q)", "&& !(pad_now && pad_q)"),                     # the even-interval pad gate inverted
+            ("&& !(pad_now && !pad_s)", "&& !(pad_now && pad_s)"),                     # the even-interval pad gate inverted
             ("if (w_rd_d) w_hold", "if (w_rd) w_hold"),                                 # the even pixel held a clock early
             ("{w_line[1:0], wi, !w_rd}", "{w_line[1:0], wi, w_rd}"),                      # the pair's order
-            ("wsel && !(STK_FLIP && sflip_g && !px_scr)", "wsel")]                        # the top screen into the stage too
+            ("wsel && !(STK_FLIP && sflip_g && !px_scr && !ff_w)", "wsel")]                        # the top screen into the stage too
+# with -GFF=1: Fast Forward built in and off
+MUT_FF = [("wire wsel = FF && ff_g ?", "wire wsel = FF ?"),                                  # its store gates the pictures while it is off
+          ("ff_r ? rpar :", "FF ? rpar :")]                                                  # its buffer is read
 os.environ['PATH'] += ':' + str(Path.cwd() / 'build/tools/oss-cad-suite/bin')
 D = ROOT / ('build/video_eq' + ''.join(g.replace('-G', '_').replace('=', '') for g in GP))
 
@@ -53,16 +58,16 @@ def run(src):
     (D / 'old.sv').write_text(old.replace('module nds_video', 'module old_nds_video'))
     (D / 'new.sv').write_text(src)
     r = subprocess.run(['verilator', '--binary', '--timing', '-Wno-fatal', '-Wno-lint', '-Wno-style', '-j', '8', '-O3', '--top-module', 'tb_video_eq',
-                        '--Mdir', str(D / 'obj'), *GP, *(['+define+VEQ_SAME'] if '-GSAME=1' in GP else []), str(ROOT / 'sim/pocket_ds/tb_video_eq.sv'), str(D / 'old.sv'), str(D / 'new.sv')], capture_output=True, text=True)
+                        '-CFLAGS', '-O2 -march=native', '--Mdir', str(D / 'obj'), *GP, *(['+define+VEQ_SAME'] if '-GSAME=1' in GP else []), *(['+define+VEQ_POS'] if '[2:0] pos,' in old else []), *(['+define+VEQ_SWQ'] if 'swap_r' not in old else []), str(ROOT / 'sim/pocket_ds/tb_video_eq.sv'), str(D / 'old.sv'), str(D / 'new.sv')], capture_output=True, text=True)
     if r.returncode: sys.exit('build failed: ' + (r.stdout + r.stderr)[-3000:])
-    return subprocess.run([str(D / 'obj/Vtb_video_eq')], capture_output=True, text=True).stdout
+    return subprocess.run([str(D / 'obj/Vtb_video_eq'), *([SEED] if SEED else [])], capture_output=True, text=True).stdout
 
 
 good = (ROOT / 'rtl/pocket/nds_video.sv').read_text()
 out = run(good); print(out, flush=True); bad = 'VIDEO PASS' not in out
 if not bad and '--no-mutants' not in sys.argv:
     ONLY = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--only=')), '')   # (just the mutants whose text has it)
-    for a, b in MUT + (MUT_NEW if any(g.endswith('=1') for g in GP) else []) + (MUT_SAME if '-GSAME=1' in GP else []):
+    for a, b in MUT + (MUT_NEW if any(g.endswith('=1') for g in GP) else []) + (MUT_SAME if '-GSAME=1' in GP else []) + (MUT_FF if '-GFF=1' in GP else []):
         if ONLY not in a: continue
         assert good.count(a) == 1, a
         o = run(good.replace(a, b)); ok = 'VIDEO FAIL' in o; bad |= not ok

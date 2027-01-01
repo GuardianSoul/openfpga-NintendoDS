@@ -14,7 +14,7 @@ PolyDerived derive(const Poly& p)
 {
     // GPU3D::SubmitPolygon, "determine bounds of the polygon"
     PolyDerived d;
-    int ytop = 192, ybot = 0, xtop = 256, xbot = 0;
+    int ytop = G3D_LINES, ybot = 0, xtop = 256, xbot = 0;
     for (unsigned i = 0; i < p.v.size(); i++)
     {
         Vtx v = p.v[i];
@@ -24,7 +24,7 @@ PolyDerived derive(const Poly& p)
         if (v.w == 0 && !p.w_shifted_out) d.degenerate = true;
     }
     d.ytop = ytop; d.ybot = ybot; d.xtop = xtop; d.xbot = xbot;
-    if (ybot > 192) d.degenerate = true;
+    if (ybot > G3D_LINES) d.degenerate = true;
     if (p.v.size() < 3 || p.v.size() > 10) d.degenerate = true;
     unsigned texfmt = (p.texparam >> 26) & 7, alpha = (p.attr >> 16) & 31;
     d.translucent = (texfmt == 1 || texfmt == 6) || (alpha > 0 && alpha < 31);
@@ -109,8 +109,8 @@ Frame render_golden(const Scene& sc)
 
     rend->RenderFrame();
 
-    Frame f(256 * 192);
-    for (int y = 0; y < 192; y++)
+    Frame f(256 * G3D_LINES);
+    for (int y = 0; y < G3D_LINES; y++)
         memcpy(&f[y * 256], rend->GetLine(y), 256 * 4);
     return f;
 }

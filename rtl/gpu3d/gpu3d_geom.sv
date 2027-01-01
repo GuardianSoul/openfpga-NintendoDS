@@ -69,6 +69,20 @@ module gpu3d_geom #(
     parameter bit LVO = 1'b0,      // LSTATE: LIGHT_VECTORs overlapped, 12 clocks each for 20 (gpu3d_gxlight3 LVO)
     parameter bit SRCH1 = 1'b0,    // gpu3d_gxfront SRCH1
     parameter bit TXW = 1'b0,      // a TEXIMAGE_PARAM token writes three words, not five: 4 clocks for 6
+    parameter bit TX1 = 1'b0,      // with TXW: TEXP alone, 2 clocks for 4 (below, at the token)
+    parameter int STG = 4,         // the slot groups a triangle strip may use, 4 to 6 (CLU): 5 lets a second polygon wait for its verdict
+    parameter bit CM2 = 1'b0,      // DSA: VIEWPORT, SHININESS and a BOX_TEST outside the view at the DS's rate (gpu3d_gxeng)
+    parameter bit BOXT = 1'b0,     // FILL: a BOX_TEST takes the DS's time (gpu3d_gxeng BOXT)
+    parameter bit F230R = 1'b0,    // F230: a POS_TEST and the clip matrix read back give the DS's values (gpu3d_gxeng F230R)
+    parameter bit F230S = 1'b0,    // F230: `fill_s`, the DS's 192 lines for a stretched picture (gpu3d_gxeng F230S)
+    parameter bit F230 = 1'b0,     // FILL: with 230 real lines (gpu3d_gxeng F230)
+    parameter bit FILL = 1'b0,     // Fill Screen (gpu3d_gxeng FILL): a view 6/5 as high while `fill` is on
+    parameter bit OCM = 1'b0,      // the vertex groups' outcodes in one MLAB (gpu3d_gxeng OCM)
+    parameter bit PSW = 1'b0,      // CM2: a SWAP_BUFFERS sorts before the VBlank it waits for (gpu3d_gxeng PSW)
+    parameter bit PCF = 1'b0, MRS = 1'b0, TS1 = 1'b0, WQ40 = 1'b0,      // gpu3d_gxeng's
+    parameter bit CM3 = 1'b0,      // PSW: IDENTITY, SHININESS, POS_TEST and VEC_TEST at the DS's rate (gpu3d_gxeng CM3)
+    parameter bit PTM = 1'b0,      // CM2: polygons take the DS's time in the cost model (gpu3d_gxfront PTM)
+    parameter bit CUF = 1'b0,      // CUL1: a polygon every 19 clocks for 29 (gpu3d_gxcull1 FAST), the DS's culled strip
     parameter bit MTF = 1'b0,      // MPC, LFU: a matrix command and the polygon behind it 9 to 12 clocks shorter: the finish unit's key goes before the collected parameters
     parameter bit DSCOST = 1'b0,     // gpu3d_gxfront: the front's matrix command and test costs as the DS's, by matrix mode (R205, R206), not mode 2's in every mode
     parameter bit DSCNT = 1'b0,      // RAM_COUNT past the RAMs and the overflow flag at the 2,048th polygon, as the DS (R218)
@@ -81,6 +95,11 @@ module gpu3d_geom #(
     parameter bit PFM = 1'b0,       // gpu3d_gxeng PFM
     parameter bit TSP = 1'b0,       // gpu3d_gxeng TSP
     parameter bit TSP3 = 1'b0,          // gpu3d_gxfin TSP3: timing only
+    parameter bit LFR = 1'b0,           // gpu3d_gxfin LFR: the light's bits of red in a toon or highlight polygon's records
+    parameter bit CLXY = 1'b0,          // gpu3d_gxclip1 CLXY: a clipped vertex's X, Y and W as the DS's
+    parameter bit CLRF = 1'b0,          // gpu3d_gxclip1 CLRF: a clipped vertex's red as the DS's
+    parameter bit CLTU = 1'b0,          // gpu3d_gxclip1 CLTU: a clipped vertex's texture coordinates rounded up
+    parameter bit VTXZ = 1'b0,          // gpu3d_gxfin VTXZ: the DS's vertex depth
     parameter bit TSP2 = 1'b0,          // gpu3d_gxeng TSP2: timing only
     parameter bit EPV = 1'b0,          // see gpu3d_gxeng (VFU, SPLIT): the finish unit's phase 0 per vertex, early (prototype)
     parameter bit FF_TC1 = 1'b0,       // see gpu3d_gxeng (with FF)
@@ -96,6 +115,8 @@ module gpu3d_geom #(
     parameter bit SP_SIM = 1'b0        // tests (tb_geom): a behavioural SDRAM on the sp_* ports, with varying latency
 ) (
     input  logic [6:0]  ss_gxpage,
+    input  logic        fill,       // FILL: Fill Screen is on
+    input  logic        fill_s,     // F230S: its picture is stretched
     input  logic         clk,
     input  logic         clk_2x,        // DIV_P2X: 2 x clk, rising with it
     input  logic         rst,
@@ -134,6 +155,7 @@ module gpu3d_geom #(
     output logic [10:0]  so_pos,
     output logic [10:0]  so_idx,
     output logic         so_done,
+    output logic         l_f230,        // F230: the list has lines 0 to 229 (from its swap's start to the next one's)
     output logic [11:0]  so_count,
     output logic         sw_busy,       // a swap taken at a VBlank that the engine has not reached, or its sort output not ended
     output logic         sw_take,       // the model takes a swap at this VBlank (the DS's own: the engine may sort it later)
@@ -170,7 +192,8 @@ module gpu3d_geom #(
     logic [EAW-1:0] e_addr, mx, dp;
     logic        dg_full, dg_exec;    // diagnostics from the front
     logic [39:0] e_data;
-    logic        oc_valid, oc_rej, oc_quad, flush_req, test_exec;
+    logic        oc_valid, oc_rej, oc_quad, oc_clp, flush_req, test_exec;
+    logic [2:0]  oc_ln;
     logic [31:0] gxstat;
     logic [23:0] zerodot;
     logic        zdw;
@@ -186,12 +209,12 @@ module gpu3d_geom #(
     logic        e_avail, e_pop, e_more;
     logic        f_wack, f_rack, f_rvalid, f_wdrained;
     logic [31:0] f_rdata;
-    gpu3d_gxfront #(.EAW(EAW), .SRCH1(SRCH1), .GAT_FE(GAT_FE), .CHEAP(GX_CHEAP), .DSCOST(DSCOST), .PRE(1'b1), .SPILL(SPILL), .SP_ON(SP_ON), .GATH16(GATH16), .SP_LEAN(SP_LEAN), .SP_AW(SP_AW)) u_front (
+    gpu3d_gxfront #(.EAW(EAW), .SRCH1(SRCH1), .GAT_FE(GAT_FE), .CHEAP(GX_CHEAP), .DSCOST(DSCOST), .BOXO(CM2 && !BOXT), .BOXT(BOXT), .PTM(PTM), .CM3(CM3), .PRE(1'b1), .SPILL(SPILL), .SP_ON(SP_ON), .GATH16(GATH16), .SP_LEAN(SP_LEAN), .SP_AW(SP_AW)) u_front (
         .clk, .rst, .tick, .geom_en, .vblank,
         .wr_req, .wr_be(io_be), .wr_addr(io_addr), .wr_data(io_wdata), .wr_pre, .wr_wait(io_wait), .wr_ngo(io_wngo), .wr_ents(io_wents),
-        .gxstat, .zerodot, .zdw, .flush_req, .irq(irq_gxfifo), .dma_low(dma_gx_low), .gx_stall,
+        .box_out, .box_end, .box_cyc, .gxstat, .zerodot, .zdw, .flush_req, .irq(irq_gxfifo), .dma_low(dma_gx_low), .gx_stall,
         .e_addr, .e_data, .mx, .dp,
-        .oc_valid, .oc_rej, .oc_quad, .test_exec,
+        .oc_valid, .oc_rej, .oc_quad, .oc_clp, .oc_ln, .test_exec,
         .dbg_stall, .dbg_apply, .dg_full(dg_full), .dg_used(diag_used), .dg_exec(dg_exec),
         .e_avail, .e_pop, .e_more, .sp_wreq, .sp_waddr, .sp_wdata, .sp_wack(f_wack), .sp_wdrained(f_wdrained), .sp_rreq, .sp_raddr,
         .sp_rack(f_rack), .sp_rvalid(f_rvalid), .sp_rdata(f_rdata));
@@ -249,7 +272,7 @@ module gpu3d_geom #(
         .wr_req, .wr_be(io_be), .wr_addr(io_addr), .wr_data(io_wdata), .wr_wait(r_wait),
         .gxstat(r_gxstat), .zerodot(r_zerodot), .zdw(), .flush_req(r_flush), .irq(r_irq), .dma_low(r_dlow), .gx_stall(r_stall),
         .e_addr, .e_data(r_e_data), .mx(r_mx), .dp, .sp_clr(r_spc), .sp_clr_at(r_spa),
-        .oc_valid, .oc_rej, .oc_quad, .test_exec(r_te),
+        .oc_valid, .oc_rej, .oc_quad, .oc_clp, .oc_ln, .test_exec(r_te),
         .dbg_stall(r_ds), .dbg_apply(r_da));
     // the reference front stores the raw command byte; this front stores its dispatch code
     wire  [39:0] r_e_code = {gpu3d_gxu_pkg::gx_ecode(r_e_data[39:32]), r_e_data[31:0]};
@@ -321,9 +344,12 @@ module gpu3d_geom #(
     assign sw_busy = swap_go || sw_sort;
 
     // ---- engine
+    logic        box_out, box_end;
+    logic [10:0] box_cyc;
     logic        boxres, test_done, mrd_req, mrd_ack, mrd_cap;
     logic [31:0]  tst_q;                 // GX_PAR TEST: the engine's result word at tst_ra (an M10K: the clock after the address)
-    logic [2:0]   tst_ra;
+    logic [5:0]   tst_ra;
+    logic         mrs_ok, mrs_dirty;     // MRS
     localparam bit PTEST = FF && GX_PAR >= 2;   // GX_PAR TEST: POS/VEC_TEST reads from the engine's shadow, once tpend is 0
     wire [9:0] ra = {io_addr, 2'b00};
     logic [4:0]  mrd_sel;
@@ -341,12 +367,12 @@ module gpu3d_geom #(
     logic [11:0] sort_n;
     logic        e_so_we, e_so_done;
     logic [10:0] e_so_pos, e_so_idx;
-    gpu3d_gxeng #(.EAW(EAW), .FWT(FWT), .RFA2(RFA2), .LFP(LFP), .C0R(C0R), .HC0R(HC0R), .VPE(VPE), .LTM(LTM), .CWN(CWN), .CWR(CWR), .PWS(PWS), .APA(APA), .DSA(DSA), .LHLD(LHLD), .CUL1(CUL1), .NALU(NALU), .CLU1(CLU1), .LVO(LVO), .TXW(TXW), .MTF(MTF), .M32(M32), .SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .RF_PUMP(RF_PUMP), .RF_W2(RF_W2), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .PU_CM(PU_CM), .BEGF(BEGF), .EPV(EPV), .FBS(FBS), .LFU(LFU), .FDIV(FDIV), .LPIPE(LPIPE), .LSTATE(LSTATE), .MXF(MXF), .BEGS(BEGS), .VMM(VMM), .CLU(CLU), .DSCNT(DSCNT), .CULU(CULU), .TGN(TGN), .TG3(TG3), .MXH(MXH), .MPC(MPC), .PFM(PFM), .TSP(TSP), .TSP2(TSP2), .TSP3(TSP3), .SPLIT(SPLIT), .PAR(GX_PAR),
+    gpu3d_gxeng #(.F230(F230), .F230R(F230R), .F230S(F230S), .BOXT(BOXT), .PCF(PCF), .MRS(MRS), .TS1(TS1), .WQ40(WQ40), .CLTU(CLTU), .CLRF(CLRF), .CLXY(CLXY), .LFR(LFR), .EAW(EAW), .CM2(CM2), .PSW(PSW), .CM3(CM3), .FILL(FILL), .OCM(OCM), .FWT(FWT), .RFA2(RFA2), .LFP(LFP), .C0R(C0R), .HC0R(HC0R), .VPE(VPE), .LTM(LTM), .CWN(CWN), .CWR(CWR), .PWS(PWS), .APA(APA), .DSA(DSA), .LHLD(LHLD), .CUL1(CUL1), .NALU(NALU), .CLU1(CLU1), .LVO(LVO), .TXW(TXW), .TX1(TX1), .STG(STG), .CUF(CUF), .MTF(MTF), .M32(M32), .SMALL(SMALL), .DIV_R4(DIV_R4), .DIV_P2X(DIV_P2X), .RF_PUMP(RF_PUMP), .RF_W2(RF_W2), .DS_STRIPCLIP(DS_STRIPCLIP), .DS_FARREJ(DS_FARREJ), .DS_CLIPRED(DS_CLIPRED), .USORT(USORT), .LUNIT(LUNIT), .VFIN(VFIN), .FF(FF), .FF_VTX(FF_VTX), .FF_TC1(FF_TC1), .FU_SHDIV(FU_SHDIV), .FU_ZSH(FU_ZSH), .FU_XY1(FU_XY1), .FU_BG(FU_BG), .MS(MS), .PU_CM(PU_CM), .BEGF(BEGF), .EPV(EPV), .FBS(FBS), .LFU(LFU), .FDIV(FDIV), .LPIPE(LPIPE), .LSTATE(LSTATE), .MXF(MXF), .BEGS(BEGS), .VMM(VMM), .CLU(CLU), .DSCNT(DSCNT), .CULU(CULU), .TGN(TGN), .TG3(TG3), .MXH(MXH), .MPC(MPC), .PFM(PFM), .TSP(TSP), .TSP2(TSP2), .TSP3(TSP3), .VTXZ(VTXZ), .SPLIT(SPLIT), .PAR(GX_PAR),
                   .VC_M10K(ENG_TM10K), .STK_M10K(ENG_M10K), .VOC_M10K(ENG_TM10K)) u_eng (
         .clk, .clk_2x, .rst, .e_addr, .e_data, .mx, .e_avail, .e_pop, .e_more, .dp, .zerodot, .zdw,
-        .swap_go, .swap_ack, .oc_valid, .oc_rej, .oc_quad,
-        .boxres, .test_done, .npoly, .nvert, .ncp, .ncv, .ovf_set,
-        .mrd_req, .mrd_sel(mrd_selx), .mrd_ack, .mrd_data, .mrd_cap, .tst_ra, .tst_q,
+        .swap_go, .fill, .fill_s, .swap_ack, .l_f230, .oc_valid, .oc_rej, .oc_quad, .oc_clp, .oc_ln,
+        .boxres, .box_out, .box_end, .box_cyc, .test_done, .npoly, .nvert, .ncp, .ncv, .ovf_set,
+        .mrd_req, .mrd_sel(mrd_selx), .mrd_ack, .mrd_data, .mrd_cap, .mrs_ok, .mrs_dirty, .tst_ra, .tst_q,
         .po_valid, .po_ready, .s_draw, .po_type, .po_data, .po_index, .po_wv, .po_wk, .po_wd,
         .ks_we, .ks_idx, .ks_key, .sort_go, .sort_manual, .sort_n, .sort_busy,
         .so_we(e_so_we), .so_pos(e_so_pos), .so_idx(e_so_idx), .so_done(e_so_done),
@@ -407,7 +433,12 @@ module gpu3d_geom #(
 `endif
     end else assign eng_bsy = 1'b0;
     endgenerate
-    assign dbg_gxstat = {gxstat[31:28], gxstat[27] || eng_bsy, gxstat[26:2], boxres, gxstat[0] || tpend != 4'd0};
+`ifdef GXGEOM_SSB_MUT
+    wire gx_bsy = (gxstat[27] || eng_bsy) && !(dbg_flush && dbg_idle);      // (mutant: idle once a waiting swap's sort is done: tb_geom --ssload)
+`else
+    wire gx_bsy = gxstat[27] || eng_bsy;
+`endif
+    assign dbg_gxstat = {gxstat[31:28], gx_bsy, gxstat[26:2], boxres, gxstat[0] || tpend != 4'd0};
 
     // ---- tests in flight: from the model's execution to the engine's result
     always_ff @(posedge clk) begin
@@ -447,9 +478,25 @@ module gpu3d_geom #(
         else                                    mrd_sel = 5'd29 + 5'(ra[2]);         // VEC_TEST
     end
     wire is_mrd = ra >= 10'h220 && ra < 10'h2A4 && !(ra >= 10'h238 && ra < 10'h240);
+    wire       mrs_go;                  // MRS: the pending read's word is on tst_q
     logic      mrd_tst;                 // PTEST: the pending read is a test result's
-    assign mrd_req = mrd_pend && !(PTEST && mrd_tst);
-    assign tst_ra  = 3'(mrd_sel - 5'd25);
+    // MRS: the matrices' words are read here, from the engine's copy, once nothing is under way (3 clocks after the request on an idle engine, about 20 by the
+    // microcode). The engine is asked only while the clip matrix is not up to date, and for a save state's words
+    generate if (MRS) begin : g_mrd
+        logic rq, ss;
+        always_ff @(posedge clk) begin
+            if (!mrd_pend) ss <= ss_gxpage != 7'd0;
+            rq <= !rst && mrd_pend && !mrd_ack && !(PTEST && mrd_tst) && (ss || mrs_dirty);
+        end
+        assign mrd_req = rq;
+        assign mrs_go  = mrs_ok && !ss && !mrd_tst;
+        wire [3:0] k = ra[5:2];
+        assign tst_ra  = ra[9:4] == 6'h22 || ra[9:4] == 6'h23 ? {3'd0, 3'(mrd_sel - 5'd25)} : ra[7] ? {2'b10, k + (k >= 4'd6 ? 4'd2 : k >= 4'd3 ? 4'd1 : 4'd0)} : {2'b01, k};
+    end else begin : g_nmrd
+        assign mrd_req = mrd_pend && !(PTEST && mrd_tst);
+        assign mrs_go  = 1'b0;
+        assign tst_ra  = {3'd0, 3'(mrd_sel - 5'd25)};
+    end endgenerate
 `ifndef SYNTHESIS
     // synthesis translate_off
     // a3: the word taken from the engine's MLAB equals the 192-bit shadow it replaced (gpu3d_gxeng g_tres)
@@ -472,6 +519,8 @@ module gpu3d_geom #(
                 io_rdata <= tst_q;
                 mrd_pend <= 1'b0; io_ack <= 1'b1;
             end
+        end else if (mrd_pend && mrs_go) begin
+            io_rdata <= tst_q; mrd_pend <= 1'b0; io_ack <= 1'b1;
         end else if (mrd_pend) begin
             if (mrd_cap) io_rdata <= mrd_data;      // the engine's result, a clock before its ack
             if (mrd_ack) begin mrd_pend <= 1'b0; io_ack <= 1'b1; end
@@ -480,7 +529,7 @@ module gpu3d_geom #(
             else begin
                 io_ack <= 1'b1;
                 case (ra)
-                    10'h200: io_rdata <= {gxstat[31:28], gxstat[27] || eng_bsy, gxstat[26:2], boxres, gxstat[0] || tpend != 4'd0};
+                    10'h200: io_rdata <= {gxstat[31:28], gx_bsy, gxstat[26:2], boxres, gxstat[0] || tpend != 4'd0};
                     10'h204: io_rdata <= {3'd0, ncv, 4'd0, ncp};
                     default: io_rdata <= 32'd0;
                 endcase

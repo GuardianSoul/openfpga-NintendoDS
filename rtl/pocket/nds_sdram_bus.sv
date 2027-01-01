@@ -344,7 +344,8 @@ endmodule
 // margin, two clk_bus later per handshake) instead of one compare (one
 // clk_mem period at its tightest: #579 -0.415 ns). For clients whose timing
 // the DS doesn't see (the bridge-write drain).
-module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0) (
+// RREG 0 (SHARED only): r_* are the word FIFO's own registers (nds_dcfifo rdata), a clk_bus earlier than through r_* of the port's own
+module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0, parameter bit RREG = 1) (
     input  wire        clk_bus, clk_mem, reset,     // reset on clk_bus
     // clk_bus: nds_sdram's client contract
     input  wire        c_valid, c_write, c_quad,
@@ -352,8 +353,8 @@ module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0) 
     input  wire [31:0] c_wdata,
     input  wire [3:0]  c_be,
     output reg         c_ready = 0,
-    output reg         r_valid = 0,
-    output reg  [31:0] r_data = 0,
+    output reg         r_valid,         // (RREG 0: wires)
+    output reg  [31:0] r_data,
     // clk_mem
     output wire        m_valid,
     output wire        m_nx,            // m_valid on the next edge (nds_sdram_bus WX, whose flag is then req_t's one sampler: nothing else reads m_valid)
@@ -434,9 +435,27 @@ module nds_sdram_bport #(parameter bit SHARED = 0, parameter bit SYNC_TAKE = 0) 
         nds_dcfifo #(.W(32), .A(3)) words (.wclk(clk_mem), .wreset(1'b0), .wr(w_valid), .wdata(w_data), .full(), .overflow(),
             .rclk(clk_bus), .rd(f_valid), .valid(f_valid), .rdata(f_q));
     end endgenerate
-    always @(posedge clk_bus) begin
-        r_valid <= f_valid; r_data <= f_q;
-    end
+    generate if (SHARED && !RREG) begin : g_rw
+`ifdef BPORT_RREG_MUT
+        reg [31:0] m_d = 0; always @(posedge clk_bus) m_d <= f_q;
+        always @* begin r_valid = f_valid; r_data = m_d; end                                 // (mutant: the word a clock behind its valid)
+`else
+        always @* begin r_valid = f_valid; r_data = f_q; end
+`endif
+`ifndef ALTERA_RESERVED_QIS
+        // a read's words come only after its c_ready, as with the register (the client's contract, nds_bport_share)
+        integer k_n = 0;                                // words still to come for requests that are taken
+        always @(posedge clk_bus)
+            if (reset) k_n <= 0;
+            else begin
+                k_n <= k_n + (c_ready && !b_we ? (b_quad ? 4 : 1) : 0) - (r_valid ? 1 : 0);
+                if (r_valid && k_n < 1) $display("nds_sdram_bport: ERROR: a word before its request's c_ready (%m) at %0t", $time);
+            end
+`endif
+    end else begin : g_rr
+        initial begin r_valid = 0; r_data = 0; end
+        always @(posedge clk_bus) begin r_valid <= f_valid; r_data <= f_q; end               // (build_ds.sh knows bp_cache's r_data by its name)
+    end endgenerate
 endmodule
 
 // ------------------------------------- read words for SHARED client ports

@@ -4,6 +4,7 @@
 # frames after the release. top/bottom: the accepted baseline, the most pixels of a screen
 # that differ from melonDS's nearest frame ("-": not measured yet); scenes.py --update writes them.
 # known: an acceptance scene expected to fail until its fix lands (reported as KNOWN, the gate passes)
+# gate: hg-title,kh-heavy,kh-kill,mkds-heavy,nsmb-11,pkw2-city,gsdd-battle,gsdd-title,burnout-race,burnout-carsel,ff4-opening,mpp-game
 # scene      rom            state            frames top    bottom
 hg-title     heartgold.nds  hg-title.mln     10     0      27149
 kh-plaza     kh358.nds      kh-plaza.mln     10     40908  0
@@ -45,9 +46,6 @@ mkds-race-ss mkds.nds      mkds-race-ss.mln 15     -      -      known
 mkds-pack    mkds.nds      mkds-pack.mln    16    -      -      known
 mkds-pack2   mkds.nds      mkds-pack2.mln   16    -      -      known
 pt-tester      platinum.nds   pt-tester.mln 16 - - known
-# the maintainer on #1342: slows with several racers on screen; melonDS frames 3040, 3180 of tools/melonds-census/scripts/mkds.txt (race start)
-mkds-pack    mkds.nds      mkds-pack.mln    16    -      -      known
-mkds-pack2   mkds.nds      mkds-pack2.mln   16    -      -      known
 kh-heavy     kh358.nds      kh-tester-heavy.mln 16    -      -      known
 kh-heavy2    kh358.nds      kh-tester-heavy2.mln 16   -      -      known
 hg-tester      heartgold.nds  hg-tester.mln 16 - - known
@@ -132,3 +130,6 @@ burnout-wt6p170   burnout.nds  burnout-wt6p170.mln   16  -  -  known  hold=A
 burnout-wt6p228   burnout.nds  burnout-wt6p228.mln   16  -  -  known  hold=A
 burnout-wt6p252   burnout.nds  burnout-wt6p252.mln   16  -  -  known  hold=A
 burnout-wt6p890   burnout.nds  burnout-wt6p890.mln   16  -  -  known  hold=A
+# Electroplankton 07 Lumiloop (2026-12-26: flickers at the launch): 10 frames before its first 3D frame, and steady play
+lumi-launch  electroplankton.nds lumi-116.mln 60 - -
+lumi-play    electroplankton.nds lumi-230.mln 16 - -

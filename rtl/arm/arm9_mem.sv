@@ -59,6 +59,50 @@ module arm9_mem import arm_pkg::*; #(
   // with RDP 3 an LDM's words by the DS's 18 + 4 a word). Bit 3: the caches' replacement counter is one for the whole
   // cache (R95; the DS's sizes are WAYS, IWAYS, XD and XI). Reaching the DS's rate needs the core's own to be no slower
   parameter int          PACE = 0,
+  // the DS's least time for the ARM9's accesses outside main RAM (docs/results/dma-pace-20261228; R84, R93, memtime). Bit 0: loads of the palettes
+  // and OAM (I/O's and VRAM's take the DS's time or more by themselves; a VRAM line's first word more, so a floor under the others would only
+  // add to it). Bit 1: stores to VRAM, the palettes, OAM and I/O: the CPU goes on when the DS's would, not at once; the word itself still goes
+  // out from the write buffer, so a slow one holds nobody up. An STM's or LDM's words go on as they do, its last one waits for the sum
+  // (arm9_core STS marks an STM's). Not the geometry port's page (0x04000400-5FF: KH 358/2 relies on the posted store). An access that is
+  // slower by itself gets nothing added. Needs RDP 3. With PACE too, PACE's share is main RAM's
+  parameter int          VPC = 0,
+  // DS5: more of the DS's clocks (docs/timing-goal.md; memtime, cputime). d_xs: a single store hit the cache (R82: STR hits in a row take 2
+  // clocks each, an STM's words 1, a store and then a load as before). d_xi: an access to the ITCM while code runs there (R89: the DS's ITCM has
+  // one port), a clock, two for an LDM or STM. The core's issue waits them out (arm9_core DS5): refusing an access costs two clocks, not one.
+  // An uncached halfword or byte load is charged as one, and code from main RAM without the I-cache takes the DS's 18 clocks a word. Needs PACE
+  parameter bit          DS5 = 1'b0,
+  // VPA, VDW (need VPC 3 and DS5; docs/results/vram-pace-20261229). VPA: an access outside main RAM starts with a bus cycle (v_ph 0) and is over a
+  // clock before its last one ends: 10 or 8 clocks when they follow each other, as before, but no whole cycle more for a store an instruction
+  // after a load (the DS: 22 clocks for lat2d's loop of LDRH and STRH, 25 before). VDW: the count stands still for the cycles in which the display
+  // reads that memory (v_bn, nds_vslot), from the access's fourth on: loads and stores in BG VRAM, single halfwords and bytes in the palettes
+  parameter bit          VPA = 1'b0,
+  parameter bit          VDW = 1'b0,
+  // FWE (needs PACE bit 0, ERD): the missed word goes to the core before its line is over, as on the DS (memtime: word 0 at 20.0 system
+  // cycles, word 7 at 23.0; a second load of the line at 23.0; the words between them a clock apart). IFW (arm9_core too): a jump while an
+  // instruction line is still coming in waits for its end (the TRM's streaming; cacheorg: 22 cycles for a line of which one word runs)
+  parameter bit          FWE = 1'b0,
+  // SNH (needs PACE): the count of a main RAM access stands still while a sound fetch has main RAM (b_snh, nds_fabric snc; R417: 23 system cycles)
+  parameter bit          SNH = 1'b0,
+  parameter bit          IFW = 1'b0,
+  // PGX (needs VPC bit 1): a store to the geometry port (0x04000400-5FF) takes the DS's time like any I/O store: 4.00 system cycles, more with code
+  // behind it (dsunits gxstr, R131). 0: the core's own posted one
+  parameter bit          PGX = 1'b0,
+  // IOS (needs VPC bit 1): a store to IME, IE, IF (0x04000200-21F) also waits until it is written, as every I/O store does on the DS. Without it the
+  // CPU goes on when the DS's would with a free bus, and with a busy one (DMA, sound, the ARM7) an interrupt could still come behind "IME = 0", or a
+  // second one for a flag just cleared. Not the other registers: here they would wait for sound and the ARM7 too, which on the DS don't hold the
+  // ARM9's bus (sound every 40 clocks: 5.3 -> 8.8 system cycles a store). Idea: NDS_MiSTer (Jamie Blanks), which holds every I/O store
+  parameter bit          IOS = 1'b0,
+  // STN (needs PACE bit 1, DS5): the CPU waits for the last word of an STM to memory that is not bufferable: that word is charged without the two
+  // clocks of its answer's way back, as a single store is (ps_o). memtime main_c0b0_seq stm8: 23.0 system cycles on the DS, 24.2 on the core
+  parameter bit          STN = 1'b0,
+  // CMT (needs RDP 1; R431, dsunits cmo_*): a CP15 cache operation is answered at the DS's clock, by its kind, not on every other clock from the
+  // third on: clean or clean + invalidate a line 6 clocks, invalidate one (data or code) 5, drain with nothing to write 4 (3, 5 or 7 before).
+  // An invalidate's tag write no longer holds up the answer. With one dirty half the words of the clean one are passed over a pair at a time
+  parameter bit          CMT = 1'b0,
+  // ICR: the regions' code cache bits (CP15 c2, opcode 1) count for main RAM: code there is cached if the highest region that covers all 4 MB has
+  // its bit (memtime's main_icache_off: 9.00 system cycles a word on the DS, 2.88 on the core). Regions inside main RAM and the BIOS as before,
+  // cached. All eight bits 0 too: save states made without ICR hold 0, as the register read 0
+  parameter bit          ICR = 1'b0,
   // exact area cuts (docs/results/room-cuts-20261223). CMOK: a finished maintenance op answers its replay without comparing
   // the op and value: arm9_core's M waits for it, so no other CP request can come first. REQ1 (with arm9_core REQ1): the
   // W registers load only as M takes a new uop (d_ld, d_ldw) and hold while M waits; the op's own copy goes too
@@ -92,6 +136,12 @@ module arm9_mem import arm_pkg::*; #(
   // WBB: the write buffer's next word goes to the bus in the clock after the last one's answer, not a clock later through
   // S_IDLE. An STM of 8 to OAM 12.0 system cycles by count (16.0 before, the DS 11.1), to VRAM 20.0 (24.0, the DS 19.1). Not with PACE
   parameter bit          WBB = 1'b0,
+  // WB10: the write buffer holds the DS's 10 entries (R97, R98: the 11th store waits, no merging), not 8: the same RAM, one
+  // pointer bit more, full at 10
+  parameter bit          WB10 = 1'b0,
+  // RRG: the DS's replacement (R95; PACE bit 3 without the pacing): one counter per cache, stepped by every line fill in any
+  // set; a fill takes its way even when its set has empty ones. 0: a counter per set
+  parameter bit          RRG = 1'b0,
   parameter bit          ITAG_ECLK = 1'b0             // 1: the I-tag RAM's fetch port on clk_it (clk early: arm9_itag3 ECLK)
 ) (
   input  logic        clk,
@@ -114,6 +164,7 @@ module arm9_mem import arm_pkg::*; #(
   output logic        i_ok,
   output logic        i_stl,            // the fetch is refused only because a store to the ITCM used its port that clock
   output logic        i_abort,
+  output logic        i_fp,             // IFW: an instruction line is coming in, by the DS's time
 
   // data and CP15: request in E3, answer in WB
   input  logic        d_req,
@@ -124,6 +175,7 @@ module arm9_mem import arm_pkg::*; #(
   input  logic [31:0] d_wdata,
   input  logic        d_seq,        // RDP bit 1: an LDM's word, the next one's request comes right behind it
   input  logic [3:0]  d_cnt,        // RDP bit 2: an LDM's first word: how many words it reads (8: 8 or more), else 0
+  output logic        d_xs, d_xi,   // DS5: this clock the core's issue owes a clock before a store; before anything
   output logic        d_hold,       // RDP bit 0: don't send the refused access again yet
   input  logic        d_kill,       // MEM1: the WB uop is squashed (see wq_e)
   input  logic        d_ld,         // REQ1: the W registers take the request; d_ldw: and its data
@@ -160,13 +212,18 @@ module arm9_mem import arm_pkg::*; #(
   output logic        b_gx,       // the request writes 0x04000400-0x040005FF (nds_fabric a9gx), decoded before b_addr's select
   output logic [3:0]  b_tmr,      // the request writes ARM9 timer b_addr[3:2] (one-hot): the write buffer's, decoded at its push
   input  logic        b_ack,
+  input  logic        b_snh,      // SNH: a sound fetch has main RAM, by the DS's time
+  input  logic        v_ph,       // VPA: the second clock of a bus cycle
+  input  logic [2:0]  v_bn,       // VDW: the next bus cycle is the display's: engine A's BG VRAM, engine B's, the palettes
   input  logic        b_pre,      // RDP: b_ack comes with the next clock (reads; it may be missed, never wrong)
   input  logic [31:0] b_rdata
 );
 
   // ---------------------------------------------------------------- CP15
   logic [31:0] ctrl;                        // c1
-  logic [7:0]  dcb, wbb; wire [7:0] icb = 8'h0;               // c2 (D, I cacheable), c3 (bufferable)
+  logic [7:0]  dcb, wbb, icb_q;             // c2 (D, I cacheable), c3 (bufferable)
+  wire  [7:0]  icb = ICR ? icb_q : 8'h0;
+  logic        icm;                         // ICR: code in main RAM is cacheable
   wire [31:0] dap = 32'h0, iap = 32'h0;                    // c5 extended access permissions
   logic [19:0] rbase [0:7];                 // region base[31:12] as written (the compare masks it)
   logic [19:0] rmask [0:7];                 // region size mask[31:12]
@@ -281,7 +338,7 @@ module arm9_mem import arm_pkg::*; #(
   logic [31:0] ic_ad;
   logic [31:0] ic_bq [0:IWAYS-1];
   logic [7:0] ic_hint [0:IWAYS-1];
-  localparam bit IC_HINT = I_HINT && SLOW && A9C_RETURN && IWAYS == 4 && ISB+3 == 10;
+  localparam bit IC_HINT = I_HINT && SLOW && A9C_RETURN && IWAYS == 4 && (ISB+3 == 10 || ISB+3 == 9);   // (16 KiB: four blocks a way; the DS's 8: two)
   logic [ISB-1:0] it_aa;
   logic [IWAYS:0]  it_we;
   logic [(IWAYS+1)*ILW-1:0] it_ad, it_aq, it_bq;
@@ -457,8 +514,8 @@ module arm9_mem import arm_pkg::*; #(
     assign it_aq = its_aq;
     assign it_bq = its_bq;
   end endgenerate
-  generate if (ITRIM && IWAYS == 4 && ISW == 13) begin : g_dense_itag
-    arm9_itag3 #(.AW(ISB), .ECLK(ITAG_ECLK)) u_itag (.clk(clk), .clk_b(clk_it), .a_addr(it_aa), .a_we(it_we), .a_d(its_ad),
+  generate if (ITRIM && IWAYS == 4 && (ISW == 13 || ISW == 14)) begin : g_dense_itag
+    arm9_itag3 #(.AW(ISB), .ECLK(ITAG_ECLK), .TW(ISW)) u_itag (.clk(clk), .clk_b(clk_it), .a_addr(it_aa), .a_we(it_we), .a_d(its_ad),
       .a_q(its_aq), .b_addr(i_addr[ISB+4:5]), .b_q(its_bq));
   end else begin : g_base_itag
     arm9_ram #(.AW(ISB), .LANES(IWAYS+1), .LANE_W(ISW), .FOLD(1'b1), .FOLD_CNT_W(ITRIM ? IWB : 0)) u_itag (.clk(clk), .a_addr(it_aa), .a_we(it_we),
@@ -520,12 +577,13 @@ module arm9_mem import arm_pkg::*; #(
   logic [31:0] ev_rd;                       // the drain's word (ev_ra below)
   // write buffer: a FIFO of WBD entries (1: the one-entry buffer; MEM1: 8, so an STM8 to uncached memory does not
   // replay on every word: the replay flushes the pipe and refetches, which hurts most with uncached code)
-  localparam int WBD = (SLOW && (OPT & 524288) != 0) ? 8 : 1;
+  localparam int WBD = (SLOW && (OPT & 524288) != 0) ? (WB10 ? 10 : 8) : 1;
+  localparam int WBR = WBD == 10 ? 16 : WBD;   // the RAM's depth: the pointers wrap by themselves
   logic [3:0]  wb_n;                        // entries used
   // (an MLAB with read and write pointers: {address, data, timer one-hot (wb_a is a timer register,
   // 0x04000100-0x0400010F, for the fabric), byte enables})
-  (* ramstyle = "M10K, no_rw_check" *) logic [71:0] wb_m [0:WBD-1];   // (head read a clock ahead: M10K, not 4 MLAB LABs)
-  logic [2:0]  wb_rp, wb_wp;
+  (* ramstyle = "M10K, no_rw_check" *) logic [71:0] wb_m [0:WBR-1];   // (head read a clock ahead: M10K, not 4 MLAB LABs)
+  logic [3:0]  wb_rp, wb_wp;                // (their top bit only with WB10)
   wire         wbuf_v = wb_n != 4'd0;
   // WBB: the drain goes on when a second word was there before this clock (one pushed in it is not in the RAM yet), so the
   // clock of a pop reads the word after it. S_IDLE would choose it too: the write buffer goes before every read, fill and
@@ -533,21 +591,28 @@ module arm9_mem import arm_pkg::*; #(
 `ifdef A9M_WBB1_MUT
   wire         wb_go = WBB && PACE == 0 && st == S_WDRAIN;                       // (mutant: goes on without a second word)
 `else
-  wire         wb_go = WBB && PACE == 0 && st == S_WDRAIN && wb_n > 4'd1;
+  // (with PACE an STM's words alone: single stores wait for the DS's time. wb_f: an entry is the word after the last push's in one STM; its
+  // slot is written all along until the push, which is the last write)
+  logic [15:0] wb_f;
+  logic        stq;                         // the last access was an STM's word, pushed, with more to come
+  wire  [3:0]  wb_n1 = wb_rp + 4'd1;
+  wire         wb_go = WBB && (PACE == 0 || PST && wb_f[wb_n1 & 4'(WBR - 1)]) && st == S_WDRAIN && wb_n > 4'd1;
 `endif
 `ifdef A9M_WBBR_MUT
-  wire  [2:0]  wb_ra = wb_rp;                                                    // (mutant: the word just written, again)
+  wire  [3:0]  wb_ra = wb_rp;                                                    // (mutant: the word just written, again)
 `else
-  wire  [2:0]  wb_ra = WBB && st == S_WDRAIN && b_ack ? wb_rp + 3'd1 : wb_rp;
+  wire  [3:0]  wb_ra = WBB && st == S_WDRAIN && b_ack ? wb_rp + 4'd1 : wb_rp;
 `endif
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (WBB && !rst && st == S_WDRAIN && (ev_v || wb_n == 4'd0)) $error("arm9_mem WBB: a drain with the eviction buffer %b, words %0d", ev_v, wb_n);
 `endif
-  // wb_n never exceeds WBD (a push needs !wb_full): for WBD 8, full is wb_n's top bit
+  // wb_n never exceeds WBD (a push needs !wb_full): for WBD 8, full is wb_n's top bit, for 10 its bits 3 and 1
 `ifdef A9M_WBFULL_MUT
   wire         wb_full = wb_n == 4'(WBD - 1);               // (mutant)
+`elsif A9M_WBOVF_MUT
+  wire         wb_full = wb_n[3] && wb_n[2];                // (mutant: full at 12)
 `else
-  wire         wb_full = WBD == 8 ? wb_n[3] : wb_n == 4'(WBD);
+  wire         wb_full = WBD == 8 ? wb_n[3] : WBD == 10 ? wb_n[3] && wb_n[1] : wb_n == 4'(WBD);
 `endif
   // the head entry, read a clock ahead (first word fall through): the RAM reads the next head every clock, and a push
   // into the slot that becomes the head is bypassed
@@ -563,6 +628,8 @@ module arm9_mem import arm_pkg::*; #(
   logic        rbuf_v;                      // uncached data read result
   logic [31:0] rbuf_a, rbuf_d;
   // RDP bit 1: the read is a line burst (rd_blk); the LDM is still taking its words (str)
+  logic        itf, xsq;
+  logic        dp_hw;                       // (DS5) the pending load is of a halfword or byte
   logic        dp_seq, rd_blk, str, w_seq;
   localparam bit LDMB = (RDP & 3) == 3 && BURST && CWF;
   localparam bit LSQ  = LDMB && (RDP & 4) != 0;
@@ -580,19 +647,54 @@ module arm9_mem import arm_pkg::*; #(
   wire         sq_w = LSQ && (rd_sq || rd_bx) && str && st == S_RD1 && wq_e && !w_we && rb_line && rb_nx == w_ra[4:2];
   // PACE: pc = clocks until the DS would be done with the running bus operation; the next one waits for it, and so does
   // the access the operation is for (pc_w; an LDM's last word: rbf keeps it in the read buffer)
-  localparam bit PF46 = (PACE & 1) != 0, PST = (PACE & 2) != 0, PRD = (PACE & 4) != 0, PRR = (PACE & 8) != 0;
+  localparam bit PF46 = (PACE & 1) != 0, PST = (PACE & 2) != 0, PRD = (PACE & 4) != 0, PRR = RRG || (PACE & 8) != 0;
   logic [6:0]  pc;
   logic        pc_w, rbf, nbp;
+  logic        snh_q;
+  always_ff @(posedge clk) snh_q <= SNH && b_snh;
+  // FWE: er_f: a line fill's missed word has not been given yet; er_i: the clocks before the line's end it comes (word 0: 7, word 7: 0); er_go:
+  // it is time. The DS: 17.4 to 20 system cycles for word 0 (cacheorg's loop and single misses, memtime), 23.0 for word 7
+  logic        er_go, er_f;
+  logic  [2:0] er_i;
+  wire         er_t = FWE && er_go && er_f;
+  wire         er_w = !PF46 || (er_t && w_addr[4:2] == dp_a[4:2]);
+  wire   [2:0] er_l = FWE && er_f ? er_i : 3'd0;
+  always_ff @(posedge clk) begin
+`ifdef ARM9M_FWE_MUT
+    er_go <= FWE && er_f;                                                        // (mutant: as soon as it is there)
+`else
+    er_go <= FWE && er_f && pc <= 7'd1 + 7'(er_l);
+`endif
+    if (rst || (wq_e && d_ok) || (er_go && pc == 7'd0)) er_f <= 1'b0;
+    if (FWE && PF46 && st == S_IDLE && dp_v && dp_kind == DK_FILL) begin er_f <= 1'b1; er_i <= ~dp_a[4:2]; end
+    i_fp  <= !rst && IFW && (st == S_ITAG && !iline || i_fp && pc != 7'd0);
+  end
   logic        ldc, dp_ldc;                 // the last access taken was an LDM's word with more to come; the pending read goes on with it
   logic [1:0]  pg_d, pg_i;
   // clocks of one access at the DS (ARM9 clocks): word / smaller. The rest of the way (request, answer) is PC_OV
   localparam int PC_OV = 3;
+  localparam int PC_OVR = 5;                // an uncached load's
+  // VPC: vq = clocks until the DS would be done with the access in W (an LDM's or STM's: with its words so far), vz: none left
+  localparam bit VPL = (VPC & 1) != 0, VPS = (VPC & 2) != 0, VPX = (VPC & 3) != 0;
+  logic        vp_a;                        // W's access is one of these (registered with its address)
+  logic        vp_in, vp_bst;               // it has been in W before (refused); the access before it was a block's, with more to come
+  logic        vp_pd;                       // the store in W is in the write buffer
+  logic        vp_ok;                       // as far as the CPU waits for: vp_pd, with IOS an I/O register's is written
+  logic  [1:0] vp_dm;                       // VDW: W's access is in memory the display reads: 1, 2 engine A's, B's BG VRAM, 3 a palette; 0 none
+  logic        vh;                          // VDW: the count stands still
+  // preserve: without it Quartus made vq a state machine (its next values are constants and vq - 1) and built it wrong: vq
+  // gone as "Stuck at GND", vz flipping in every idle clock (fit #4615, NDSPlay098: no game booted; simulation can't see it)
+  (* preserve *) logic [6:0] vq;
+  (* preserve *) logic       vz;
+  wire         vp_new = VPX && wq_e && vp_a && !vp_in;
+  wire         w_ios = w_addr[27:24] == 4'h4 && w_addr[23:5] == 19'h00010;
   function automatic logic pgx(input logic [31:0] a);        // the geometry port
     pgx = a[27:9] == 19'h20002;
   endfunction
   function automatic logic [6:0] pcost(input logic [31:0] a, input logic word, input logic we);
-    case (a[27:24])
-      4'h2:    pcost = we && !word ? 7'd16 : 7'd18;
+    if (VPX && a[27:26] == 2'b01) pcost = 7'd0;                 // (VPC's)
+    else case (a[27:24])
+      4'h2:    pcost = (we || DS5) && !word ? 7'd16 : 7'd18;
       4'h6:    pcost = word ? 7'd10 : 7'd8;
       4'h5:    pcost = word ? 7'd11 : 7'd8;
       4'h4, 4'h7, 4'h3: pcost = 7'd8;
@@ -602,6 +704,27 @@ module arm9_mem import arm_pkg::*; #(
   function automatic logic [6:0] pcov(input logic [6:0] c, input logic [6:0] o);
     pcov = c > o ? c - o : 7'd0;
   endfunction
+  // The access S_IDLE starts, a store's, a load's or an uncached fetch's: its region, a word or less, what of its cost is its own way
+  wire   [3:0] ps_r = wbuf_v ? wbuf_a[27:24] : dp_v ? dp_a[27:24] : ip_a[27:24];
+  wire         ps_w = wbuf_v ? wbuf_be == 4'hF : !(dp_v && DS5 && dp_hw);
+`ifdef ARM9M_PSO_MUT
+  wire   [6:0] ps_o = wbuf_v ? (nbp ? (DS5 ? 7'd3 : 7'd4) : 7'd1) : 7'(DS5 ? PC_OVR - 2 : PC_OVR);    // (mutant: a fetch's own way as long as a load's)
+`else
+  wire   [6:0] ps_o = wbuf_v ? (nbp ? (DS5 ? 7'd3 : 7'd4) : 7'd1) : dp_v ? 7'(DS5 ? PC_OVR - 2 : PC_OVR) : 7'd2;
+`endif
+  wire   [6:0] ps_k = pcov(pcost({4'd0, ps_r, 24'd0}, ps_w, wbuf_v), ps_o);
+  // pc where the CPU's answer counts, d_ok, the latest signal here: a sum of its own, so that d_ok chooses behind both adders (in front of one, the D tags
+  // -> d_ok -> pc was 1.5 ns longer). pc_lb: an LDM's word from the burst, 4 clocks on the DS each after the first; the last one waits for the sum.
+  // pc_lf: FWE, a word given early leaves its line's end where it was for whoever comes next: PC_OV was the loads' own way
+  wire         pc_lb = PRD && wq_e && !w_we && str && w_seq && !(VPX && w_addr[27:26] == 2'b01);
+  wire         pc_lf = er_t && wq_e && !w_we && pc != 7'd0;
+  (* keep = 1 *) wire [6:0] pc_l = pc + (pc_lb ? 7'd3 : 7'(PC_OV - 1));
+  // An STM's words to main RAM: 18 clocks for the first, 4 for each one after it, as the DS's burst (memtime: 23.0 system cycles for 8, NDSPlay100
+  // took 72). They go back to back (wb_go): the next one is in the buffer long before the first is out. wbc: such a word has left, its
+  // follower's 4 clocks come on top
+  logic        wbc;
+  // an uncached load goes out while the store before it is still paid for: its answer waits for both
+  wire         pc_rd = PRD && dp_v && dp_kind == DK_RD1 && !wbuf_v;
   wire         pc_go = PACE == 0 || pc == 7'd0;
   logic        ibuf_v;                      // uncached fetch result
   logic [31:0] ibuf_a, ibuf_d;
@@ -900,6 +1023,17 @@ module arm9_mem import arm_pkg::*; #(
   wire [3:0] w_crn  = w_cpop[10:7];
   wire [3:0] w_crm  = w_cpop[6:3];
   wire [2:0] w_opc2 = w_cpop[2:0];
+  logic  [1:0] cc;                          // CMT
+  wire         cst = CMT && wcp_e && cp_isop && !cp_ok && !dp_v;            // the operation's first try
+  // CMT: an invalidate is done, for the CPU, as its line is found: the tag write is the next clock's, before anything else can come
+  // the planted bugs of CMT, ICR and STN, by +s1m=N in one simulation build with ARM9M_S1_MUT
+`ifdef ARM9M_S1_MUT
+  int s1m = 0; initial void'($value$plusargs("s1m=%d", s1m));
+  `define S1M(n) (s1m == n)
+`else
+  `define S1M(n) 1'b0
+`endif
+  wire         cmo_inv = CMT && cmo_op[6:3] != 4'd10 && cmo_op[6:3] != 4'd14;
 
   // Resolve the highest matching MPU region once. Cacheability and the
   // write-buffer policy can then reduce the same winner in parallel.
@@ -997,6 +1131,13 @@ module arm9_mem import arm_pkg::*; #(
   end
 
   wire [19:0] c6_msk = rmask_of(w_wdata[5:1]);   // a c6 write's region mask
+  // ICR: a region covers all of main RAM if its size mask has no bit in 21:12 (bits 21:20 tell: a mask's bits are 1 from some bit up)
+  always_ff @(posedge clk) begin
+    logic m;
+    m = 1'b1;
+    for (int n = 0; n < 8; n++) if (mr_v[n] && (mr_p[n][14:13] == 2'b00 || `S1M(3)) && !(`S1M(4) && n > 1)) m = icb_q[n];    // (mutants 3: a region inside main RAM counts, 4: only regions 0 and 1)
+    icm <= !ICR || rst || m || icb_q == 8'h0 && !`S1M(5);                                    // (mutant 5: an old state's 0 switches the cache off)
+  end
   // the data request's region matches inside main RAM, in WB from the registered address (RC6 #2090/#2092: register
   // file / M forward -> address adder -> d_addr -> the compare -> w_rm, -0.56 / -1.17 ns). They are ready before the
   // tag compare that also decides the answer (that one waits for the tag RAM). A c6 write the request's E saw in WB
@@ -1043,7 +1184,8 @@ module arm9_mem import arm_pkg::*; #(
 `else
       nc = rst ? RESET_CTRL : (cp_write && w_crn == 4'd1) ? (w_wdata & 32'h000FF085) | 32'h00000078 : ctrl;
 `endif
-      f_ic <= nc[0] && nc[12] && (i_rdr ? icr(i_addr_r) : icr(i_addr_s));
+      // (icm: the BIOS has address bit 31 set)
+      f_ic <= nc[0] && nc[12] && (i_rdr ? icr(i_addr_r) && (icm || i_addr_r[31]) : icr(i_addr_s) && (icm || i_addr_s[31]));
     end
   end
 `ifndef SYNTHESIS
@@ -1070,8 +1212,9 @@ module arm9_mem import arm_pkg::*; #(
 `ifndef SYNTHESIS
   // simulation: the registered matches are the ones F2 would compute from f_addr
   // (from the first reset on: with CPU_FAST it reaches clk late)
-  logic chk_on = 1'b0;
+  logic chk_on = 1'b0, icm_q = 1'b1;
   always_ff @(posedge clk) begin
+    icm_q <= icm;
     if (rst) chk_on <= 1'b1;
     if (!rst && chk_on) begin
       for (int n = 0; n < 8; n++)
@@ -1081,7 +1224,7 @@ module arm9_mem import arm_pkg::*; #(
         $error("arm9_mem: fetch address %h, its candidates' %h (redirect %b)", i_addr, i_rdr ? i_addr_r : i_addr_s, i_rdr);
       if (f_tm !== ((f_addr[31:12] & itcm_mask) == 20'h0))
         $error("arm9_mem: fetch ITCM match %b at %h", f_tm, f_addr);
-      if (f_ic !== (mpu_en && ic_en && icr(f_addr)))
+      if (f_ic !== (mpu_en && ic_en && icr(f_addr) && (icm_q || f_addr[31])))
         $error("arm9_mem: fetch cacheable %b at %h (ctrl %h)", f_ic, f_addr, ctrl);
     end
   end
@@ -1156,14 +1299,20 @@ module arm9_mem import arm_pkg::*; #(
   // a store the DS's CPU waits for: pushed once (nbp), answered when done. Not one to the geometry port (0x04000400-5FF): the
   // DS takes 4.00 system cycles there too (R131), but games rely on the core's posted one (KH 358/2), so it stays unpaced
 `ifdef ARM9_PACEGX_MUT
-  wire pc_nbs = PST && w_we && !wd_buf;
+  wire pc_nbs = PST && w_we && !wd_buf && !w_seq && !(VPX && vp_a);
 `else
-  wire pc_nbs = PST && w_we && !wd_buf && !pgx(w_addr);
+  wire pc_nbs = PST && w_we && !wd_buf && !w_seq && !pgx(w_addr) && !(VPX && vp_a);
 `endif
-  wire pc_dok = PACE == 0 || !pc_w || pc == 7'd0 || (str && w_seq);
+  // VPC: a store's answer: into the buffer (as without), or for the paced ones that are a block's last word or alone when the DS's CPU goes on
+`ifdef ARM9M_VPS_MUT
+  wire vp_sok = VPS && vp_a ? vp_ok && vz : !wb_full;                            // (mutant: an STM's every word waits like the last)
+`else
+  wire vp_sok = VPS && vp_a && !w_seq ? vp_ok && vz : !wb_full;
+`endif
+  wire pc_dok = (PACE == 0 || !pc_w || pc == 7'd0 || w_seq || er_t) && (!VPL || vz || w_seq);
   wire d_cached_ready = w_we ? d_port_free && (!wb_full || (wd_hit && wd_buf))
                              : wd_hit && (d_port_free || d_hum_hit) && pc_dok;
-  wire d_uncached_ready = d_port_free && (w_we ? (pc_nbs ? nbp && !wbuf_v && st == S_IDLE && pc == 7'd0 : !wb_full) : rb_hit && pc_dok);
+  wire d_uncached_ready = d_port_free && (w_we ? (pc_nbs ? nbp && !wbuf_v && st == S_IDLE && pc == 7'd0 : vp_sok) : rb_hit && pc_dok);
   // the value v of the highest region that matches (0: none), reduced in pairs (WCB, DOK)
   function automatic logic rgn_top(input logic [7:0] rm, input logic [7:0] v);
     logic [3:0] a, t;
@@ -1179,7 +1328,7 @@ module arm9_mem import arm_pkg::*; #(
   wire         ok_e  = wcp_e ? cp_ok : !wq_e || wd_abort || tm_i || tm_d || der;                                // whatever the region
   wire         ok_mm = mpu_en && dc_en && w_addr[31:22] == 10'h008;                                              // the C bits count
   wire         ok_l1 = !w_we && wd_hit && (d_port_free || d_hum_hit) && pc_dok, ok_l0 = !w_we && d_port_free && rb_hit && pc_dok;
-  wire         ok_s0 = w_we && d_port_free && !wb_full, ok_s1 = w_we && d_port_free && wd_hit;
+  wire         ok_s0 = w_we && d_port_free && vp_sok, ok_s1 = w_we && d_port_free && wd_hit;
   wire         ok_t, sc_w, sc_d;                       // (sc_*: WCB, below)
   generate if (RG2) begin : g_top
     // rx: a load's C, a store's C and B: what the answer asks for, and for a store sc_d. rw: sc_w. The regions in two halves, 7..4 over 3..0;
@@ -1194,7 +1343,7 @@ module arm9_mem import arm_pkg::*; #(
     (* keep = 1 *) wire a_hi = a[3] | a[2];
     (* keep = 1 *) wire x_hi = x[3] | (~a[3] & x[2]), x_lo = x[1] | (~a[1] & x[0]);
     (* keep = 1 *) wire y_hi = y[3] | (~a[3] & y[2]), y_lo = y[1] | (~a[1] & y[0]);
-    wire ok0 = d_port_free && (w_we ? !wb_full : rb_hit && pc_dok);
+    wire ok0 = d_port_free && (w_we ? vp_sok : rb_hit && pc_dok);
     (* keep = 1 *) wire ok_0 = !wcp_e && ok0;
     (* keep = 1 *) wire ok_1 = !wcp_e && (!ok_mm ? ok0 : w_we ? d_port_free && (!wb_full || wd_thit) : wd_thit && (d_port_free || d_hum_hit) && pc_dok);
     assign ok_t = (x_hi | (~a_hi & x_lo)) ? ok_1 : ok_0;
@@ -1280,7 +1429,11 @@ module arm9_mem import arm_pkg::*; #(
         // through the one-entry write buffer
         if (wd_cach && wd_hit && wd_buf) begin
           wd_store_cache = 1'b1;
-        end else if (!wb_full && !(pc_nbs && !wd_cach && nbp)) begin
+        end else if (!wb_full && !(pc_nbs && !wd_cach && nbp)
+`ifndef ARM9M_VPD_MUT
+                     && !(VPS && vp_pd)                          // (mutant without it: a waiting store goes out again and again)
+`endif
+                    ) begin
           wd_push = 1'b1;
           wd_store_cache = wd_cach && wd_hit;
         end
@@ -1464,15 +1617,21 @@ module arm9_mem import arm_pkg::*; #(
     (* keep = 1 *) wire c_a = &c && c_l;
     (* keep = 1 *) wire m_h = w_addr[31:26] == 6'h00, m_l = w_addr[25:22] == 4'h8 && !d_kill;
     (* keep = 1 *) wire g_l = darr[{1'b0, w_addr[3:2]}], g_h = darr[{1'b1, w_addr[3:2]}];
-    assign der = ERD && !PF46 && c_a && m_h && m_l && (w_addr[4] ? g_h : g_l);
+`ifdef ARM9M_FWE2_MUT
+    assign der = ERD && er_w && c_a && m_h && m_l && (er_t || (w_addr[4] ? g_h : g_l));   // (mutant: at its time, there or not)
+`else
+    assign der = ERD && er_w && c_a && m_h && m_l && (w_addr[4] ? g_h : g_l);
+`endif
 `ifndef SYNTHESIS
 `ifndef ARM9M_DE3_MUT
-    always_ff @(posedge clk) if (!rst && der !== (ERD && !PF46 && wq_e && !w_we && w_addr[31:22] == 10'h008 && w_addr[21:5] == dp_a[21:5] && darr[w_addr[4:2]]))
+`ifndef ARM9M_FWE2_MUT
+    always_ff @(posedge clk) if (!rst && der !== (ERD && er_w && wq_e && !w_we && w_addr[31:22] == 10'h008 && w_addr[21:5] == dp_a[21:5] && darr[w_addr[4:2]]))
       $error("arm9_mem DE3: %b (a=%h, line %h, arrived %b)", der, w_addr, dp_a, darr);
 `endif
 `endif
+`endif
   end else begin : g_de3
-  assign der = ERD && !PF46 && wq_e && !w_we && w_addr[31:22] == 10'h008 && w_addr[21:5] == dp_a[21:5] &&
+  assign der = ERD && er_w && wq_e && !w_we && w_addr[31:22] == 10'h008 && w_addr[21:5] == dp_a[21:5] &&
                (SF ? darr[w_addr[4:2]] :
                 (st == S_FILL && {1'b0, 3'(w_addr[4:2] - fsd_f)} + 4'd2 <= {1'b0, k}) || (st == S_TAGW && dp_kind == DK_FILL && w_addr[4:2] != 3'(fsd_f - 3'd1)));   // (S_TAGW implies dp_v; S_FILL a DK_FILL op)
   end endgenerate
@@ -1688,7 +1847,7 @@ module arm9_mem import arm_pkg::*; #(
   end
 
   // bus
-  function automatic logic gx_port(input logic [31:9] a); return a[27:24] == 4'h4 && a[23:12] == 12'h000 && a[11:9] == 3'b010; endfunction
+  function automatic logic gx_port(input logic [31:9] a); return a[31:24] == 8'h04 && a[23:12] == 12'h000 && a[11:9] == 3'b010; endfunction   // (all the top bits, as the fabric's tgt)
 `ifdef ARM9_BGX_MUT
   assign b_gx = st == S_WDRAIN && wbuf_a[27:24] == 4'h4 && wbuf_a[11:9] == 3'b010;           // (mutant: the page not looked at)
 `else
@@ -1745,6 +1904,7 @@ module arm9_mem import arm_pkg::*; #(
   end
 `endif
   always_ff @(posedge clk) begin
+    logic [6:0] pa; logic pt;                                                    // (pc's, below)
     // request registers
     f_req   <= i_req;
     f_priv  <= i_priv;
@@ -1767,6 +1927,15 @@ module arm9_mem import arm_pkg::*; #(
 `endif
       w_seq   <= LDMB && d_seq;
       w_cnt   <= LSQ ? d_cnt : 4'd0;
+      vp_a    <= VPX && d_addr[26] && (d_we ? VPS : VPL && (d_addr[24] || DS5 && d_addr[25]))
+`ifdef ARM9M_PGX_MUT
+                 && !(d_addr[25:24] == 2'd0 && d_addr[11:9] == 3'b010 && !(PGX && d_addr[8:6] == 3'd0))   // (mutant: GXFIFO's page alone, not the command ports)
+`elsif ARM9M_VPGX_MUT
+`else
+                 && !(!PGX && d_addr[25:24] == 2'd0 && d_addr[11:9] == 3'b010)    // (mutant without it: the geometry port's stores wait too)
+`endif
+                 ;
+      vp_dm   <= !VDW ? 2'd0 : d_addr[27:22] == 6'b0110_00 ? {d_addr[21], !d_addr[21]} : {2{d_addr[27:24] == 4'h5 && d_be != 4'hF}};
       w_cpwe  <= cp_we;
       w_cpop  <= cp_op;
       w_cprb_ra <= cprb_ra_of(cp_op);
@@ -1782,24 +1951,25 @@ module arm9_mem import arm_pkg::*; #(
 
     if (rst) begin
       ctrl <= RESET_CTRL;
-      dcb <= 8'h0; wbb <= 8'h0;
+      dcb <= 8'h0; wbb <= 8'h0; icb_q <= 8'h0;
       
       ren <= 8'h0;
       mr_v <= 8'h0;
       dtcm_base <= 20'h0; dtcm_mask <= 20'hFFFFF; itcm_mask <= 20'hFFFFF;
       begin st <= S_IDLE; sbr <= sbr_of(S_IDLE); end
-      ldc <= 1'b0; dp_ldc <= 1'b0; pc <= 7'd0; pc_w <= 1'b0; rbf <= 1'b0; nbp <= 1'b0; pg_d <= 2'd0; pg_i <= 2'd0;
-      wb_n <= 4'd0; wb_rp <= 3'd0; wb_wp <= 3'd0; rbuf_v <= 1'b0; ibuf_v <= 1'b0; ev_v <= 1'b0;
+      ldc <= 1'b0; dp_ldc <= 1'b0; pc <= 7'd0; pc_w <= 1'b0; rbf <= 1'b0; nbp <= 1'b0; wbc <= 1'b0; pg_d <= 2'd0; pg_i <= 2'd0;
+      wb_n <= 4'd0; wb_rp <= 4'd0; wb_wp <= 4'd0; rbuf_v <= 1'b0; ibuf_v <= 1'b0; ev_v <= 1'b0;
       dp_v <= 1'b0; ip_v <= 1'b0; pf_run <= 1'b0; cmo_done <= 1'b0;
       ibz <= 1'b0; stf <= 1'b0; n8q <= 1'b0; darr <= 8'h0; iarr <= 8'h0;
       qw_v <= 1'b0; qw_itcm <= 1'b0; qw_dtcm <= 1'b0; qw_dc <= 1'b0; qw_tag <= 1'b0;
       pw_v <= 1'b0; pw_itcm <= 1'b0; pw_dtcm <= 1'b0; pw_dc <= 1'b0; pw_tag <= 1'b0;
     end else begin
+      pa = 7'd0; pt = 1'b0;
       // ---- CP15 register writes (MCR in WB)
       if (cp_write) begin
         case (w_crn)
           4'd1: ctrl <= (w_wdata & 32'h000FF085) | 32'h00000078;
-          4'd2: if (!w_opc2[0]) dcb <= w_wdata[7:0];
+          4'd2: if (!w_opc2[0]) dcb <= w_wdata[7:0]; else icb_q <= w_wdata[7:0];
           4'd3: wbb <= w_wdata[7:0];
           4'd5: begin
             logic [31:0] ap;
@@ -1842,6 +2012,14 @@ module arm9_mem import arm_pkg::*; #(
 
       // ---- store writes: decided now (qw), performed next cycle but one (pw)
       itcm_steal <= wd_tcmw && wd_itcm;
+      if (f_req) itf <= itcm_en && !itcm_ld && f_tm;                            // the code runs in the ITCM
+`ifdef ARM9M_XS_MUT
+      d_xs <= DS5 && wd_store_cache && wd_buf && d_ok;                          // (mutant: an STM's words cost it too)
+`else
+      d_xs <= DS5 && wd_store_cache && wd_buf && d_ok && !w_seq && !xsq;
+`endif
+      if (rst) xsq <= 1'b0; else if (wq_e && d_ok) xsq <= w_seq;                // the last access was an LDM's or STM's word, not its last
+      d_xi <= DS5 && itf && wq_e && !wcp_e && tm_i && d_ok && (!w_seq || !xsq);  // a single, or a block's first and last word
       qw_v    <= wd_tcmw || wd_store_cache;
       qw_a    <= w_addr;
       qw_d    <= w_wdata;
@@ -1876,9 +2054,9 @@ module arm9_mem import arm_pkg::*; #(
       begin
         logic wpop;
         wpop = (st == S_WDRAIN) && b_ack;
-        if (wpop) wb_rp <= wb_rp + 3'd1;
+        if (wpop) wb_rp <= wb_rp + 4'd1;
         if (wd_push) begin
-          wb_wp <= wb_wp + 3'd1;
+          wb_wp <= wb_wp + 4'd1;
         end
         wb_n <= wb_n + (wd_push ? 4'd1 : 4'd0) - (wpop ? 4'd1 : 4'd0);
       end
@@ -1890,16 +2068,22 @@ module arm9_mem import arm_pkg::*; #(
         if (w_ra[4:2] == 3'd7) rb_same <= 1'b0;     // (an LDM goes on in the next line)
       end
       if (PACE != 0) begin
-        if (pc != 7'd0) pc <= pc - 7'd1;
-        else pc_w <= 1'b0;
+        // pc's next value is one sum, pa what is added: S_IDLE starts everything with pc at 0 (pc_go) but an uncached load, whose cost adds to
+        // what the store before it has left (pc_rd). pt: it has started something, which goes before the answer's own sum (pc_l)
+        if (wbc) pa =
+                      STN && nbp && (wb_n == 4'd1 || `S1M(6)) ? 7'd1 :    // (mutant 6: every word still to come)
+                      7'd3;
+        // (SNH: only from 8 on, so I/O's 5 to 7 clocks never stand still. What a fetch has left over then meets the next access's count)
+        else if (pc != 7'd0 && !(SNH && snh_q && pc[6:3] != 4'd0)) pa = -7'sd1;
+        if (pc == 7'd0 && !wbc) pc_w <= 1'b0;
+        wbc <= 1'b0;
+        if (b_ack && wb_go && wbuf_a[27:24] == 4'h2) wbc <= 1'b1;
         if (wq_e && w_we && !wd_cach && pc_nbs) begin
           if (wd_push) nbp <= 1'b1;
           else if (d_ok) nbp <= 1'b0;
         end
         if (wq_e && d_ok) ldc <= !w_we && w_seq && !wd_cach;
         if (wd_need && !dp_v) dp_ldc <= ldc;
-        // an LDM from the burst: each word after the first is 4 clocks on the DS; the last one waits for the sum
-        if (PRD && wq_e && !w_we && str && d_ok && w_seq) pc <= pc + 7'd3;
         if (wq_e && d_ok) rbf <= 1'b0;
         else if (PRD && wq_e && !w_we && !wd_cach && rb_hit && !w_seq) rbf <= 1'b1;
       end
@@ -1910,7 +2094,7 @@ module arm9_mem import arm_pkg::*; #(
       if (wd_need && !dp_v) begin
         dp_v <= 1'b1;
         dp_kind <= wd_kind;
-        dp_seq <= w_seq; dp_cnt <= w_cnt;
+        dp_seq <= w_seq; dp_cnt <= w_cnt; dp_hw <= w_be != 4'hF;
         str <= 1'b0;
       end
       // dp_a is a CP15 op's value too (the line ops' operand): DK_LINE and iline come only from a CP op, which loads
@@ -1955,14 +2139,14 @@ module arm9_mem import arm_pkg::*; #(
         S_IDLE: begin
           k <= 3'd0;
           if (EVB && ev_v && !ev_pass) begin begin st <= S_EVDRN; sbr <= sbr_of(S_EVDRN); end k <= ev_k; ev_idle <= 1'b1; end
-          else if (PACE != 0 && !pc_go && !(PRD && dp_v && dp_ldc && dp_kind == DK_RD1 && !wbuf_v)) begin end   // the DS is still at the last one
+          else if (PACE != 0 && !pc_go && !pc_rd) begin end   // the DS is still at the last one
           else if (wbuf_v) begin
             st <= S_WDRAIN; sbr <= sbr_of(S_WDRAIN);
-            if (PST) begin pc <=
+            if (PST) begin pt = 1'b1; pa =
 `ifndef ARM9_PACEGX_MUT
-                                pgx(wbuf_a) ? 7'd0 :
+                                !VPX && pgx(wbuf_a) ? 7'd0 :                      // (VPX: its cost is 0 already)
 `endif
-                                pcov(pcost(wbuf_a, wbuf_be == 4'hF, 1'b1), nbp ? 7'd4 : 7'd1); pc_w <= 1'b0; end
+                                ps_k; pc_w <= 1'b0; end
           end
           else if (dp_v) begin
             case (dp_kind)
@@ -1975,8 +2159,8 @@ module arm9_mem import arm_pkg::*; #(
                                 n8q <= LDMB;                       // (mutant: a block outside main RAM asks for one word)
 `endif
                               end
-                              if (PRD) begin pc <= dp_ldc && dp_a[27:24] == 4'h2 ? pc + 7'd3 : pcov(pcost(dp_a, 1'b1, 1'b0), 7'(PC_OV)); pc_w <= 1'b1; end end
-              DK_FILL:  begin st <= S_TAG; sbr <= sbr_of(S_TAG); if (PF46) begin pc <= 7'(46 - PC_OV - 1); pc_w <= 1'b1; end end
+                              if (PRD) begin pt = 1'b1; pa = dp_ldc && ps_r == 4'h2 ? 7'd3 : ps_k; pc_w <= 1'b1; end end
+              DK_FILL:  begin st <= S_TAG; sbr <= sbr_of(S_TAG); if (PF46) begin pt = 1'b1; pa = 7'(46 - PC_OV - 1); pc_w <= 1'b1; end end
               DK_INV_D: begin begin st <= S_INV; sbr <= sbr_of(S_INV); end dline <= 1'b1; inv_n <= '0; end
               DK_INV_I: begin begin st <= S_INV; sbr <= sbr_of(S_INV); end ibz <= 1'b1; dline <= 1'b0; inv_n <= '0; end
               DK_LINE: begin
@@ -1993,10 +2177,10 @@ module arm9_mem import arm_pkg::*; #(
                 cmo_done <= 1'b1;
               end
             endcase
-          end else if (ip_v) begin
+          end else if (ip_v && (!DS5 || ip_cach || pc == 7'd0)) begin                  // (DS5: an uncached fetch, as the last one's time is over)
             iline <= 1'b0;
-            if (ip_cach) begin st <= S_ITAG; sbr <= sbr_of(S_ITAG); ibz <= 1'b1; if (PF46) begin pc <= 7'd45; pc_w <= 1'b0; end end
-            else         begin st <= S_IRD1; sbr <= sbr_of(S_IRD1); end
+            if (ip_cach) begin st <= S_ITAG; sbr <= sbr_of(S_ITAG); ibz <= 1'b1; if (PF46) begin pt = 1'b1; pa = 7'd45; pc_w <= 1'b0; end end
+            else         begin st <= S_IRD1; sbr <= sbr_of(S_IRD1); if (DS5) begin pt = 1'b1; pa = ps_k; pc_w <= 1'b0; end end
           end
         end
         S_WDRAIN: if (b_ack && !wb_go) begin   // (WBB: wb_go stays for the next word)
@@ -2051,31 +2235,43 @@ module arm9_mem import arm_pkg::*; #(
             k <= 3'd1;                      // wait one cycle for the read
           end else begin
             logic [WB-1:0] w;
-            logic       hit;
-            logic [DLW-1:0] lw;
-            hit = 1'b0; w = PRR && dp_kind != DK_LINE ? pg_d[WB-1:0] : dt_aq[WAYS*DLW +: WB];
+            logic       hit, hd;
+            logic [DLW-1:0] lw, lv;
+            // hd, lv (#4639: w_wdata -> the tag compares -> the way -> its dirty bit -> st, n8q, -1.195 ns): a line op by address that finds a dirty
+            // line, from every way's own compare (a line is in one way at most); a fill's victim, which no compare chooses
+            hit = 1'b0; hd = 1'b0; w = PRR && dp_kind != DK_LINE ? pg_d[WB-1:0] : dt_aq[WAYS*DLW +: WB];
+            lv = dlane(dt_aq[WAYS*DLW-1:0], PRR ? pg_d[WB-1:0] : dt_aq[WAYS*DLW +: WB]);
+            if (MEM1) lv[DTW] = dirt_q[PRR ? pg_d[WB-1:0] : dt_aq[WAYS*DLW +: WB]];
             if (dp_kind == DK_LINE) begin
               if (cmo_op[2:0] == 3'd2) begin   // by set/way
                 lw = dlane(dt_aq[WAYS*DLW-1:0], sw_way(cmo_val));
                 hit = lw[DTW+1];
                 w = sw_way(cmo_val);
+                hd = hit && (MEM1 ? dirt_q[w] : lw[DTW]);
               end else begin
                 for (int x = 0; x < WAYS; x++)
                   if (dt_aq[x*DLW + DTW + 1] && dt_aq[x*DLW +: DTW] == cmo_val[31:DSB+5]) begin
                     hit = 1'b1; w = x[WB-1:0];
+`ifdef A9M_HD_MUT
+                    hd = MEM1 ? dirt_q[0] : dt_aq[DTW];                                         // (mutant: way 0's dirty bit)
+`else
+                    if (MEM1 ? dirt_q[x] : dt_aq[x*DLW + DTW]) hd = 1'b1;
+`endif
                   end
               end
             end
             lw = dlane(dt_aq[WAYS*DLW-1:0], w);
             if (MEM1) lw[DTW] = dirt_q[w];
             vway <= VWB'(w);
-            if (PRR && dp_kind != DK_LINE) pg_d <= pg_d + 2'd1;
             vdh <= MEM1 ? {dirt_h[2*w + 1], dirt_h[2*w]} : {2{lw[DTW]}};
             ev_lane <= lw;
             k <= 3'd0;
             if (dp_kind == DK_LINE) begin
-              if (hit && lw[DTW] && cmo_op[6:3] != 4'd6) begin st <= S_EVRD; sbr <= sbr_of(S_EVRD); end  // clean
-              else begin st <= S_TAGW; sbr <= sbr_of(S_TAGW); end
+              if (hd && cmo_op[6:3] != 4'd6) begin
+                st <= S_EVRD; sbr <= sbr_of(S_EVRD);                          // clean
+                if (`S1M(1)) cmo_done <= 1'b1;                                // (mutant 1: done as found, and again as written: the next operation is answered undone)
+              end
+              else begin st <= S_TAGW; sbr <= sbr_of(S_TAGW); if (cmo_inv && !sw_more_d) cmo_done <= 1'b1; end
               if (!hit) begin               // nothing cached: done (or on to the next alias set)
                 if (sw_more_d) begin
                   swa_d <= swa_d + 1'b1; begin st <= S_TAG; sbr <= sbr_of(S_TAG); end
@@ -2087,7 +2283,7 @@ module arm9_mem import arm_pkg::*; #(
               end
             end else begin
               // fill: evict the round-robin victim first if it is dirty
-              if (lw[DTW+1] && lw[DTW]) begin begin st <= (EVB && ev_v) ? S_EVDRN : S_EVRD; sbr <= sbr_of((EVB && ev_v) ? S_EVDRN : S_EVRD); end ev_idle <= 1'b0; k <= (EVB && ev_v) ? ev_k : 3'd0; end   // (one eviction buffer: it drains first)
+              if (lv[DTW+1] && lv[DTW]) begin begin st <= (EVB && ev_v) ? S_EVDRN : S_EVRD; sbr <= sbr_of((EVB && ev_v) ? S_EVDRN : S_EVRD); end ev_idle <= 1'b0; k <= (EVB && ev_v) ? ev_k : 3'd0; end   // (one eviction buffer: it drains first)
               else begin st <= S_FILL; sbr <= sbr_of(S_FILL); stf <= 1'b1; n8q <= 1'b1; end
             end
           end
@@ -2121,7 +2317,7 @@ module arm9_mem import arm_pkg::*; #(
           else if (EVY && ev_idle && ev_pass) begin st <= S_IDLE; sbr <= sbr_of(S_IDLE); end    // yield to the pending request; the rest drains later
         end
         S_EVWR: if (b_ack || wr_skip) begin
-          k <= k + 3'd1;
+          k <= k + (CMT && (wr_skip || `S1M(2)) && k[1:0] == 2'd0 ? 3'd2 : 3'd1);      // (mutant 2: a dirty pair passed over too)
           if (k != 3'd7)              begin st <= S_EVRD; sbr <= sbr_of(S_EVRD); end
           else if (dp_kind == DK_LINE) begin st <= S_TAGW; sbr <= sbr_of(S_TAGW); end
           else                        begin st <= S_FILL; sbr <= sbr_of(S_FILL); stf <= 1'b1; n8q <= 1'b1; end
@@ -2134,7 +2330,14 @@ module arm9_mem import arm_pkg::*; #(
           if (dp_kind == DK_LINE && sw_more_d) begin
             swa_d <= swa_d + 1'b1; k <= 3'd0; begin st <= S_TAG; sbr <= sbr_of(S_TAG); end
           end else begin
-            if (dp_kind == DK_LINE) cmo_done <= 1'b1;
+            if (dp_kind == DK_LINE && !cmo_inv) cmo_done <= 1'b1;
+            // the round-robin counter steps with the line written, once a fill (R95). In S_TAG it stepped twice when the eviction
+            // buffer had to drain first, as S_TAG runs again then, and the next lines went to other ways than on the DS
+`ifdef A9M_RRGD_MUT
+            if (PRR && dp_kind != DK_LINE && dp_a[5]) pg_d <= pg_d + 2'd1;     // (mutant: fills of the even sets do not step it)
+`else
+            if (PRR && dp_kind != DK_LINE) pg_d <= pg_d + 2'd1;
+`endif
             dp_v <= 1'b0;
             begin st <= S_IDLE; sbr <= sbr_of(S_IDLE); end
           end
@@ -2154,9 +2357,14 @@ module arm9_mem import arm_pkg::*; #(
                                                                         : (it_aq[x*ILW +: ITW] == dp_a[31:ISB+5]));
 `endif
               begin st <= S_ITAGW; sbr <= sbr_of(S_ITAGW); end
+              if (cmo_inv && !sw_more_i) cmo_done <= 1'b1;
             end else begin
               vway <= PRR ? VWB'(pg_i) : VWB'(it_aq[IWAYS*ILW +: IWB]);
+`ifdef A9M_RRGI_MUT
+              if (PRR && pg_i != 2'd3) pg_i <= pg_i + 2'd1;                   // (mutant: stays at the last way)
+`else
               if (PRR) pg_i <= pg_i + 2'd1;
+`endif
               begin st <= S_IFILL; sbr <= sbr_of(S_IFILL); n8q <= 1'b1; end
             end
           end
@@ -2170,7 +2378,7 @@ module arm9_mem import arm_pkg::*; #(
             swa_i <= swa_i + 1'b1; k <= 3'd0; begin st <= S_ITAG; sbr <= sbr_of(S_ITAG); end
           end else if (iline) begin
             dp_v <= 1'b0;
-            cmo_done <= 1'b1;
+            if (!cmo_inv) cmo_done <= 1'b1;
           end else if (pf_run) begin
             pf_run <= 1'b0;                 // the prefetch fill ends; a demand miss that queued behind it goes on
           end else begin
@@ -2213,20 +2421,166 @@ module arm9_mem import arm_pkg::*; #(
         end
         default: begin st <= S_IDLE; sbr <= sbr_of(S_IDLE); end
       endcase
+`ifdef ARM9M_PCL_MUT
+      if (PACE != 0) pc <= (pc_lb || pc_lf) && d_ok ? pc_l : pc + pa;             // (mutant: the answer goes before what S_IDLE starts)
+`else
+      if (PACE != 0) pc <= (pc_lb || pc_lf) && d_ok && !pt ? pc_l : pc + pa;
+`endif
     end
   end
+
+  // VPC. The first word costs N, a block's later ones S each (ARM9 clocks; DS, memtime: VRAM 10 a word, 8 a halfword or byte, an LDM or STM of
+  // 8 38.2; the palettes 11.4, 8, 38.2 and 42.4; OAM 8, 8, 22.2; I/O 8). N - 2: from the clock after the access comes to W until it is
+  // answered, the next one's clock not counted
+  generate if (VPX) begin : g_vp
+    // (declared and assigned apart: Quartus 25.1std builds the consumers of `wire x = ...` inside generate wrong, qlint)
+    logic       wd, va;
+    logic [6:0] vn, vs, vo, vb, vx;
+    logic       vf;
+    assign wd = w_be == 4'hF;
+    // DS5: an LDM from VRAM is paid with its first word (its words come late and then one a clock, faster than they could be paid); an STM to
+    // a palette costs 3 clocks more (42.4)
+    logic       vl;
+    assign vl = DS5 && !w_we && w_addr[25:24] == 2'd2;
+    assign vn = !wd ? 7'd6 : w_addr[25:24] == 2'd2 ? (vl && w_seq ? 7'd4 + {1'b0, w_cnt, 2'b00} : 7'd8) :
+                w_addr[25:24] == 2'd1 ? (DS5 && w_we && w_seq ? 7'd12 : 7'd9) : 7'd6;
+`ifdef ARM9M_VPL_MUT
+    assign vs = 7'd0;                                                            // (mutant: a block for the price of a word)
+`else
+    assign vs = vl ? 7'd0 : w_addr[25] ^ w_addr[24] ? 7'd4 : w_we ? 7'd2 : 7'd0;       // (an OAM LDM's words take the DS's 2 by themselves)
+`endif
+    // VDW: vt, the bus cycles until the one before the access's first halfword (the fourth). preserve: a count down from a constant, as vq (above)
+    (* preserve *) logic [1:0] vt;
+    if (VDW) begin : g_vdw
+      logic [3:0] vm;
+      assign vm = {v_bn, 1'b0};
+`ifdef ARM9M_VDW_MUT
+      assign vh = vm[vp_dm];                                                     // (mutant: the first three cycles wait too)
+`else
+      assign vh = vm[vp_dm] && vt == 2'd0;
+`endif
+      always_ff @(posedge clk)
+        if (vp_new && !vp_bst) vt <= 2'd2;
+        else if (v_ph && vt != 2'd0) vt <= vt - 2'd1;
+    end else begin : g_vdw0
+      assign vh = 1'b0, vt = 2'd0;
+    end
+    // VPA: a clock less if the access comes with its bus cycle's first clock (the palettes' words, 11 clocks, stay as they are)
+    logic       ve;
+`ifdef ARM9M_VPA_MUT
+    assign ve = VPA && !vn[0];                                                   // (mutant: a clock less for every access)
+`else
+    assign ve = VPA && !vn[0] && !v_ph;
+`endif
+    // A store an instruction after a load. The DS's CPU has the load's word a clock before a bus cycle and the store goes with that cycle. Here
+    // the word comes a clock later (VRAM, OAM: vlb, 8 clocks and not 7), and the store of a loaded halfword or byte waits a clock more for it
+    // (arm9_core h_bh), so the store that comes two or three clocks after the load (three only, if the word was in time) is charged a cycle
+    // less. vlt: those clocks. (Two instructions between a halfword's load that was in time and a store can't be told from that: a cycle short there)
+    logic       vc;
+    if (VPA) begin : g_vpa
+      logic [1:0] vzq;
+      logic [2:0] vlt;
+      logic       vlb;
+      always_ff @(posedge clk) begin
+        vzq <= {vzq[0], vz};
+        vlt <= rst ? 3'd0 : {vlt[1:0], va && !w_we && !w_seq && vp_a && vz && (vzq == 2'b01 || !vzq[0] && !wd)};
+        if (va) vlb <= vzq[0];
+      end
+      assign vc = (vlt[1] && vlb || vlt[2]) && w_we && !w_seq && !vn[0];
+    end else begin : g_vpa0
+      assign vc = 1'b0;
+    end
+    assign va = (wq_e || wcp_e) && d_ok;
+    // An answered access leaves none of the count, and vz alone says so: d_ok (va) is the CPU's latest signal (#4622 13asR: w_pg -> the
+    // regions -> d_ok -> va -> vq, -1.644 ns). vq keeps a count then that is never read, as both its readers (vo, d_hold) ask vz
+    // One sum: vo, what is left, or a first word's cost; vb, a block's next word on top, or the clocks less (vc, ve), each less one, which
+    // the carry in gives back but in a clock that counts
+    assign vf = vp_new && !vp_bst;
+    assign vo = vf ? vn : vz ? 7'd0 : vq;
+    assign vb = vf ? ~{5'd0, vc, ve} : !vp_new || vs == 7'd0 ? 7'h7F : vs[2] ? 7'd3 : 7'd1;
+`ifdef ARM9M_VCI_MUT
+    assign vx = vo + vb + 7'(vf || vz);                                          // (mutant: a clock the display holds counts)
+`else
+    assign vx = vo + vb + 7'(vf || vz || vh);
+`endif
+    always_ff @(posedge clk)
+      if (rst) begin vq <= 7'd0; vz <= 1'b1; vp_in <= 1'b0; vp_bst <= 1'b0; vp_pd <= 1'b0; vp_ok <= 1'b0; end
+      else begin
+`ifdef ARM9M_VZL_MUT
+        vq <= vx; vz <= vx == 7'd0;                                              // (mutant: the answered one's rest goes on)
+`elsif ARM9M_VZE_MUT
+        vq <= vx; vz <= va || vx == 7'd0;                                        // (mutant: a block's word ends the count too)
+`else
+        vq <= vx; vz <= (va && !w_seq) || vx == 7'd0;
+`endif
+        if (va) begin vp_in <= 1'b0; vp_bst <= w_seq; vp_pd <= 1'b0; vp_ok <= 1'b0; end
+        else begin
+          if (vp_new) vp_in <= 1'b1;
+          if (VPS && wd_push && vp_a) vp_pd <= 1'b1;
+`ifdef ARM9M_IOS_MUT
+          if (VPS && wd_push && vp_a) vp_ok <= 1'b1;                             // (mutant: IOS does nothing)
+`else
+          if (VPS && wd_push && vp_a && !(IOS && w_ios) || IOS && vp_pd && (!wbuf_v || wb_n == 4'd1 && st == S_WDRAIN && b_ack)) vp_ok <= 1'b1;
+`endif
+        end
+      end
+`ifndef ALTERA_RESERVED_QIS
+    // the count as it was before (cleared with the answer): the same whenever it is read
+    logic [6:0] vq_s, vd_s;
+    assign vd_s = vq_s == 7'd0 ? 7'd0 : vq_s - 7'(!vh);
+    always_ff @(posedge clk)
+      if (rst) vq_s <= 7'd0;
+      else begin
+        vq_s <= va && !w_seq ? 7'd0 : !vp_new ? vd_s : vp_bst ? vd_s + vs : vn - {5'd0, vc, ve};
+        if (vz != (vq_s == 7'd0) || !vz && vq != vq_s) $error("arm9_mem VPC: count %0d, none left %b, not %0d", vq, vz, vq_s);
+      end
+    initial if (!LDMB) $error("arm9_mem VPC needs RDP 3 (w_seq)");
+    // every paced store goes to the write buffer once
+    int vn_s = 0, vn_p = 0;
+    // stores to these registers answered before they were written (IOS: none), and the most clocks one was late
+    int ios_n = 0, ios_b = 0, ios_t = 0, ios_m = 0; logic ios_w = 1'b0;
+    always_ff @(posedge clk) if (!rst) begin
+      if (va && w_we && vp_a && !w_seq && w_ios) begin
+        ios_n <= ios_n + 1; ios_w <= wbuf_v; ios_t <= 1;
+        if (wbuf_v) ios_b <= ios_b + 1;
+        if (wbuf_v && IOS) $error("arm9_mem IOS: the store to %h was answered before it was written", w_addr);
+      end else if (ios_w) begin
+        ios_t <= ios_t + 1;
+        if (!wbuf_v) begin ios_w <= 1'b0; if (ios_t > ios_m) ios_m <= ios_t; end
+      end
+    end
+    final if ($test$plusargs("iosprof")) $display("IOS %0d: %0d stores to IME, IE, IF, %0d answered before they were written, by up to %0d clocks", IOS, ios_n, ios_b, ios_m);
+    always_ff @(posedge clk) if (!rst) begin
+      if (wq_e && w_we && vp_a && d_ok && !wd_abort && !tm_i && !tm_d) vn_s <= vn_s + 1;
+      if (wd_push && vp_a) vn_p <= vn_p + 1;
+      if (vn_p != vn_s && vn_p != vn_s + 1) $error("arm9_mem VPC: %0d paced stores, %0d in the write buffer", vn_s, vn_p);
+    end
+`endif
+  end else begin : g_vp0
+    assign vq = 7'd0, vz = 1'b1, vh = 1'b0, vp_in = 1'b0, vp_bst = 1'b0, vp_pd = 1'b0, vp_ok = 1'b0;
+  end endgenerate
 
   // RDP bit 0: from an uncached read's refusal to the clock its answer (first word) comes on the bus. A missed b_pre
   // only costs a clock: the hold ends with b_ack
   always_ff @(posedge clk)
-    d_hold <= (RDP & 1) != 0 && !rst && ((wd_need && !dp_v && wd_kind == DK_RD1) || (dp_v && dp_kind == DK_RD1) ||
+    d_hold <= CMT && !rst && (cst || cc > 2'd1) ||
+              VPX && !rst && !w_seq && (vp_new || vp_in) && (vp_new && !vp_bst || !vz && (vq > 7'd2 || vh)) ||      // (VPC: asked again as its time is over)
+              (RDP & 1) != 0 && !rst && ((wd_need && !dp_v && wd_kind == DK_RD1) || (dp_v && dp_kind == DK_RD1) ||
                (sq_w && !d_ok) || (LSQ && (rd_sq || rd_bx) && st == S_RD1 && d_hold)) &&
-              !(st == S_RD1 && (b_pre || b_ack));
+              !(st == S_RD1 && (b_pre || b_ack)) ||
+              // DS5: an access that waits for pc is asked again for the clock pc is over, not on every other clock until then
+              DS5 && !rst && !w_seq && !wcp_e && pc > 7'd2 + 7'(er_l) && (w_we ? pc_nbs : pc_w);
 
   always_ff @(posedge clk) begin
     col_d <= !rst && busy_d;
     col_i <= !rst && bsy_i;
   end
+
+  // CMT: the clocks an operation is not asked again after its first try, by its kind
+  always_ff @(posedge clk)
+    if (rst) cc <= 2'd0;
+    else if (cst) cc <= cp_kind == DK_DRAIN ? 2'd1 : cp_kind == DK_LINE && w_crm != 4'd5 && w_crm != 4'd6 ? 2'd3 : 2'd2;
+    else if (cc != 2'd0) cc <= cc - 2'd1;
 
   // whether the pending fetch is cacheable (MPU state at the time of the miss)
   always_ff @(posedge clk)
@@ -2246,27 +2600,43 @@ module arm9_mem import arm_pkg::*; #(
   // else k; entering it (from S_IDLE or S_TAG) ev_k. The copy writes only before a drain starts (one buffer)
   wire  [2:0]  ev_ra = st != S_EVDRN ? ev_k : (EVBW ? b_wnext : b_ack || ev_skip) ? k + 3'd1 : k;
   always_ff @(posedge clk) ev_rd <= ev_d[ev_ra];
+  always_ff @(posedge clk)
+    if (rst) stq <= 1'b0;
+    else if (wd_push) stq <= w_seq;
+    else if ((wq_e || wcp_e) && d_ok) stq <= 1'b0;                              // (it hit the cache, or went elsewhere)
+  always_ff @(posedge clk)
+`ifdef ARM9M_STMF_MUT
+    wb_f[wb_wp & 4'(WBR - 1)] <= 1'b1;                                          // (mutant: every store is the next word of an STM)
+`else
+    wb_f[wb_wp & 4'(WBR - 1)] <= stq;
+`endif
   // the write buffer's RAM: the push at wp, and the next head (rp after this clock's pop) read for the next clock
   // (WBB 0: no look-ahead past this clock's pop: a pop is S_WDRAIN's b_ack, which goes to S_IDLE, so the head is not read
   // in the clock after it, and wb_rd reads the new head from wb_rp in that clock)
   wire  [71:0] wb_new = {w_addr, w_wdata, w_addr[31:12] == 20'h04000 && w_addr[11:4] == 8'h10 ? 4'd1 << w_addr[3:2] : 4'd0, w_be};
   always_ff @(posedge clk) begin
-    if (!rst && wd_push) wb_m[wb_wp & 3'(WBD - 1)] <= wb_new;
+    if (!rst && wd_push) wb_m[wb_wp & 4'(WBR - 1)] <= wb_new;
 `ifdef A9M_WBRD_MUT
-    wb_rd  <= wb_m[wb_wp & 3'(WBD - 1)];                // (mutant: the tail, not the head. The head before this clock's
+    wb_rd  <= wb_m[wb_wp & 4'(WBR - 1)];                // (mutant: the tail, not the head. The head before this clock's
                                                         // pop, wb_rp, is no mutant: S_WDRAIN never reads the head the
                                                         // clock after a pop: hence no look-ahead)
 `else
 `ifdef A9M_WBRP_MUT
-    wb_rd  <= wb_m[(wb_rp - 3'd1) & 3'(WBD - 1)];       // (mutant: the entry before the head)
+    wb_rd  <= wb_m[(wb_rp - 4'd1) & 4'(WBR - 1)];       // (mutant: the entry before the head)
 `else
-    wb_rd  <= wb_m[wb_ra & 3'(WBD - 1)];
+    wb_rd  <= wb_m[wb_ra & 4'(WBR - 1)];
 `endif
 `endif
   end
 `ifndef SYNTHESIS
+  // a word that goes out back to back is the one after the last (PACE)
+  logic [31:0] ws_a; logic ws_v;
+  always_ff @(posedge clk) begin
+    ws_v <= !rst && PST && wb_go && b_ack; ws_a <= wbuf_a + 32'd4;
+    if (ws_v && wbuf_a[31:2] != ws_a[31:2]) $error("arm9_mem: %h goes out as an STM's word, not %h", wbuf_a, ws_a);
+  end
   // (the head is read only in S_WDRAIN: in the clock after a push into the next head wb_rd is not yet it, see wb_rd)
-  always_ff @(posedge clk) if (!rst && st == S_WDRAIN && wb_n != 4'd0 && wb_q !== wb_m[wb_rp & 3'(WBD - 1)]) $error("arm9_mem: write buffer head %h, entry %0d %h", wb_q, wb_rp, wb_m[wb_rp & 3'(WBD - 1)]);
+  always_ff @(posedge clk) if (!rst && st == S_WDRAIN && wb_n != 4'd0 && wb_q !== wb_m[wb_rp & 4'(WBR - 1)]) $error("arm9_mem: write buffer head %h, entry %0d %h", wb_q, wb_rp, wb_m[wb_rp & 4'(WBR - 1)]);
 `endif
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (!rst && st == S_EVDRN && ev_rd !== ev_d[k[2:0]]) $error("arm9_mem: eviction word %h, buffer word %0d %h", ev_rd, k, ev_d[k[2:0]]);
@@ -2280,6 +2650,11 @@ module arm9_mem import arm_pkg::*; #(
   final if ($test$plusargs("memstat")) $display("memstat: ARM9 bus writes %0d", ms_wr);
   // simulation (+swstat): the distinct (way, set) pairs of the D cache that set/way operations have visited
   bit sws_seen [int];
+  always_ff @(posedge clk) if (!rst && st == S_TAG && k != 3'd0 && dp_kind == DK_LINE && cmo_op[2:0] != 3'd2) begin : dup_line     // (hd's premise)
+    int dn; dn = 0;
+    for (int x = 0; x < WAYS; x++) if (dt_aq[x*DLW + DTW + 1] && dt_aq[x*DLW +: DTW] == cmo_val[31:DSB+5]) dn++;
+    if (dn > 1) $error("arm9_mem: a line in %0d ways", dn);
+  end
   always_ff @(posedge clk) if ($test$plusargs("swstat") && st == S_TAG && dp_kind == DK_LINE && cmo_op[2:0] == 3'd2 && cmo_op[6:3] != 4'd5)
     sws_seen[(int'(sw_way(cmo_val)) << DSB) | int'(dset)] = 1'b1;
   final if ($test$plusargs("swstat")) $display("swstat: D set/way operations visited %0d distinct (way, set) lines of %0d", sws_seen.num(), WAYS << DSB);
@@ -2341,4 +2716,5 @@ module arm9_mem import arm_pkg::*; #(
       $error("arm9_mem: S_FILL without a DK_FILL op (dp_v %b kind %0d)", dp_v, dp_kind);
   end
   // synthesis translate_on
+`undef S1M
 endmodule

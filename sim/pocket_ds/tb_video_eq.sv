@@ -9,6 +9,8 @@
 // clk_vid edge the old side takes, the edge between with skip set.
 // SAME = 1: the old side is a version with the same parameters (VID2X, S21, STK_FLIP), and every mode is compared exactly,
 // stacked rotated right and the 2:1 layouts (big21) included.
+// VEQ_ROOM (video_room.py; with SAME): the old side is a version with every parameter of the card, both have NOLEAD and FF, the new one ROOM;
+// FFON: Fast Forward runs in some of the frames (its settings at random); Mark Points and the microphone too.
 module tb_video_eq;
     parameter FRAMES = 160;
     parameter bit VID2X = 0, S21 = 0, STK_FLIP = 0, SAME = 0;
@@ -38,31 +40,99 @@ module tb_video_eq;
     wire [31:0] w_data [0:1];
     wire [15:0] under [0:1];
     wire [1:0] lay [0:1];
+`ifdef VEQ_SWQ                              // (a REF without the swap bit's own register: its bit a clock later)
+    reg swap_o = 0; always @(posedge clk) swap_o <= swap;
+`else
+    wire swap_o = swap;
+`endif
 `define PORTS(i) (.clk, .reset, .vid_t, .layout_in, .rotation, .gap, .dbl_in(card || (pip_on && pip[2])), .pip, .card, .fill, .touch, .pen, .cur_x, .cur_y, \
         .cur_col, .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .line_start, .vcount, .swap, .frame_pulse(fp[i]), .w_req(w_req[i]), .w_addr(w_addr[i]), \
         .w_data(w_data[i]), .w_ack, .w_hot(w_hot[i]), .r_req(r_req[i]), .r_addr(r_addr[i]), .r_ack, .r_rvalid, .r_rdata, .underruns(under[i]), \
         .layout(lay[i]), .rgb(rgb[i]), .de(de[i]), .hs(hs[i]), .vs(vs[i]))
 `ifdef VEQ_SAME                             // (video_eq.py -GSAME=1: Verilator checks the pins of an unused generate branch too)
-        old_nds_video #(.VID2X(VID2X), .S21(S21), .STK_FLIP(STK_FLIP)) old (.clk, .reset, .vid_t(VID2X ? vid_t2 : vid_t), .layout_in,
-            .rotation, .gap, .dbl_in(card || (pip_on && pip[2])), .pip, .card, .fill, .touch, .pen, .cur_x, .cur_y,
-            .cur_col, .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .line_start, .vcount, .swap, .frame_pulse(fp[0]), .w_req(w_req[0]),
+        old_nds_video #(.VID2X(VID2X), .S21(S21), .STK_FLIP(STK_FLIP)
+`ifdef VEQ_ROOM
+            , .FF(FF), .NOLEAD(NOLEAD)
+`endif
+            ) old (.clk, .reset, .vid_t(VID2X ? vid_t2 : vid_t), .layout_in,
+            .rotation, .gap, .dbl_in(card || (pip_on && pip[2])), .card, .fill, .touch, .pen, .cur_x, .cur_y,
+`ifdef VEQ_POS                              // (the REF has Picture in Picture's canvas: its place and transparency)
+            .pip(pip[2]), .pos(3'(frames * 5)), .alpha(2'(frames)),
+`else
+            .pip,
+`endif
+            .cur_col, .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .line_start, .vcount, .swap(swap_o), .frame_pulse(fp[0]), .w_req(w_req[0]),
             .w_addr(w_addr[0]), .w_data(w_data[0]), .w_ack, .w_hot(w_hot[0]), .r_req(r_req[0]), .r_addr(r_addr[0]), .r_ack, .r_rvalid,
-            .r_rdata, .underruns(under[0]), .layout(lay[0]), .rgb(rgb[0]), .de(de[0]), .hs(hs[0]), .vs(vs[0]), .big21, .skip(skip0));
+            .r_rdata, .underruns(under[0]), .layout(lay[0]), .rgb(rgb[0]), .de(de[0]), .hs(hs[0]), .vs(vs[0]), .big21, .skip(skip0)
+`ifdef VEQ_ROOM
+            , .mic(mic), .ff_on(f_on), .ff_first(f_first), .ff_store(f_store), .ff_flip(f_flip), .ff_fresh(f_fresh), .ff_spd(f_spd), .ff_take(f_take[0]), .ff_vbusy(f_busy[0])
+`endif
+            );
         assign old_ph = old.ph;
 `else
         old_nds_video old `PORTS(0);
         assign skip0 = 1'b0;
         assign old_ph = old.ph;
 `endif
-`define PORTSN (.clk, .reset, .vid_t(VID2X ? vid_t2 : vid_t), .layout_in, .rotation, .gap, .dbl_in(card || (pip_on && pip[2])), .pip(pip[2]), .pos(3'(frames * 5)), .alpha(2'(frames)), .card, .fill, .touch, .pen, .cur_x, .cur_y, \
+`define PORTSN (.clk, .reset, .vid_t(VID2X ? vid_t2 : vid_t), .layout_in, .rotation, .gap, .dbl_in(card || (pip_on && pip[2])), .pip(pip[2]), .pos(3'(frames * 5)), .alpha(2'(frames)), .card, .fill, .touch, .mic(mic), .pen, .cur_x, .cur_y, \
         .cur_col, .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .line_start, .vcount, .swap, .frame_pulse(fp[1]), .w_req(w_req[1]), .w_addr(w_addr[1]), \
         .w_data(w_data[1]), .w_ack, .w_hot(w_hot[1]), .r_req(r_req[1]), .r_addr(r_addr[1]), .r_ack, .r_rvalid, .r_rdata, .underruns(under[1]), \
-        .layout(lay[1]), .rgb(rgb[1]), .de(de[1]), .hs(hs[1]), .vs(vs[1]), .big21, .skip(skip))
-    nds_video #(.VID2X(VID2X), .S21(S21), .STK_FLIP(STK_FLIP)) dut `PORTSN;
+        .layout(lay[1]), .rgb(rgb[1]), .de(de[1]), .hs(hs[1]), .vs(vs[1]), .big21, .skip(skip), \
+        .ff_on(f_on), .ff_first(f_first), .ff_store(f_store | ffr[3]), .ff_flip(f_flip), .ff_fresh(f_fresh), .ff_spd(f_spd), .ff_take(f_take[1]), .ff_vbusy(f_busy[1]))
+    // (FF: Fast Forward built in, and off; ff_store at random, which must change nothing)
+    parameter bit FF = 0;
+    parameter bit NOLEAD = 0, FFON = 0;
+    parameter int ROOM = 0;
+    reg mic = 0, f_on = 0, f_first = 0, f_store = 0, f_flip = 0, f_fresh = 0;
+    reg [7:0] f_spd = 8'h10;
+    wire [1:0] f_take, f_busy;
+`ifdef VEQ_ROOM
+    wire [3:0] ffr = 4'd0;
+    nds_video #(.VID2X(VID2X), .S21(S21), .STK_FLIP(STK_FLIP), .FF(FF), .NOLEAD(NOLEAD), .ROOM(ROOM != 0)) dut `PORTSN;
+    // (as nds_ff's: new at line 215, a finished frame waits until it is taken)
+    reg f_next;
+    always @(posedge clk) begin
+        f_flip <= 1'b0;
+        if (f_take[0]) f_fresh <= 1'b0;
+        if (FFON && line_start && vcount == 9'd215) begin
+            f_next = $urandom % 4 != 0;
+            f_on <= f_next; f_first <= f_next && !f_on; f_store <= f_next && (!f_on || $urandom % 3 != 0);
+            f_flip <= f_next && f_on && $urandom % 2 == 0;
+            f_fresh <= f_next && (f_fresh || (f_on && f_store));
+            f_spd <= {4'($urandom % 10), 4'($urandom % 10)};
+        end
+        if (line_start && vcount == 9'd231) mic <= $urandom % 4 == 0;
+        if (!reset && frames > 0 && (f_take[0] != f_take[1] || f_busy[0] != f_busy[1])) bad("Fast Forward's answers");
+    end
+`else
+    reg [3:0] ffr = 0; always @(posedge clk) ffr <= FF ? 4'($urandom) & 4'b1000 : 4'd0;
+    nds_video #(.VID2X(VID2X), .S21(S21), .STK_FLIP(STK_FLIP), .FF(FF)) dut `PORTSN;
+`endif
+`ifdef VEQ_ROOM
+    // which pairs of values the blend has shown, by transparency and color: red and blue 32 x 64 (the picture's five bits, the live screen's six),
+    // green 64 x 64. Taken on the old side where a pixel of the small screen leaves
+    bit [3:0] cv_r [0:2047], cv_g [0:4095], cv_b [0:2047];
+    integer cv_n [0:3][0:2], cv_t;
+    initial for (int a = 0; a < 4; a++) for (int c = 0; c < 3; c++) cv_n[a][c] = 0;
+    always @(posedge clk)
+        if (!reset && (old.ph || (old.fast1 && old.ph2)) && old.de1 && !old.lead1 && old.op && old.pip_l && !old.card_l) begin
+            cv_t = old.al;
+            if (!cv_r[{old.s[5:1], old.l[5:0]}][cv_t]) begin cv_r[{old.s[5:1], old.l[5:0]}][cv_t] = 1; cv_n[cv_t][0]++; end
+            if (!cv_g[{old.s[11:6], old.l[11:6]}][cv_t]) begin cv_g[{old.s[11:6], old.l[11:6]}][cv_t] = 1; cv_n[cv_t][1]++; end
+            if (!cv_b[{old.s[17:13], old.l[17:12]}][cv_t]) begin cv_b[{old.s[17:13], old.l[17:12]}][cv_t] = 1; cv_n[cv_t][2]++; end
+        end
+    final begin
+        $write("blend pairs shown (of 2048 / 4096 / 2048 a transparency):");
+        for (int a = 0; a < 4; a++) $write("  %0d: %0d %0d %0d", a, cv_n[a][0], cv_n[a][1], cv_n[a][2]);
+        $display("");
+    end
+`endif
     integer cyc = 0, hc = 0, vc = 262, errs = 0, frames = 0, left = 0, wait_r = 0, wait_w = 0, slow = 0, des = 0, mode, i;
     integer seen [0:11];
     reg [23:0] ra;
     initial begin for (i = 0; i < 131072; i++) mem[i] = $urandom; for (i = 0; i < 12; i++) seen[i] = 0; end
+    integer phase;                              // +phase=0..3: where the line start falls in the video clock's four clocks (on the chip: any)
+    initial if (!$value$plusargs("phase=%d", phase)) phase = 0;
     task bad(input string what); if (errs < 12 || what == "the late lines" && errs < 40) $display("ERROR %s: frame %0d line %0d clock %0d (layout %0d rotation %0d pip %b card %0d)", what, frames, vc, hc, layout_in, rotation, pip, card); errs++; endtask
     always @(posedge clk) begin
         cyc <= cyc + 1; vid_t <= cyc[2];
@@ -70,7 +140,7 @@ module tb_video_eq;
         old_upd <= old_ph;
         if (cyc == 20) reset <= 0;
         line_start <= 0; px_valid <= 0;
-        hc = hc == 4259 ? 0 : hc + 1;
+        hc = cyc == 0 ? phase : hc == 4259 ? 0 : hc + 1;
         if (hc == 0) begin
             vc = vc == 262 ? 0 : vc + 1;
             if (vc == 0) begin
@@ -84,6 +154,9 @@ module tb_video_eq;
             // the settings change between frames, at any line before the frame's first
             if (vc == 230 && frames % 2 == 1) begin
                 mode = (frames / 2) < (NOPIP ? 7 : 11) ? frames / 2 : $urandom % (NOPIP ? 7 : 11);     // (11, Mark Points: card_test.py)
+`ifdef VEQ_ROOM
+                if (frames >= 22) mode = $urandom % 12;
+`endif
                 card <= mode == 11; pip_on <= mode >= 7 && mode <= 10; gap <= mode == 1;
                 layout_in <= mode <= 2 ? 2'd0 : mode == 11 ? 2'd2 : 2'd1 + 2'($urandom % 2);
                 rotation <= mode == 2 ? (STK_FLIP && !SAME ? 2'd1 : 2'd1 + 2'($urandom % 2)) : mode == 5 ? 2'd1 : mode == 6 ? 2'd2 : 2'd0;

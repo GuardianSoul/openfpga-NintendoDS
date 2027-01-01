@@ -50,9 +50,10 @@
 //     Pocket that serves nothing while a load is unanswered: answered at once, the block comes, the program runs once. +k=1 the same with the block
 //     posted before the load. Then a load with the DS started waits for the program
 //   26 its own read of the save (0x0080) between the state's answer and the state's read-out, after a stopped save write or without one
+//   31 a Pocket that serves no command from a state's request on and drops for good one still posted at the read-out (LINK_FIX 16384)
 // +lat=N: the Pocket's wait between taking a flush up and its first read in cases 3, 7, 8 (default 20,000; 20 passes)
 // Prints "SSIO PASS" or "SSIO FAIL".
-module tb_ss_io #(parameter integer LINK_FIX = 0);
+module tb_ss_io #(parameter integer LINK_FIX = 0, parameter bit T19 = 0);
     reg clk74 = 0, clkb = 0, clk = 0;
     always #6734 clk74 = !clk74;              // 74.25 MHz
     always #5000 clkb = !clkb;                // 100 MHz (the SDRAM side)
@@ -116,9 +117,15 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
         .target_abort(tgt_abort), .target_live(tgt_live), .target_dataslot_id(tgt_sv ? 16'd10 : 16'd1), .target_dataslot_slotoffset(tgt_offset), .target_dataslot_bridgeaddr(tgt_bridge),
         .target_dataslot_length(tgt_length), .target_buffer_param_struct(32'h0), .target_buffer_resp_struct(32'h0),
         .datatable_addr(dt_addr), .datatable_wren(dt_wren), .datatable_data(dt_data), .datatable_q(dt_q), .datatable_hold(dt_hold));
-    nds_apf_host #(.FC_RAM(1), .LOG_POS(4), .PASS_A(0), .SAVE_FLUSH(1), .SAVE_POS(6), .SAVE_BASE_W(24'h04_0000), .GBA_ID(13), .LINK_FIX(LINK_FIX), .MS_CLOCKS(LINK_FIX != 0 ? 7425 : 74250)) u_host (
+    // T19: core_top_ds's ticks at this bench's pace (tk19, tk17: ten times the card's with MS_CLOCKS 7425; the hold's: 256 times, as its TS, TL and TG)
+    reg [18:0] n19 = 0; reg [16:0] n17 = 0; reg [10:0] nfh = 0;
+    localparam integer P19 = LINK_FIX != 0 ? 52429 : 524288, P17 = LINK_FIX != 0 ? 13107 : 131072;
+    wire tk19 = 32'(n19) == P19 - 1, tk17 = 32'(n17) == P17 - 1, tkfh = &nfh;
+    always @(posedge clk74) begin n19 <= tk19 ? 0 : n19 + 1'b1; n17 <= tk17 ? 0 : n17 + 1'b1; nfh <= nfh + 1'b1; end
+    nds_apf_host #(.T19(T19), .FC_RAM(1), .LOG_POS(4), .PASS_A(0), .SAVE_FLUSH(1), .SAVE_POS(6), .SAVE_BASE_W(24'h04_0000), .GBA_ID(13), .LINK_FIX(LINK_FIX), .MS_CLOCKS(LINK_FIX != 0 ? 7425 : 74250)) u_host (
+        .tk19(tk19), .tk17(tk17),
         .clk(clk74), .reset(rst74), .allcomplete(allc),
-        .sv_dirty(sv_dirty74), .sv_hold(sv_hold || ((LINK_FIX >> 8 & 1) != 0 ? fh_blk : ss_blk)), .ss_on(sst_busy || fh_blk), .sv_busy(sv_busy74), .sv_off(sv_off74), .sv_ready(sv_ready), .sv_start(sv_start), .tgt_write(tgt_write), .tgt_sv(tgt_sv),
+        .sv_dirty(sv_dirty74), .sv_hold(sv_hold || ((LINK_FIX >> 8 & 1) != 0 ? fh_blk : ss_blk)), .ss_on(sst_busy || fh_blk), .rd_fly(rd_fly), .sv_busy(sv_busy74), .sv_off(sv_off74), .sv_ready(sv_ready), .sv_start(sv_start), .tgt_write(tgt_write), .tgt_sv(tgt_sv),
         .bridge_wr(bridge_wr), .bridge_addr(bridge_addr), .bridge_wr_data(bridge_wr_data),
         .save_type(3'd2), .save_loaded(), .save_info(), .save_bytes(),
         .dt_addr(dt_addr), .dt_wren(dt_wren), .dt_data(dt_data), .dt_q(dt_q), .dt_hold(dt_hold),
@@ -174,9 +181,9 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
     reg st = 0;                                                // the DS is still starting
     nds_ss #(.DEFER(LINK_FIX >> 11 & 1), .BOOT(LINK_FIX >> 12 & 1)) u_ss (.st(st), .svw(ss_svw), .clk(clk), .rst(rst), .io_req(io_req), .io_we(1'b1), .io_cpu(io_cpu), .io_be(io_be), .io_addr(io_addr), .io_wdata(io_wdata),
         .rd_bits(rd_bits), .vbl(tcase == 6 ? vbl6 : vbl), .wake7(wake7), .k1(k1), .off(off), .hv(hv), .c9rst(c9rst), .lid(lid), .trap(trap), .mode(mode), .page(page), .gxpage(gxpage),
-        .clk_74a(clk74), .start(ss_start), .load(ss_load), .rn(reset_n), .other(host_other), .tsv(tgt_sv), .tack(tgt_ack), .fls(sv_start), .prq(rq), .gone(ss_gone),
+        .clk_74a(clk74), .start(ss_start), .load(ss_load), .rn(reset_n), .other(host_other), .tsv(tgt_sv), .tack(tgt_ack), .rfly(rd_fly), .fls(sv_start), .prq(rq), .gone(ss_gone),
         .blk(ss_blk), .rerun(sv_rerun), .ack(sst_ack), .busy(sst_busy), .ok(sst_ok), .err(sst_err), .pages(ss_pages), .prog(ss_prog), .rd_run(ss_run));
-    wire ss_prog, ss_gone, fc_hold;
+    wire ss_prog, ss_gone, fc_hold; wire rd_fly;
     // the hold back again under a load, the program not at work, for 64 clocks or more (the program's "not yet" is a run of a few clocks:
     // the hold follows it through the clock crossing)
     integer again_n = 0, again_l = 0; reg fh_was0 = 0;
@@ -196,7 +203,7 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
     reg tr_d = 0;
     integer nohold = 0; initial void'($value$plusargs("nohold=%d", nohold));
     wire fh; assign fc_hold = fh && nohold == 0;               // (+nohold=1: the core before nds_fetch_hold)
-    nds_fetch_hold #(.TS(22), .TL(19), .TG(20), .FIX(LINK_FIX >> 8 & 7), .SQ(LINK_FIX >> 13 & 1)) u_fh (.sv_blk(fh_blk), .sv_off(sv_off74), .tmo(fh_tmo),    // (its time-outs 56, 7 and 14 ms here)
+    nds_fetch_hold #(.TKB(T19 ? 11 : 0), .TS(22), .TL(19), .TG(20), .FIX(LINK_FIX >> 8 & 7), .SQ(LINK_FIX >> 13 & 1)) u_fh (.tk(tkfh), .sv_blk(fh_blk), .sv_off(sv_off74), .tmo(fh_tmo),    // (its time-outs 56, 7 and 14 ms here)
         .clk(clk74), .reset(rst74), .start(ss_start), .load(ss_load), .busy(sst_busy), .prog(ss_prog), .took(lid), .rd_run(ss_run),
         .other(host_other), .pages(ss_pages), .bridge_rd(bridge_rd), .bridge_wr(bridge_wr), .bridge_addr(bridge_addr), .hold(fh), .gone(ss_gone));
     // (case 6) the version before, on the same inputs
@@ -465,6 +472,37 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
             $display("blocks after the read-out: %0d", blocks - b0);
             if (blocks < b0 + 3) fail("the card is dead after the read-out");
         end
+        // 31 (LINK_FIX 16384): a Pocket that serves no command of the core's from a state's request on, and drops for good one it finds posted at the read-out.
+        // k=0 the block's command is posted when the state is asked: withdrawn, and served after the read-out; k=1 it is taken up before the request and
+        // served while the answer is awaited: the answer waits for its end; k=2 taken up and never ended: the answer comes after the command's time-out
+        31: begin
+            integer m0; reg [31:0] a, l;
+            @(negedge clk74); prog_d = 300000;
+            for (integer n = 0; n < 3; n++) begin fc_ask = !fc_ask; b0 = blocks; for (integer i = 0; i < 400 && blocks == b0; i++) begin serve(d); repeat (500) @(negedge clk74); end end
+            repeat (20000) @(negedge clk74); m0 = fmarks; fc_ask = !fc_ask;
+            posted();
+            if (k14 != 0) begin read_reg(32'hF800_1028, a); read_reg(32'hF800_102C, l); write_reg(32'hF800_1000, 32'h6275_0000); end
+            drop_arm = 1;
+            if (k14 != 1) ask(16'h00A0, 0, k14 == 2 ? 4000 : 200, res);
+            else begin
+                ask(16'h00A0, 0, 60, res);                      // (1.2 M clocks: the program took 0.3 M)
+                if (res != 1) fail($sformatf("answered %0d under a read the Pocket serves", res));
+                for (integer n = 0; n < l / 4; n++) begin write_reg(a + 4 * n, n); repeat (20) @(negedge clk74); end
+                write_reg(32'hF800_1000, 32'h6F6B_0000);
+                for (integer n = 0; n < 200 && res == 1; n++) begin repeat (2000) @(negedge clk74); host(16'h00A0, 0, res); end
+                if (fmarks != m0 + 1) fail("the block the Pocket served has no end marker");
+            end
+            if (res != 2) fail($sformatf("save answered %0d", res));
+            if (!drop_on) fail("no answer seen");
+            read_reg(32'hF800_0044, v); read_win(v, 24'h10_0000, 4096, bad);
+            read_reg(32'hF800_1000, v);
+            if (bad) fail("the blob read wrong words");
+            drop_on = 0; b0 = blocks;
+            if (k14 == 1) fc_ask = !fc_ask;
+            for (integer n = 0; n < 4000 && fmarks < m0 + 1 + (k14 == 1); n++) begin serve(d); repeat (500) @(negedge clk74); end
+            $display("k=%0d: blocks after the read-out %0d, markers %0d, dropped %b", k14, blocks - b0, fmarks - m0, dropped);
+            if (dropped || fmarks != m0 + 1 + (k14 == 1)) fail("the card is dead after the read-out");
+        end
         13: begin
             lat = 300;
             for (integer i = 0; i < 90; i++) begin
@@ -591,7 +629,7 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
             d = cyc - req_c;
             $display("k %0d: answered %0d after %0d clocks, %0d save writes posted meanwhile, traps in the game's save %0d", k14, res, d, wrt_n, act_run);
             if (res != 2) fail($sformatf("the state answered %0d", res));
-            if (d >= 1 << 20) fail("the answer came too late for the Pocket");
+            if (d >= (k14 == 3 ? 1 << 20 : 300000)) fail("the answer came too late for the Pocket");       // (0.16 M clocks; 0.56 M if it waits for the SD card)
             if (wrt_n != 0) fail("a save write posted under the request");
             if (k14 != 3 && act_run != 0) fail("a state in the middle of the game's save");
             b0 = flushes;
@@ -634,14 +672,16 @@ module tb_ss_io #(parameter integer LINK_FIX = 0);
             if (res != 2 || traps != 3) fail($sformatf("then: save answered %0d, %0d traps", res, traps));
         end
         17: begin
+            integer w17; w17 = 0;
             for (integer n = 0; n < 60; n++) begin serve(d); repeat (200) @(negedge clk74); end
             dirty(); posted();
             read_reg(32'hF800_1000, v); if (v != 32'h636D_0184) fail("no save write there");
             write_reg(32'hF800_1000, 32'h6275_0000);            // taken up, and never finished
             host(k14 ? 16'h00A4 : 16'h00A0, 1, res);
-            for (integer n = 0; n < 1500; n++) begin repeat (20000) @(negedge clk74); host(k14 ? 16'h00A4 : 16'h00A0, 0, res); if (res != 1) break; end
-            $display("k %0d: answered %0d", k14, res);
+            for (integer n = 0; n < 1500; n++) begin repeat (20000) @(negedge clk74); host(k14 ? 16'h00A4 : 16'h00A0, 0, res); w17 = n; if (res != 1) break; end
+            $display("k %0d: answered %0d after %0d x 20000 clocks", k14, res, w17);
             if (res != 2) fail("a save write never finished keeps the save state open");
+            if (w17 < 2 * 1024 * 7425 / 20000 - 8) fail("a save write given up before two turns (2 s): the Pocket may be that slow");
             if (!k14) begin read_reg(32'hF800_0044, v); read_win(v, 24'h10_0000, 4096, bad); if (bad) fail("the blob read wrong words"); end
             host(16'h00B0, 0, res); b0 = flushes;
             for (integer n = 0; n < 60000 && flushes == b0; n++) begin serve(d); repeat (500) @(negedge clk74); end

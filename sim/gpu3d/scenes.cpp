@@ -69,7 +69,7 @@ Poly random_poly(Rng& r, const Feat& f)
 {
     Poly p;
     int n = r.chance(45) ? 3 : r.chance(70) ? 4 : r.range(5, f.maxv);
-    double cx = r.range(-30, 300), cy = r.range(-20, 210);
+    double cx = r.range(-30, 300), cy = r.range(-20, G3D_LINES + 18);
     double rad = r.chance(10) ? r.range(0, 4) : r.range(2, f.max_rad);
     double sx = r.range(50, 150) / 100.0, sy = r.range(50, 150) / 100.0;
     std::vector<double> ang(n);
@@ -84,7 +84,7 @@ Poly random_poly(Rng& r, const Feat& f)
     {
         Vtx v;
         v.x = std::clamp((int)std::lround(cx + rad * sx * std::cos(ang[i])), 0, 511);
-        v.y = std::clamp((int)std::lround(cy + rad * sy * std::sin(ang[i])), 0, 192);
+        v.y = std::clamp((int)std::lround(cy + rad * sy * std::sin(ang[i])), 0, G3D_LINES);
         v.w = wbase ? wbase : (uint32_t)r.range(0x100, 0xFFFF);
         uint32_t z = zbase + (r.bits(24) % (zspan + 1));
         v.z = std::min<uint32_t>(z, 0xFFFFFF);
@@ -185,8 +185,8 @@ Scene shapes_scene(const std::string& name, uint32_t dispcnt)
     quad({V(40, 60, 0x100000, W, 511, 511, 511), V(90, 60, 0x100000, W, 511, 511, 511),
           V(70, 60, 0x100000, W, 511, 511, 511)}, 5);
     // touching top-left corner and bottom edge
-    quad({V(0, 0, 0x080000, W, 200, 100, 50), V(0, 192, 0x080000, W, 200, 100, 50),
-          V(8, 192, 0x080000, W, 200, 100, 50)}, 6);
+    quad({V(0, 0, 0x080000, W, 200, 100, 50), V(0, G3D_LINES, 0x080000, W, 200, 100, 50),
+          V(8, G3D_LINES, 0x080000, W, 200, 100, 50)}, 6);
     // extends past x=255
     quad({V(230, 60, 0x0C0000, 0x1800, 100, 300, 200), V(200, 110, 0x0C0000, 0x1800, 100, 300, 200),
           V(300, 120, 0x0C0000, 0x1800, 100, 300, 200), V(320, 70, 0x0C0000, 0x1800, 100, 300, 200)}, 7);
@@ -308,6 +308,45 @@ Scene depth_edge_scene(const std::string& name, bool wbuffer)
     return sc;
 }
 
+// Depth-equal pixels still on their way to the write when a textured pixel looks at the early depth copy (EDEPTH, J27): columns 1 to 12
+// pixels wide, in each a chain of 40 pairs, a depth-equal polygon that raises the depth by about the equal window, then a
+// textured one between the old and the new depth. With edges on (AA off) every column's sides are edge pixels too.
+Scene depth_equal_chain_scene(const std::string& name, bool wbuffer, uint32_t dispcnt, uint32_t seed)
+{
+    Scene sc;
+    Rng r(seed);
+    sc.name = name;
+    sc.dispcnt = dispcnt | 1;
+    sc.clear_attr1 = rgb15(0, 0, 8) | (31 << 16);
+    fill_vram(sc, r);
+    random_tables(sc, r);
+    const uint32_t Z0 = wbuffer ? 0x4000 : 0x400000;
+    const int up = wbuffer ? 0xF0 : 0x1F0;
+    auto add = [&](int x0, int x1, uint32_t z, bool eq, bool tex) {
+        Poly p;
+        int c = r.range(100, 511);
+        p.v = {V(x0, 8, z, wbuffer ? z : 0x1000, c, 400, 300), V(x0, 184, z, wbuffer ? z : 0x1000, 300, c, 400),
+               V(x1, 184, z, wbuffer ? z : 0x1000, 400, 300, c), V(x1, 8, z, wbuffer ? z : 0x1000, c, c, 400)};
+        p.facing = true;
+        p.attr = (31 << 16) | ((uint32_t)r.range(1, 60) << 24) | (eq ? 1u << 14 : 0);
+        p.wbuffer = wbuffer;
+        if (tex) {
+            p.texparam = r.bits(14) | (3u << 16) | (5u << 20) | (5u << 23) | (4u << 26);
+            p.texpal = r.bits(9);
+            for (auto& v : p.v) { v.s = (int16_t)r.range(0, 4096); v.t = (int16_t)r.range(0, 4096); }
+        }
+        sc.polys.push_back(p);
+    };
+    for (int col = 0, x = 4; col < 12; col++) {
+        int w = col + 1;
+        uint32_t z = Z0;
+        add(x, x + w, z, false, false);
+        for (int k = 0; k < 40; k++) { add(x, x + w, z + up, true, false); add(x, x + w, z + up / 2 + 8, false, true); z += up / 2 + 8; }
+        x += w + 9;
+    }
+    return sc;
+}
+
 // Fog table edges: entries near 126/127, every shift, bands of flat Z
 // stepping through the density table so integer and fractional parts and
 // the >=127 -> 128 clamp are all hit.
@@ -406,8 +445,8 @@ Scene shadow_layers_scene(const std::string& name, uint32_t seed)
     sc.dispcnt = (1 << 3) | (1 << 4);
     sc.clear_attr1 = rgb15(2, 2, 2) | (31 << 16);
     Poly far;
-    far.v = {V(0, 0, 0x500000, 0x1000, 400, 400, 100), V(0, 192, 0x500000, 0x1000, 400, 400, 100),
-             V(255, 192, 0x500000, 0x1000, 400, 400, 100), V(255, 0, 0x500000, 0x1000, 400, 400, 100)};
+    far.v = {V(0, 0, 0x500000, 0x1000, 400, 400, 100), V(0, G3D_LINES, 0x500000, 0x1000, 400, 400, 100),
+             V(255, G3D_LINES, 0x500000, 0x1000, 400, 400, 100), V(255, 0, 0x500000, 0x1000, 400, 400, 100)};
     far.attr = (31 << 16) | (1u << 24);
     sc.polys.push_back(far);
     for (int i = 0; i < 60; i++)
@@ -415,8 +454,8 @@ Scene shadow_layers_scene(const std::string& name, uint32_t seed)
         Poly p;
         int x = r.range(0, 250), y = r.range(0, 180), w = r.range(1, 6), h = r.range(6, 40);
         int dx = std::max(r.range(-12, 12), -x);
-        p.v = {V(x, y, 0x300000, 0x1000, 100, 200, 500), V(x + dx, std::min(y + h, 192), 0x300000, 0x1000, 100, 200, 500),
-               V(x + dx + w, std::min(y + h, 192), 0x300000, 0x1000, 100, 200, 500), V(x + w, y, 0x300000, 0x1000, 100, 200, 500)};
+        p.v = {V(x, y, 0x300000, 0x1000, 100, 200, 500), V(x + dx, std::min(y + h, G3D_LINES), 0x300000, 0x1000, 100, 200, 500),
+               V(x + dx + w, std::min(y + h, G3D_LINES), 0x300000, 0x1000, 100, 200, 500), V(x + w, y, 0x300000, 0x1000, 100, 200, 500)};
         p.attr = (31 << 16) | ((uint32_t)r.range(2, 63) << 24);
         sc.polys.push_back(p);
     }
@@ -424,14 +463,34 @@ Scene shadow_layers_scene(const std::string& name, uint32_t seed)
     {
         int x = r.range(0, 200), y = r.range(0, 150), w = r.range(20, 60), h = r.range(20, 50);
         Poly m;
-        m.v = {V(x, y, 0x300000, 0x1000, 0, 0, 0), V(x, std::min(y + h, 192), 0x300000, 0x1000, 0, 0, 0),
-               V(x + w, std::min(y + h, 192), 0x300000, 0x1000, 0, 0, 0), V(x + w, y, 0x300000, 0x1000, 0, 0, 0)};
+        m.v = {V(x, y, 0x300000, 0x1000, 0, 0, 0), V(x, std::min(y + h, G3D_LINES), 0x300000, 0x1000, 0, 0, 0),
+               V(x + w, std::min(y + h, G3D_LINES), 0x300000, 0x1000, 0, 0, 0), V(x + w, y, 0x300000, 0x1000, 0, 0, 0)};
         m.attr = (3u << 4) | (10u << 16) | (1u << 14);
         sc.polys.push_back(m);
         Poly sh = m;
         for (auto& v : sh.v) { v.z = 0x400000; v.r = 0; v.g = 0; v.b = 0; }
         sh.attr = (3u << 4) | (16u << 16) | ((uint32_t)r.range(1, 63) << 24);
         sc.polys.push_back(sh);
+    }
+    return sc;
+}
+
+// a mesh of one polygon ID over the whole picture with edge marking: its inner edges are not marked, the picture's border is (Fill Screen: line 191
+// and line 0 of the DS's picture are not the border)
+Scene mesh_scene(const std::string& name)
+{
+    Scene sc;
+    sc.name = name;
+    sc.dispcnt = (1 << 3) | (1 << 5);
+    sc.clear_attr1 = rgb15(2, 2, 2) | (31 << 16);
+    for (int i = 0; i < 8; i++) sc.edge[i] = rgb15(31 - i * 3, i * 4, 16);
+    for (int y = 0; y < G3D_LINES; y += 23) for (int x = 0; x < 256; x += 32)
+    {
+        Poly p; int y1 = std::min(y + 23, G3D_LINES), c = 60 + x + y;
+        p.v = {V(x, y, 0x300000, 0x1000, c, 200, 400), V(x, y1, 0x300000, 0x1000, c, 200, 400),
+               V(x + 32, y1, 0x300000, 0x1000, c, 200, 400), V(x + 32, y, 0x300000, 0x1000, c, 200, 400)};
+        p.attr = (31 << 16) | (9u << 24);
+        sc.polys.push_back(p);
     }
     return sc;
 }
@@ -446,6 +505,9 @@ std::vector<Scene> builtin_scenes()
     v.push_back(shapes_scene("shapes_aa", 1 << 4));
     v.push_back(shapes_scene("shapes_edge", 1 << 5));
     v.push_back(random_scene("flat_gouraud", 11, 0, 60, plain));
+    v.push_back(depth_equal_chain_scene("depth_equal_chain", false, 0, 901));
+    v.push_back(depth_equal_chain_scene("depth_equal_chain_w", true, 0, 902));
+    v.push_back(depth_equal_chain_scene("depth_equal_chain_edge", false, 1 << 5, 903));
     {
         Feat f; f.equal_w = true;
         v.push_back(random_scene("linear_w", 12, 0, 60, f));
@@ -549,6 +611,7 @@ std::vector<Scene> builtin_scenes()
         v.push_back(random_scene("pokemon_mix", 101, 1 | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (5 << 8), 300, f));
     }
     for (uint32_t seed = 0; seed < 16; seed++) v.push_back(random_mix_scene(seed));
+    v.push_back(mesh_scene("edge_mesh"));
     return v;
 }
 
@@ -577,7 +640,7 @@ Poly xpoly(Rng& r, const XFeat& f)
 {
     Poly p;
     int n = r.chance(50) ? 3 : r.chance(70) ? 4 : r.range(5, f.maxv < 5 ? 5 : f.maxv);
-    double cx = r.range(-20, 280), cy = f.tall ? r.range(60, 130) : r.range(-10, 200);
+    double cx = r.range(-20, 280), cy = f.tall ? r.range(60, 130) : r.range(-10, G3D_LINES + 8);
     double rad = f.tall ? r.range(80, 200) : r.chance(30) ? r.range(2, 20) : r.range(20, 160);
     double sx = r.range(30, 170) / 100.0, sy = r.range(30, 170) / 100.0;
     std::vector<double> ang(n);
@@ -594,7 +657,7 @@ Poly xpoly(Rng& r, const XFeat& f)
     {
         Vtx v;
         v.x = std::clamp((int)std::lround(cx + rad * sx * std::cos(ang[i])), 0, 255);
-        v.y = std::clamp((int)std::lround(cy + rad * sy * std::sin(ang[i])), 0, 192);
+        v.y = std::clamp((int)std::lround(cy + rad * sy * std::sin(ang[i])), 0, G3D_LINES);
         uint32_t w;
         switch (f.lin ? -1 : f.wmode)
         {

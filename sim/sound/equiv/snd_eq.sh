@@ -4,6 +4,7 @@
 # MUTATE_FILE=<file in rtl/sound> MUTATE_EXPR='<sed expr>' mutates the new side;
 # WORK=DIR: the build folder; JOBS: its compile jobs.
 # SND_DEFS='A B' compiles both sides with +define+A +define+B (the RTL's `ifdef mutants).
+# SND_EQ_CARD: both with the Pocket build's settings; SND_EQ_RUN1: the new one with RUN1 (docs/results/room-sound-20261231).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 ref=${1:-HEAD} cycles=${2:-2000000} seed=${3:-1} half=${4:-0}

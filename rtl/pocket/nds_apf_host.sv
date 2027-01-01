@@ -76,6 +76,10 @@ module nds_apf_host #(
     parameter [31:0] DIAG_WIN = 32'h7000_0000,
     parameter [23:0] DIAG_BASE_W = 24'h10_0000,
     parameter [31:0] MS_CLOCKS = 32'd74250,
+    // T19 (core_top_ds GL_CUT2 16): no count of clocks and milliseconds of its own. tk19 and tk17 are one clock every 2^19 and 2^17 clocks, from apf_top's
+    // free-running count: a turn is 145 of tk19 (1.0238 s for ms[9:0]'s 1.024 s); what waited for a millisecond's end waits for tk17 (1.77 ms: LINK_FIX 4's gap
+    // is 1.77 to 3.5 ms, not 1 to 2); the slow turns have a count of their own. ms is 0 (the debug log alone shows it)
+    parameter bit T19 = 0,
     parameter integer PASS_A = 1,                   // 0: no pass A (the DS core), fetches at once
     // 1: the save flush. On sv_dirty (about a second after the game's last write to its save memory) the save slot is written
     // back with a target "data slot write" (0x0184) from nds_save_read's bridge window (SAVE_WIN), so the file on the SD card
@@ -108,12 +112,19 @@ module nds_apf_host #(
     // 256, 512, 1024  nds_fetch_hold's FIX 1, 2, 4. Here only 512: sv_busy, a save write is due or under way (not one that waits for a slow turn,
     //     nor one held for good after the Pocket read a slot itself)
     parameter integer SV_SLOW = 6,
+    // 16384 (with 1): a read of a file the Pocket has not taken up when the hold (fc_hold) begins is withdrawn and goes out again after it, no error of
+    //     the card's; one it has taken up is waited for (rd_fly, nds_ss), 3 s at most. Before, a read still posted as the state's read-out began was
+    //     never answered (openfpga-PlayStation test41), and the game stood still for ever
     // SV_DRY (with LINK_FIX 2 and 64): a save write during which nds_save_read ran dry (sv_dry) has failed, whatever the Pocket says. No
     // answer of it can come late, so a good write after only such failures needs no other one after it
     parameter integer SV_DRY = 0,
+    // MS_W: the bits of ms, and below 32 its clocks are counted in the bits MS_CLOCKS needs (17 at 74.25 MHz). All that reads ms but the debug
+    // log is ms[9:0] and ms[10 +: SV_SLOW]: 16 is enough (a_ms, the load's time, then turns over every 65.5 s; only the log has it)
+    parameter integer MS_W = 32,
     parameter integer LINK_FIX = 0
 ) (
     input wire clk, reset,
+    input wire tk19, tk17,                      // (T19)
     input wire allcomplete,
     input wire bridge_wr,
     input wire [31:0] bridge_addr, bridge_wr_data,
@@ -137,6 +148,7 @@ module nds_apf_host #(
     input wire sv_dry,                          // (SV_DRY) nds_save_read: the run's words may not have been there in time
     input  wire ss_on,                          // (LINK_FIX 2048) a save state is asked or read out: a save write the Pocket has taken up is not given up, it reads on after it
     input  wire sv_off,                         // (LINK_FIX 512) nds_fetch_hold: a save write the Pocket has not taken up is withdrawn, and made again
+    output wire rd_fly,                         // (LINK_FIX 16384) a read of a file is with the Pocket
     output reg  sv_busy = 0,                    // (LINK_FIX 512) the game's save is on its way to the SD card
     output wire sv_start,                       // one clock: nds_save_read starts a run
     (* altera_attribute = "-name AUTO_CLOCK_ENABLE_RECOGNITION OFF; -name ALLOW_SYNCH_CTRL_USAGE OFF" *) output reg tgt_write = 0,
@@ -173,21 +185,43 @@ module nds_apf_host #(
     output reg [31:0] a_words = 0, a_ms = 0,
     output reg [15:0] a_cmds = 0, a_errors = 0, a_jumps = 0,
     output reg [15:0] f_cmds = 0, f_errors = 0,
-    output reg [31:0] ms = 0                    // milliseconds since all-complete
+    output wire [31:0] ms                       // milliseconds since all-complete (MS_W bits)
 );
     import nds_sig_pkg::*;
 
     // ---------------- millisecond clock ----------------
-    reg [31:0] tick = 0;
+`ifdef APF_MSW_MUT
+    localparam integer TKW = MS_W < 32 ? $clog2(MS_CLOCKS) - 1 : 32;          // (mutant: a millisecond never ends)
+`else
+    localparam integer TKW = MS_W < 32 ? $clog2(MS_CLOCKS) : 32;
+`endif
+    reg [TKW-1:0]  tick = 0;
+    reg [MS_W-1:0] ms_r = 0;
     reg ticking = 0;
+    assign ms = T19 ? 32'd0 : 32'(ms_r);
+    reg [7:0] tn = 0;                           // (T19) tk19 in this turn
+    reg [SV_SLOW-1:0] tw = 0;                   // (T19) turns
     always @(posedge clk) begin
         if (allcomplete) ticking <= 1;
-        if (reset) begin tick <= 0; ms <= 0; ticking <= 0; end
+        if (reset || T19) begin tick <= 0; ms_r <= 0; ticking <= 0; end
         else if (ticking) begin
-            if (tick == MS_CLOCKS - 1) begin tick <= 0; ms <= ms + 1'b1; end
+            if (tick == MS_CLOCKS - 1) begin tick <= 0; ms_r <= ms_r + 1'b1; end
             else tick <= tick + 1'b1;
         end
     end
+`ifndef ALTERA_RESERVED_QIS
+    generate if (MS_W < 32 && !T19) begin : g_msk               // the 32-bit counters as they were: the same turns, and the same ms in the bits kept
+        reg [31:0] k_tick = 0, k_ms = 0;
+        always @(posedge clk) begin
+            if (reset) begin k_tick <= 0; k_ms <= 0; end
+            else if (ticking) begin
+                if (k_tick == MS_CLOCKS - 1) begin k_tick <= 0; k_ms <= k_ms + 1'b1; end
+                else k_tick <= k_tick + 1'b1;
+            end
+            if ((k_tick == MS_CLOCKS - 1) != (tick == MS_CLOCKS - 1) || k_ms[MS_W-1:0] != ms_r) $error("nds_apf_host MS_W: %0d ms and %0d clocks, not %0d and %0d", ms_r, tick, k_ms, k_tick);
+        end
+    end endgenerate
+`endif
 
     // ---------------- data table ----------------
     // the entry scanned: 0 to 15 (it stops at 15), so 4 bits (dt_e); dt_entry is its 5-bit view
@@ -199,6 +233,9 @@ module nds_apf_host #(
 `endif
     reg dt_size = 0, scanning = 0, scanned = 0;
     reg [1:0] dt_wait = 0;
+    // BIOS9, BIOS7 and the firmware also come from slots 18, 19 and 20, Assets/nds/common/bios/ (package.py; the maintainer 2026-12-27): the
+    // IDs without bit 4. Of a pair the Pocket skips the file that is missing (its size 0); if both are there the folder's, loaded later, is used
+    wire [14:0] dt_id = {dt_q[15:5], dt_q[3:0]};
     reg [5:0] dt_k = 0;                         // the entry's ID: 1, 2, 3, 4, 10, GBA_ID
     reg [1:0] dt_ph = 0;                        // after the scan, in turn: 0 the log's size word, 1 the save's, 2 the diag log's
     always @(posedge clk) begin
@@ -231,12 +268,16 @@ module nds_apf_host #(
             else if (dt_wait != 2'd3) dt_wait <= dt_wait + 1'b1;
             else begin
                 dt_wait <= 0;
-                if (!dt_size) begin dt_k <= {GBA_ID >= 0 && dt_q[15:0] == 16'(GBA_ID), dt_q[15:0] == 16'd10, dt_q[15:0] == 16'd4, dt_q[15:0] == 16'd3, dt_q[15:0] == 16'd2, dt_q[15:0] == 16'd1}; dt_size <= 1; end
+                if (!dt_size) begin dt_k <= {GBA_ID >= 0 && dt_q[15:0] == 16'(GBA_ID), dt_q[15:0] == 16'd10, dt_id == 15'd4, dt_id == 15'd3, dt_id == 15'd2, dt_q[15:0] == 16'd1}; dt_size <= 1; end
                 else begin
                     if (dt_k[0]) rom_size <= dt_q;
-                    if (dt_k[1]) bios9_size <= dt_q;
-                    if (dt_k[2]) bios7_size <= dt_q;
-                    if (dt_k[3]) fw_size <= dt_q;
+                    if (dt_k[1] && dt_q != 0) bios9_size <= dt_q;
+                    if (dt_k[2] && dt_q != 0) bios7_size <= dt_q;
+`ifdef APF_HOST_BIOS_MUT
+                    if (dt_k[3]) fw_size <= dt_q;                       // (mutant: the last of the two, 0 if missing)
+`else
+                    if (dt_k[3] && dt_q != 0) fw_size <= dt_q;          // (the last that is there, as its bytes: loaded over the first's)
+`endif
                     if (dt_k[5]) gba_loaded <= dt_q != 32'd0;
                     if (dt_k[4] && SAVE_POS >= 0) begin
                             save_loaded <= dt_q > 32'h10_0000 ? 21'h10_0000 : dt_q[20:0];
@@ -275,8 +316,14 @@ module nds_apf_host #(
     wire x_get = x_cmd && !fc_data[100] && !fc_data[99] || x_one && !fc_data[98];
     reg opn = 0, sv_pg = 0, sv_wok = 0;
     wire sv_gds = sv_pend && save_type != 0, sv_gg = GBA_ID >= 0 && sv_pg && sv_wok && gba_dirty;
-    wire ms_end = tick == MS_CLOCKS - 1;
-    wire turn = ms_end && &ms[9:0];                                      // (every 1.024 s)
+    wire ms_end = T19 ? tk17 : tick == MS_CLOCKS - 1;
+`ifdef HOST_TN_MUT
+    wire turn = T19 ? tk19 && tn[4] : ms_end && &ms[9:0];                // (mutant: a turn eight times as often)
+`else
+    wire turn = T19 ? tk19 && tn[7] && tn[4] : ms_end && &ms[9:0];       // (every 1.024 s)
+`endif
+    always @(posedge clk) if (T19) begin if (tk19) tn <= turn ? 8'd0 : tn + 1'b1; if (turn) tw <= tw + 1'b1; end
+    wire slowt = T19 ? &tw : &ms[10 +: SV_SLOW];                         // (every 65 s)
     reg sv_due = 0;                                                      // (a turn since the last one that failed)
     reg [1:0] sv_try = 0;                                                // save writes that failed in a row
     reg sv_slow = 0;                                                     // (L_KEEP: four failed, the next one at a slow turn)
@@ -290,7 +337,12 @@ module nds_apf_host #(
     wire word_v = tgt_sv || opn ? rd_sv : bridge_wr && in_fetch;
     wire [18:0] w_off = {bridge_addr[20:16] & {5{tgt_sv}}, bridge_addr[15:2]};          // (a ROM read: num is above)
     wire w_first = word_v && w_off == 0;
-    wire [18:0] w_next = w_off + 1'b1;
+    // w_off + 1 is the length in words, without the adder: bit 0 differs, and each bit above differs where the one below went from 1 to 0
+`ifdef APF_WNEXT_MUT
+    wire w_end = (w_off ^ tgt_length[20:2] ^ {w_off[17:0], 1'b1}) == 19'd0;                              // (mutant: where the one below was 1)
+`else
+    wire w_end = (w_off ^ tgt_length[20:2] ^ {w_off[17:0] & ~tgt_length[19:2], 1'b1}) == 19'd0;
+`endif
     // (a file name or an open: no count of words to go by; the firmware looks at the name)
     wire whole = !L_TMO || num == 0 || tgt_live[3] && (last || opn || x_named && !tgt_sv || tgt_live[2:0] != 0);
     wire fin = low_seen && tgt_done && whole;
@@ -327,6 +379,14 @@ module nds_apf_host #(
     // never loaded and drops out
     reg [31:0] a_len = 0;
     assign tgt_offset = tgt_sv ? 32'b0 : direct ? a_off : fc[104:73];
+    // (as sv_wd, at a turn of the millisecond: the command has reached the bridge's register by then)
+    localparam bit L_RDW = LINK_FIX >> 14 & LINK_FIX & 1;
+`ifdef HOST_RDW_MUT
+    wire rd_wd = 1'b0;                                                   // (mutant: it stays posted through the state's read-out)
+`else
+    wire rd_wd = L_RDW && fc_hold && ms_end && !tgt_sv && !direct && low_seen && !tgt_ack && !tgt_done && !word_v;
+`endif
+    assign rd_fly = L_RDW && tst == T_RUN && !tgt_sv;
     assign tgt_bridge = tgt_sv ? SAVE_WIN : direct ? DIRECT_WIN : L_TMO ? {FETCH_WIN[31:19], num, 16'b0} : FETCH_WIN;
     assign tgt_length = tgt_sv ? {11'b0, sv_g ? 21'h2_0000 : save_bytes} : direct ? a_len : {17'b0, fc[119:105]};
     wire [2:0] fc_blocks = fc[72:70];
@@ -338,7 +398,7 @@ module nds_apf_host #(
         mark_wr <= 0; tgt_abort <= 0;
         // (the words of the command under way; a new one starts with none)
         if (tst == T_IDLE || tst == T_SVW) begin first <= 0; last <= 0; end
-        else if (word_v) begin first <= first || w_first; last <= last || (first || w_first) && (w_next == tgt_length[20:2] || tgt_length[20:2] == 0); end   // (a file's last 1 to 3 bytes: one word)
+        else if (word_v) begin first <= first || w_first; last <= last || (first || w_first) && (w_end || tgt_length[20:2] == 0); end   // (a file's last 1 to 3 bytes: one word)
         // (under the hold it stands still, but not for a save write the Pocket has taken up: the hold's end waits for that one, nds_ss srv)
 `ifdef HOST_WD_MUT
         if (tst != T_RUN || fc_hold || word_v) wd <= 0;             // (mutant, as before 2026-12-23: the two wait for each other)
@@ -346,11 +406,11 @@ module nds_apf_host #(
 `ifdef HOST_ON_MUT
         if (tst != T_RUN || fc_hold && !(tgt_sv && tgt_ack) || word_v) wd <= 0;     // (mutant: given up and started again under the Pocket's read)
 `else
-        if (tst != T_RUN || ((LINK_FIX >> 11 & 1) != 0 && ss_on ? fc_hold || tgt_sv && tgt_ack : fc_hold && !(tgt_sv && tgt_ack)) || word_v) wd <= 0;
+        if (tst != T_RUN || ((LINK_FIX >> 11 & 1) != 0 && ss_on ? fc_hold && !(L_RDW && tgt_ack && !tgt_sv) || tgt_sv && tgt_ack : fc_hold && !((tgt_sv || L_RDW) && tgt_ack)) || word_v) wd <= 0;
 `endif
 `endif
         else if (turn) wd <= wd + 1'b1;
-        if (tst == T_RUN && tgt_sv) sv_due <= 0; else if (turn && (!sv_slow || &ms[10 +: SV_SLOW]) || sv_slow && sv_dirty) sv_due <= 1;
+        if (tst == T_RUN && tgt_sv) sv_due <= 0; else if (turn && (!sv_slow || slowt) || sv_slow && sv_dirty) sv_due <= 1;
         if (tst == T_IDLE) lost <= 0; else if (f_wr && f_full) lost <= 1;
         if (tst == T_RUN && tgt_sv) gap <= 2'd2; else if (ms_end && gap != 0) gap <= gap - 1'b1;
         if (SAVE_FLUSH != 0 && sv_dirty) begin sv_pend <= 1; sv_pg <= 1; end
@@ -385,12 +445,13 @@ module nds_apf_host #(
             end
             T_RUN: begin
                 if (!tgt_done) begin low_seen <= 1; tgt_read <= 0; tgt_write <= 0; tgt_get <= 0; tgt_open <= 0; end
-                if (fin || L_TMO && turn && wd == 2'd2 && !word_v || sv_wd) begin
+                if (fin || L_TMO && turn && wd == 2'd2 && !word_v || sv_wd || rd_wd) begin
                     err <= !L_TMO ? tgt_err : !fin ? 3'd7 : num != 0 ? tgt_live[2:0] : tgt_err;
                     if (L_TMO && !fin) begin tgt_abort <= 1; tgt_read <= 0; tgt_write <= 0; tgt_get <= 0; tgt_open <= 0; end
                     if (L_TMO && bad) num <= &num ? 3'd1 : num + 1'b1;
                     tgt_sv <= 0; opn <= 0;
-                    tst <= tgt_sv ? T_IDLE : direct ? T_DONE : T_MARK;
+                    tst <= tgt_sv || rd_wd ? T_IDLE : direct ? T_DONE : T_MARK;
+                    if (rd_wd) fc_pending <= 1;
                     if (L_SAVE && tgt_sv) begin
                         sv_try <= sv_wd ? sv_try : sv_bad && sv_try != 2'd3 ? sv_try + 1'b1 : L_KEEP && sv_bad ? 2'd3 : 2'd0;
                         sv_slow <= sv_wd ? sv_slow : L_KEEP && sv_bad && sv_try == 2'd3;

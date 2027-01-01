@@ -12,7 +12,7 @@ module tb_disp_l3x;
   always @(posedge clk) begin vr_rv <= 0; if (rst) begin n <= 0; b <= 0; end else if (ack) begin n <= lat; b <= 4; end else if (n != 0) n <= n - 1; else if (b != 0) begin vr_rv <= 1; b <= b - 1; end end
   wire [31:0] rd; logic [31:0] rd3;
   always @(posedge clk) rd3 <= {8'h1F, 2'b00, 6'h3E, 2'b00, 2'b00, ra3[7:5], 1'b0, 2'b00, ra3[4:0], 1'b0};      // (the 3D line: its x in green and red)
-  nds_disp #(.HBD(1), .TEX_IDXW(7), .OTEX_IDXW(8)) d (.clk, .rst, .vram_wr(1'b0), .w_v(1'b0), .w_arm7(1'b0), .w_vbl(1'b0), .w_chg(1'b0), .w_view(3'd0), .vw_v(1'b0), .vw_blk(18'd0),
+  nds_disp #(.HBD(1), .TEX_IDXW(7), .OTEX_IDXW(8)) d (.clk, .rst, .vram_wr(1'b0), .w_v(1'b0), .w_vis(6'd0), .w_arm7(1'b0), .w_vbl(1'b0), .w_chg(1'b0), .w_view(3'd0), .vw_v(1'b0), .vw_blk(18'd0),
     .l3d_go(go), .l3d_line(), .l3d_raddr(ra), .l3d_rdata(rd), .io_req(req), .io_cpu(1'b0), .io_we(1'b1), .io_be(4'h3), .io_addr(ad), .io_wdata(wd), .io_rdata(),
     .powcnt1(16'h0207), .lcdc_ab(4'd0), .vcount(vc), .line_start(), .irq_vblank(), .irq_hblank(), .irq_vcount(), .dma_vblank(), .dma_hblank(), .dma_dstart(), .dma_dstop(), .dma_mmstop(), .frame_start(),
     .vr_req, .vr_blk(blk), .vr_word(), .vr_ack(ack), .vr_rvalid(vr_rv), .vr_rdata(64'd0),

@@ -125,7 +125,11 @@ module nds_save_read #(
 `else
         pend <= DEFER && !reset && (fl3 || pend || start && sel3 && !fl) && !run3;
 `endif
-        late <= DEFER && !reset && (run3 && strobe && in_st || late && !rd_up);
+`ifdef SAVE_LATE_MUT
+        late <= DEFER && !reset && (run3 && strobe && in_st || late && !rd_up);         // (mutant: only for a run its first read starts)
+`else
+        late <= DEFER && !reset && ((run3 || bridge_addr[9:2] == 0) && strobe && in_st || late && !rd_up);      // (a run's first read can come before its word 0; ring[0] stays for 16 reads)
+`endif
         if (start) open <= DEFER && !fl && !run3;
         else if (strobe && !in_st && !sel3 && !seln) open <= DEFER;
         else if (reset || end_a && ready || tk_d && !tk) open <= 0;

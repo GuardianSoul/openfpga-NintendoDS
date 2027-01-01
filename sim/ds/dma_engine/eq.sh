@@ -2,7 +2,7 @@
 # sim/ds/dma_engine/eq.sh OLD_ROOT [MUTANT]   sys_dma, nds_fabric and nds_vram at the card's parameters with the DMA bundle's
 # at their defaults (off) are the version in OLD_ROOT (git archive REV rtl | tar x), by induction (Yosys, one thread each,
 # in parallel; MODS names them, nds_psram only there). New outputs and inputs (m_pair, dm_pair, c_wack, vr_wack, vr_wpost) are left out: nds_top ties or ignores
-# them. A mutant define (e.g. DMA_REM1_MUT for sys_dma) must leave unproven cells.
+# them; SAMEPORTS=1: OLD_ROOT has every port. A mutant define (e.g. DMA_REM1_MUT for sys_dma) must leave unproven cells.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 Y=build/tools/oss-cad-suite/bin/yosys
@@ -74,7 +74,7 @@ design -stash gold
 $sl ${mut:+-D$mut} $dep $O/$m.gate.sv
 $pre
 rename $m gate
-$(newp $m)
+$([ -n "${SAMEPORTS:-}" ] || newp $m)
 opt -full
 opt_clean -purge
 design -stash gate

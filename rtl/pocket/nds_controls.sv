@@ -3,9 +3,9 @@
 // the maintainer 2026-10-23), on clk_bus.
 //
 // openfpga-PlayStation's SELECT combos (rtl/pocket/psx_pocket_pad_combo.sv, its timers in DS frames,
-// module psx_pocket_pad) with L, R, Y, A, X and B enabled: while SELECT is
+// module psx_pocket_pad) with L, R, A and Y enabled: while SELECT is
 // held, those keys are held back from the game and reported as combos (so the
-// A/B/X/Y press that toggles touch mode never reaches the game); a short
+// A press that toggles touch mode never reaches the game); a short
 // SELECT tap still reaches the game as a pulse, and SELECT held alone passes
 // through. The DS has its own L, R and SELECT, which reach the game outside
 // combos.
@@ -13,9 +13,9 @@
 //   Screen Toggle     (combo_sel[0] = its value != 0) 0: SELECT+L previous layout, SELECT+R next layout; 1: Off.
 //                     (Its L3 option, a docked controller's left stick button, left the menu on 2026-12-01 and the
 //                     logic on 2026-12-19: a saved 2 now acts as Off)
-//   SELECT + A/B/X/Y  On: SELECT + A/B/X/Y touch mode (2026-10-28: two
-//                     switches since #746; Off, those buttons reach the game
-//                     with SELECT)
+//   Touch Toggle      SELECT + A: touch mode; Off, A reaches the game with SELECT (all four face buttons did it until
+//                     2026-12-28, the maintainer: the others are free for other uses. X and B are the game's)
+//   Fast Forward      SELECT + Y switches it, or runs it while held; Off, Y reaches the game with SELECT
 //   Touch: Mark Points  a check. The firmware (sw/scpu/cache.c) owns it: turned on it asks for each button in turn
 //                     (turned off it forgets the points), records the points and keeps them on the SD card. Hardware only holds
 //                     "setup runs" (setup): touch mode, the bottom screen alone, and the face buttons, the D-pad and
@@ -26,7 +26,7 @@
 // layout_set (a layout chosen from the menu, applied at once) has no menu
 // entry since #217: core_top_ds ties it to none.
 // Layouts: stacked -> top only -> bottom only -> stacked (SELECT+R; SELECT+L
-// the other way round). SELECT + L + R resets to stacked. With Screen Mode Picture
+// the other way round). SELECT + L + R goes to stacked, and from there back to the single screen shown last. With Screen Mode Picture
 // in Picture (the maintainer 2026-12-21) SELECT+L and SELECT+R each swap the screens,
 // SELECT + L + R hides or shows the small one and, while it shows, SELECT + the
 // D-pad moves it that way and SELECT + START makes it a step more transparent, round again after 100%
@@ -35,7 +35,7 @@
 // SELECT+R each swap the large screen (the maintainer 2026-12-19: presses alternate top, bottom, top), SELECT + L + R hides or shows
 // the other one (the maintainer 2026-12-24; the large one is then alone, as Picture in Picture with its small screen hidden).
 // All three act when the shoulders come up, so L then R is the pair, never a step.
-// Touch mode (SELECT + A/B/X/Y): the D-pad moves a
+// Touch mode (SELECT + A): the D-pad moves a
 // cursor over the bottom screen (clamped to 256 x 192); each face button is,
 // by its gest setting, a game button (Button: reaches the game), the pen at
 // the cursor (Touch: down while held, A's default) or a gesture drawn from
@@ -49,7 +49,7 @@
 //   Swipe Up/Left/Down/Right  96 px from the cursor in 12 frames (13 points, 8 px
 //                        apart; TWEWY's Pyrokinesis casts nothing from 48 px)
 // Top only (2026-10-28): the normal controls. No touch, cursor or pen;
-// SELECT + A/B/X/Y are no combos there (the button reaches the game); only
+// SELECT + A is no combo there (the button reaches the game); only
 // SELECT+L/R still change the layout. Touch mode's state is kept and applies
 // again when a layout with the bottom screen returns.
 // A docked analog controller (APF type 3 in cont1_key[31:28]; other types
@@ -110,12 +110,15 @@ module nds_controls #(
     output reg [2:0] pip_pos = 1,           // its place, clockwise: 0 bottom right, 1 bottom (the start), 2 bottom left, 3 left, 4 top
                                             // left, 5 top, 6 top right, 7 right
     output reg [2:0] pip_alpha = 0,         // its transparency, in quarters (4, 100%: not drawn, its place kept)
+    input wire [1:0] ff_sel,                // Fast Forward: 0 off, [0] SELECT + Y switches it on and off, [1] while it is held
+    output reg ff = 0,                      // the player wants it (nds_ff)
     output reg [1:0] layout = 0,            // 0 stacked, 1 top only, 2 bottom only
     output wire touch,                      // touch mode, in effect (not in top only)
     output wire cursor,                     // draw the cursor
     output wire pen,
     output wire [7:0] cur_x, cur_y,         // the cursor (FW = 1: the pen's point)
     output wire [7:0] pen_x, pen_y,         // where the pen touches and the cursor is drawn: the cursor, or a gesture's point
+    output reg blow = 0,                    // a Blow button is held: the DS's microphone hears blowing (nds_spi)
     output wire [15:0] ds_keys,
     // FW = 1: SERV's registers (nds_cart_scpu, clk)
     input wire pen_take,                    // one pulse per DS frame, clear of the games' touch reads: the pen changes here
@@ -147,17 +150,29 @@ module nds_controls #(
     wire [15:0] buttons;
     wire [5:0] combos;
     wire [3:0] docked, dpc;                 // dpc: SELECT + the D-pad (Picture in Picture)
-    wire stc;                               // SELECT + START, there too
+    wire stc, yc;                           // SELECT + START, there too; SELECT + Y
     psx_pocket_pad pad (.clk1x(clk), .reset_n(!reset), .apf_keys(apf_keys), .tick(frame),
-        .combo_enable({{4{!combo_sel[1]}}, {2{!combo_sel[0]}}}),
-        .dpad_combo_enable(pip_on && !pip_hid && !combo_sel[0]), .dpad_pass(!touch || dpad == 2'd0), .buttons(buttons), .combos(combos), .dpad_combos(dpc), .start_combo(stc), .docked(docked));
+        .combo_enable({2'b00, !combo_sel[1], 1'b0, {2{!combo_sel[0]}}}),
+        .dpad_combo_enable(pip_on && !pip_hid && !combo_sel[0]), .y_combo_enable(|ff_sel), .dpad_pass(!touch || dpad == 2'd0), .buttons(buttons), .combos(combos), .dpad_combos(dpc), .start_combo(stc), .y_combo(yc), .docked(docked));
     reg dpc_q = 0;                          // one step a press
     wire dp_go = |dpc && !dpc_q;
     // SELECT + START acts when START comes up (a soft reset's START reaches the game instead: buttons[START])
     reg stc_q = 0;
     wire st_go = stc_q && !stc && !buttons[START];
+    // Fast Forward (2026-12-27; on SELECT + Y since 2026-12-28, his idea: no other shortcut has it), or a docked controller's
+    // R2: a press switches it, or it runs while Y (SELECT may come up) or R2 is held
+    reg ffk_q = 0;
+    wire ffk = yc || docked[1];
+    always @(posedge clk) begin
+        ffk_q <= ffk;
+`ifdef CTL_FF_MUT
+        ff <= !reset && (ff_sel[1] ? ffk : ff ^ (ffk && !ffk_q));   // (mutant: the switch works while it is Off)
+`else
+        ff <= !reset && (ff_sel[1] ? ffk : ff_sel[0] && ff ^ (ffk && !ffk_q));
+`endif
+    end
     // combos: [0] SELECT + L, [1] SELECT + R, [2] Y, [3] A, [4] X, [5] B
-    wire c_touch = |combos[5:2];
+    wire c_touch = combos[3];
     // the shoulders with SELECT: sh collects which were down; what they mean is known when both are up. START with
     // SELECT ends the combos (the pad passes everything to the game: L + R + START + SELECT is the games' soft reset), so
     // what was collected is dropped without acting
@@ -194,6 +209,9 @@ module nds_controls #(
     reg c_touch_q = 0;
     wire touch_tgl = c_touch && !c_touch_q;
     reg [1:0] layout_q = 0;                 // the menu's layout last applied
+    // SELECT + L + R: to the stacked screens, and from them back to the one screen shown last (2026-12-28), the top one at first
+    reg one_bot = 0;
+    always @(posedge clk) if (reset) one_bot <= 0; else if (layout != 2'd0) one_bot <= layout[1];
     wire set_start = io_we1 && io_wd[14];   // the firmware starts setup
     wire touch_up = (touch_tgl || set_start) && !touch_on;   // touch mode switched on (FW = 0: the cursor's idle count resets)
     always @(posedge clk) begin
@@ -210,7 +228,7 @@ module nds_controls #(
                 if (dp_go) pip_pos <= pip_move(pip_pos, dpc);
                 if (st_go) pip_alpha <= pip_alpha[2] ? 3'd0 : pip_alpha + 1'b1;
             end
-            else if (act_r) layout <= 2'd0;
+            else if (act_r) layout <= layout != 2'd0 || setup ? 2'd0 : one_bot ? 2'd2 : 2'd1;
             else if (act_n) layout <= layout == 2'd2 ? 2'd0 : layout + 1'b1;
             else if (act_p) layout <= layout == 2'd0 ? 2'd2 : layout - 1'b1;
             if (act_n || act_p || act_r || dp_go || st_go || set_new && layout_set != layout_q) begin back_top <= 0; back_hid <= 0; end
@@ -233,13 +251,16 @@ module nds_controls #(
     // button and its point (step)
     wire [3:0] fb = keys[7:4];              // A, B, X, Y
     reg g_act = 0;
+    wire [3:0] g_blow;                      // is Blow (9, the one code with bits 3 and 0; no pen, no point, no gesture)
+    always @(posedge clk) blow <= !reset && touch && !setup && |(fb & g_blow);
     wire [3:0] g_on, g_pen, g_gest;         // the button doesn't reach the game; is the pen; draws a gesture
     genvar gi;
     generate
         for (gi = 0; gi < 4; gi = gi + 1) begin : gb
             assign g_on[gi] = gest[4 * gi +: 4] != 4'd0 || setup;   // (setup: the press that records a point only does that)
             assign g_pen[gi] = gest[4 * gi +: 4] == 4'd1;
-            assign g_gest[gi] = gest[4 * gi +: 4] != 4'd0 && gest[4 * gi +: 4] != 4'd1;   // 2..8 draw; 0 None, 1 Touch do not
+            assign g_blow[gi] = gest[4 * gi + 3] && gest[4 * gi];
+            assign g_gest[gi] = gest[4 * gi +: 4] != 4'd0 && gest[4 * gi +: 4] != 4'd1 && !g_blow[gi];   // 2..8 draw; 0 None, 1 Touch, 9 Blow do not
         end
     endgenerate
     wire shown;                             // the cursor was used in the last 180 DS frames
@@ -408,7 +429,7 @@ module nds_controls #(
                    {cursor_stick, apf_joy[15:11], |apf_joy[10:8], apf_joy[7:3], |apf_joy[2:0], snap[9:0]};
     assign io_pen = snap[10];
     end endgenerate
-    assign cursor = !top_only && (touch || ana) && shown;
+    assign cursor = !top_only && (touch || ana) && (shown || blow);      // (Blow shows it, as a microphone)
     // in touch mode the buttons that touch and the D-pad (it drives the cursor) are held back from the game; with
     // Touch: D-Pad Cursor None the D-pad is the game's, except in setup, which needs it
     assign ds_keys = touch ? keys & ~{setup, 7'd0, g_on, dpad == 2'd0 && !setup ? 4'h0 : 4'hF} : keys;

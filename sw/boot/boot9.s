@@ -58,17 +58,20 @@ arm9_boot:
         ldr     r1, =0x0202
         str     r1, [r10, #0x304]
         mov     r1, r10
-        add     r2, r1, #0x58
-        bl      regclr1
-        str     r0, [r1, #0x14]         @ 0x6C
+        bl      regclr60                @ (r0 = 0; 0x58-0x5F: no registers)
+        str     r0, [r1, #0x0C]         @ 0x6C
         add     r1, r10, #0x1000
-        add     r2, r1, #0x58
-        bl      regclr1
-        str     r0, [r1, #0x14]         @ 0x106C
+        bl      regclr60
+        str     r0, [r1, #0x0C]         @ 0x106C
+        @ the 3D unit's in a RAM (nds_gpu3d CR_RAM): ALPHA_TEST_REF, CLEAR_COLOR, CLEAR_DEPTH (set below), FOG_COLOR, FOG_OFFSET;
+        @ the fog table and half the toon table with them
+        add     r1, r10, #0x340
+        bl      regclr60
         str     r0, [r10, #0x304]
         ldr     r1, =0x7FFF             @ DISP_1DOT_DEPTH's is 0x7FFF after a reset
         add     r2, r10, #0x600
         strh    r1, [r2, #0x10]
+        str     r1, [r10, #0x354]       @ CLEAR_DEPTH too: with 0 a game that never sets it shows no 3D (Umihara Kawase)
         mov     r0, #0x42
         mcr     p15, 0, r0, c2, c0, 0
         mcr     p15, 0, r0, c2, c0, 1

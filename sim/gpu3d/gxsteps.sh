@@ -12,6 +12,21 @@
 #   nalu (next with the microcode's ALU of 17 bits, image up3my; tools/gxasm/nycheck.py first)
 #   STEPh: STEP with the front waiting for the finish unit's records from the second job behind them on (LHLD)
 #   STEPs1: STEP with one search for a packed command word's next command (gpu3d_gxfront SRCH1, core_top_ds GX_SRCH1)
+#   c93: NDSPlay093's switches, all of them; STEPx1: STEP with TEXIMAGE_PARAM in one word (TX1)
+#   STEPxy: STEP with a clipped vertex's X, Y and W rounded as the DS's (CLXY; the reference: cliptu.patch, env CLIPXY=1)
+#   STEPf2: STEP (with fs and bt) with Fill Screen of 230 real lines (F230, image up3mz7; the reference: tools/melonds-census/fill230.patch)
+#   STEPmr: STEP (with ts) with the matrices read from a copy of their words (MRS)
+#   STEPf2r, STEPf2s: STEPf2 with a game reading the DS's matrix (F230R), and with Fill + Stretch too (F230S; the reference: fill-stretch.patch). STEPf2 stands before mr: ...tsf2rmr
+#   STEPbt: STEP (with fs) with a BOX_TEST at the DS's time (BOXT, image up3mz6)
+#   STEPfs: STEP with Fill Screen (gpu3d_gxeng FILL, image up3mz5; tb_geom --fill, the reference: tools/melonds-census/fill3d.patch)
+#   STEPoc: STEP with the vertex groups' outcodes in one MLAB (gpu3d_gxeng OCM), the same clocks (gxcmp.py compares two builds)
+#   STEPts: STEP with the test results' halves in one M10K (gpu3d_gxeng TS1); STEPwq: STEP with the word queue in 40 bits (WQ40); the same clocks
+#   STEPlf: STEPrf with the light's bits of red (LFR; the reference: cliptu.patch, env LITFRAC=1)
+#   STEPrf: STEP with a clipped vertex's red from (c << 12) | 0FFh (CLRF; the reference: cliptu.patch, env CLIPRF=1)
+#   STEPtu: STEP with a clipped vertex's texture coordinates rounded up (CLTU; the reference needs the same rule: melonds-census ds-rules-geom.patch DS_RULE_CLIPTU)
+#   STEPm3: STEP (with sw) with IDENTITY, SHININESS, POS_TEST and VEC_TEST at the DS's rate (CM3)
+#   STEPsw: STEP with a swap's sort before its VBlank (PSW); STEPpt: STEP with the polygons' time in the cost model (PTM)
+#   c95: NDSPlay095's switches; STEPcm: STEP with VIEWPORT, SHININESS and a BOX_TEST outside the view at the DS's rate (CM2)
 #   STEPt8: STEP with CWR (gpu3d_gxclip1), PWS and APA, the same clocks
 #   STEPt7: STEP with gpu3d_gxclip1 CWN, the same clocks
 #   STEPt6: STEP with three more (gpu3d_gxeng HC0R, VPE and gpu3d_gxlight3 LTM), the same clocks
@@ -24,7 +39,7 @@ REL="-GEPV=1 -GBEGF=1 -GFBS=1 -GMXF=1 -GBEGS=1 -GDSCOST=1 -GLFU=1 -GFDIV=1 -GPFM
 LIGHT="$REL -GLPIPE=1 -GLSTATE=1"
 SMALL="-GTXW=1 -GTGN=1 -GMXH=1 -GMPC=1"
 FULL0="$LIGHT -GVMM=1 -GCLU=1 -GDSCNT=1 -GCULU=1 -GTGN=1 -GTG3=1 -GMXH=1 -GMPC=1 -GBSYE=1 -GM32=1"
-args() { case $1 in *h) echo "$(args "${1%h}") -GLHLD=1";; *t8) echo "$(args "${1%t8}") -GCWR=1 -GPWS=1 -GAPA=1";; *t7) echo "$(args "${1%t7}") -GCWN=1";; *t6) echo "$(args "${1%t6}") -GHC0R=1 -GVPE=1 -GLTM=1";; *t5) echo "$(args "${1%t5}") -GLFP=1 -GC0R=1";; *s1) echo "$(args "${1%s1}") -GSRCH1=1";; *tc) echo "$(args "${1%tc}") -GFWT=1 -GRFA2=1";; rel) echo "$REL";; light) echo "$LIGHT";; small) echo "$REL $SMALL";; tiny) echo "$REL -GTXW=1 -GMXH=1";; lsmall) echo "$LIGHT $SMALL -GLVO=1";; full0) echo "$FULL0";; full) echo "$FULL0 -GCUL1=1 -GCLU1=1";; next) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1";; nalu) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1 -GNALU=1";; dsa) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1 -GNALU=1 -GDSA=1";; *) echo "no step $1" >&2; return 1;; esac; }
+args() { case $1 in *f2s) echo "$(args "${1%s}r") -GF230S=1";; *mr) echo "$(args "${1%mr}") -GMRS=1";; *f2r) echo "$(args "${1%r}") -GF230R=1";; *f2) echo "$(args "${1%f2}") -GF230=1";; *bt) echo "$(args "${1%bt}") -GBOXT=1";; *fs) echo "$(args "${1%fs}") -GFILL=1";; *ts) echo "$(args "${1%ts}") -GTS1=1";; *wq) echo "$(args "${1%wq}") -GWQ40=1";; *oc) echo "$(args "${1%oc}") -GOCM=1";; *xy) echo "$(args "${1%xy}") -GCLXY=1";; *lf) echo "$(args "${1%lf}") -GLFR=1";; *rf) echo "$(args "${1%rf}") -GCLRF=1";; *tu) echo "$(args "${1%tu}") -GCLTU=1";; *m3) echo "$(args "${1%m3}") -GCM3=1";; *pt) echo "$(args "${1%pt}") -GPTM=1";; *sw) echo "$(args "${1%sw}") -GPSW=1";; *cm) echo "$(args "${1%cm}") -GCM2=1";; c95) args c93x1g6cf;; *cf) echo "$(args "${1%cf}") -GCUF=1";; *g5) echo "$(args "${1%g5}") -GSTG=5";; *g6) echo "$(args "${1%g6}") -GSTG=6";; *x1) echo "$(args "${1%x1}") -GTX1=1";; c93) args dsatcs1t5t6t7t8;; *h) echo "$(args "${1%h}") -GLHLD=1";; *t8) echo "$(args "${1%t8}") -GCWR=1 -GPWS=1 -GAPA=1";; *t7) echo "$(args "${1%t7}") -GCWN=1";; *t6) echo "$(args "${1%t6}") -GHC0R=1 -GVPE=1 -GLTM=1";; *t5) echo "$(args "${1%t5}") -GLFP=1 -GC0R=1";; *s1) echo "$(args "${1%s1}") -GSRCH1=1";; *tc) echo "$(args "${1%tc}") -GFWT=1 -GRFA2=1";; rel) echo "$REL";; light) echo "$LIGHT";; small) echo "$REL $SMALL";; tiny) echo "$REL -GTXW=1 -GMXH=1";; lsmall) echo "$LIGHT $SMALL -GLVO=1";; full0) echo "$FULL0";; full) echo "$FULL0 -GCUL1=1 -GCLU1=1";; next) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1";; nalu) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1 -GNALU=1";; dsa) echo "$FULL0 -GCUL1=1 -GCLU1=1 -GLVO=1 -GTXW=1 -GMTF=1 -GNALU=1 -GDSA=1";; *) echo "no step $1" >&2; return 1;; esac; }
 mk() { # SRC NAME ARGS...
   make -C "$1" "${@:4}" GEOM_BUILD=$W/build/gxsteps/$2 GEOM_DSCLIP=1 GEOM_MELON=${GEOM_MELON:-/home/user/Git/NDS_Pocket/build/census-melonds} GEOM_FF=1 GEOM_LUNIT=1 GEOM_VFIN=2 GEOM_USORT=1 GEOM_PAR=3 GEOM_SPILL=0 \
     GEOM_G="-GEAW=10 -GDIV_P2X=0 -GFF_VTX=1 -GFF_TC1=1 -GFU_ZSH=1 -GFU_BG=1 -GMS=1 -GSPLIT=1 -GRF_PUMP=1 -GRF_W2=1 -CFLAGS -DGEOM_RF_PUMP $3 -CFLAGS -DGEOM_LFU" $W/build/gxsteps/$2/obj-lu-vf2-ff-par3/Vgpu3d_geom; }

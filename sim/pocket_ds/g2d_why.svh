@@ -28,8 +28,26 @@
     integer gw_line = 0;
     longint gw_b [16];
     bit gw_of = 0, gw_ocl = 0;
+    // G2DB,<line>,<blocks>,<n>,<sum>,<worst>,<latency sum>,<worst latency>: per line job the 2D blocks whose data ended in it;
+    // of those accepted before the block before them had ended (n): the clocks between the two ends (what tb_gpu2d
+    // calls --dcyc); and request to last beat over all blocks
+    longint gb_rq = 0, gb_req [$], gb_ack [$], gb_end = 0;
+    bit     gb_p = 0;
+    integer gb_beat = 0, gb_n = 0, gb_b = 0, gb_s = 0, gb_w = 0, gb_l = 0, gb_lw = 0;
     always @(posedge dut.clk_sys) if (gw_fd != 0) begin
         gw_cyc++;
+        if (`GW_3.u_arb.a_req && !gb_p) begin gb_p = 1; gb_rq = gw_cyc; end
+        if (`GW_3.u_arb.a_rvalid && gb_ack.size() != 0) begin
+            gb_beat++;
+            if (gb_beat == 4) begin
+                longint r, k; int d, l;
+                gb_beat = 0; r = gb_req.pop_front(); k = gb_ack.pop_front(); l = int'(gw_cyc - r); d = int'(gw_cyc - gb_end);
+                gb_n++; gb_l += l; if (l > gb_lw) gb_lw = l;
+                if (k <= gb_end) begin gb_b++; gb_s += d; if (d > gb_w) gb_w = d; end
+                gb_end = gw_cyc;
+            end
+        end
+        if (`GW_3.u_arb.a_req && `GW_3.u_arb.a_ack) begin gb_req.push_back(gb_rq); gb_ack.push_back(gw_cyc); gb_p = 0; end
         if (`GW_3.u_gpu3d.so_done && !gw_so) begin gw_sw++; $fdisplay(gw_fd, "SWAP,%0d,%0d", gw_cyc, gw_sw); end
         gw_so = `GW_3.u_gpu3d.so_done;
         if (dut.ds.line_start && dut.ds.vcount == 9'd0) $fdisplay(gw_fd, "DSF,%0d", gw_cyc);
@@ -73,6 +91,8 @@
             end
             if (`GW_D.q != 3'd4 && !`GW_D.bg_busy && !`GW_D.obj_busy && !`GW_D.bg_start && !`GW_D.obj_start) begin
                 gw_on = 0;
+                $fdisplay(gw_fd, "G2DB,%0d,%0d,%0d,%0d,%0d,%0d,%0d", gw_line, gb_n, gb_b, gb_s, gb_w, gb_l, gb_lw);
+                gb_n = 0; gb_b = 0; gb_s = 0; gb_w = 0; gb_l = 0; gb_lw = 0;
                 if (gw_late || gw_all)
                     $fdisplay(gw_fd, "G2DJ,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
                         gw_cyc, gw_line, gw_late, gw_st, gw_cyc - gw_st, gw_cyc - gw_lt, gw_b[0], gw_b[1],
@@ -147,3 +167,28 @@
         $fdisplay(gw_fd, "HBP,%0d,%0d,%0d,%0d,%0d,%0d,%0d", gw_cyc, dut.ds.vcount, `GW_D.q_line, `GW_D.q, `GW_D.bg_busy, e, r);
     end
     final if (gw_fd != 0) $display("g2dwhy HBlank DMA starts lost (channel still running): %0d", gw_hlost);
+// +g2dvw=FILE: when the game writes background VRAM: V,<video frame>,<vcount>,<view 0 A BG 1 B BG 4 LCDC>,<writes>,<lowest>,<highest>
+// 32-byte block (vc_addr[20:5]) once per DS line and view, the writes posted by the fabric (vc_wpost) included; and
+// S,<video frame>,<vcount>,<vol> when the 2D engine's volatile engines {B, A} change
+    integer gv_fd = 0; string gv_fn;
+    initial if ($value$plusargs("g2dvw=%s", gv_fn)) gv_fd = $fopen(gv_fn, "w");
+    int gv_n [3]; int gv_lo [3], gv_hi [3]; logic [8:0] gv_vc = 0; int gv_f = 0; logic [1:0] gv_vol = 0;
+    always @(posedge dut.clk_sys) if (gv_fd != 0) begin
+        if (dut.ds.vcount != gv_vc) begin
+            for (int i = 0; i < 3; i++) begin
+                if (gv_n[i] != 0) $fdisplay(gv_fd, "V,%0d,%0d,%0d,%0d,%0d,%0d", gv_f, gv_vc, i == 2 ? 4 : i, gv_n[i], gv_lo[i], gv_hi[i]);
+                gv_n[i] = 0;
+            end
+            gv_vc = dut.ds.vcount; gv_f = v_frames;
+        end
+        if (dut.ds.vc_wr) begin
+            automatic int k = dut.ds.vc_addr[23] ? 2 : dut.ds.vc_addr[22] ? -1 : int'(dut.ds.vc_addr[21]);
+            automatic int b = int'(dut.ds.vc_addr[20:5]);
+            if (k >= 0) begin
+                if (gv_n[k] == 0 || b < gv_lo[k]) gv_lo[k] = b;
+                if (gv_n[k] == 0 || b > gv_hi[k]) gv_hi[k] = b;
+                gv_n[k]++;
+            end
+        end
+        if (`GW_D.u_gpu2d.u_bg.vol !== gv_vol) begin gv_vol = `GW_D.u_gpu2d.u_bg.vol; $fdisplay(gv_fd, "S,%0d,%0d,%b", v_frames, dut.ds.vcount, gv_vol); end
+    end

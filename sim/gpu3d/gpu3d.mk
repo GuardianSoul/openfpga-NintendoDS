@@ -32,11 +32,12 @@ $(G3D_BUILD)/golden/%: $(MELONDS)/src/%
 # the golden is melonDS with the DS-verified rules (AGENTS.md:
 # tools/melonds-census/ds-rules.patch, the census build's too); -DMELONDS_STOCK
 # (test-gpu3d-stock) compiles them out
-$(G3D_BUILD)/golden/GPU3D_Soft.cpp: $(MELONDS)/src/GPU3D_Soft.cpp $(MELONDS)/src/GPU3D_Soft.h tools/melonds-census/ds-rules.patch sim/gpu3d/golden_hooks.py
+$(G3D_BUILD)/golden/GPU3D_Soft.cpp: $(MELONDS)/src/GPU3D_Soft.cpp $(MELONDS)/src/GPU3D_Soft.h tools/melonds-census/ds-rules.patch sim/gpu3d/golden_hooks.py sim/gpu3d/golden_rules.py
 	@mkdir -p $(dir $@)
 	cp $(MELONDS)/src/GPU3D_Soft.cpp $(MELONDS)/src/GPU3D_Soft.h $(dir $@)
 	patch -s -p2 -d $(dir $@) < tools/melonds-census/ds-rules.patch
 	python3 sim/gpu3d/golden_hooks.py $@
+	python3 sim/gpu3d/golden_rules.py $@
 	touch $(dir $@)GPU3D_Soft.h   # newer than the hooked .cpp: the copy rule must not replace it
 $(G3D_BUILD)/golden/GPU3D_Soft.h: $(G3D_BUILD)/golden/GPU3D_Soft.cpp
 

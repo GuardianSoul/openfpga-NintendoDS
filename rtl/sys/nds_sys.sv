@@ -18,7 +18,15 @@ module nds_sys #(
     parameter logic [31:0] IF_PUT9 = 32'd0, IF_PUT7 = 32'd0,    // sys_irq PUT, a CPU each
     parameter bit DMA_FAST = 0,
     parameter bit DMA_FILL1 = 0,
+    parameter bit DMA_RST = 0,          // sys_dma RST: a channel enabled again takes CNT's count, not a stopped run's rest
+    parameter bit DMA_CLR = 0,          // sys_dma CLR: CNT written 0 as the channel starts ends it, not a run of 2,097,152 units
+    parameter bit DMA_NXT = 0,          // sys_dma NXT: 2 clocks between two channels, for 6
+    parameter bit DMA_P7F = 0,          // sys_dma P7F: DMAs of both CPUs in main RAM by EXMEMCNT bit 15 (dma_prio7)
+    parameter integer DMA_OPN = 0,      // sys_dma OPN: clocks before the first unit out of main RAM
+    parameter bit DMA_RUN = 0,          // sys_dma RUN: m_sfix, m_dfix an address that does not count up
+    parameter bit DMA_HBN = 0,          // sys_dma HBN: HBlank DMAs into main RAM and WRAM start on dma_trig9_now
     parameter bit DMA_HBM = 0,          // sys_dma HBM: HBlank DMAs into palette, VRAM and OAM start on dma_trig9_hbm
+    parameter bit DMA_LQ = 0,           // sys_dma LQ (nds_disp LQ): and those out of VRAM; dma_m_run
     parameter bit DMA_PAIR = 0,         // sys_dma PAIR: two word-aligned 16-bit units as one request (m_pair)
     parameter bit DMA_UALL = 0,         // sys_dma UALL (nds_fabric DMA_UALL): every ARM9 unit with a DS route as one request        // sys_dma FILL1: a fill-word run reads its word once         // sys_dma FAST: combined main-RAM units (m_unit, m_dst)
     parameter bit DMA_HBA  = 0,         // sys_dma HBA: the held HBlank DMA pulse starts only channels enabled at its HBlank
@@ -27,14 +35,25 @@ module nds_sys #(
     // RG1: u_regs also holds the two IPC FIFOs (sys_ipc XR) and nds_io's mirror of its CPU-written registers (nds_io MR_X, the mx_*
     // ports): two M10Ks and two legs of the read path less. All three have the one I/O port, so a clock never has two of them
     parameter bit RG1      = 0,
+    // RGL (with RG1): u_regs' two blocks are 256 words deep and 56 are used. The first one then holds the high words too, at {1, row}, so what the CPU
+    // reads comes from it alone and nothing chooses a half behind it; the second one still holds the high words of a row for the DMA, which reads both in one clock
+    parameter bit RGL      = 0,
+    parameter bit IPC_DS   = 0,         // sys_ipc EMPTY_DS: a read of an empty FIFO as the DS's (R422)
     // RDZ (nds_io RDZ): io_rdata is 0 but in the clock after sys_rd, nds_io's read of a word from here
     parameter bit RDZ      = 0,
+    parameter bit DVD      = 0,         // sys_math: the divider and the root start with the DS's bus cycle (R413; with SQD)
+    parameter bit RM1      = 0,         // sys_math1 (MA1, with DVD): the remainder's two words in the root's RAM, a block less
+    parameter bit NP1      = 0,         // sys_math1 (MA1, with SQD and DVD): the dividend and the root's operand in one RAM, a block less
+    parameter bit DN1      = 0,         // sys_math1 (MA1, with RM1): the divisor's halves in one RAM and a register, a block less
+    parameter bit SQD      = 0,         // sys_math: a root is busy for the DS's time (R413)
     parameter bit MA1      = 0          // sys_math1: the divider's dividend and quotient through RAMs a bit a clock (two M10Ks more, 60 registers and their selects less)
 ) (
     input  logic        clk,
     input  logic        clk2,           // PUMP: 2 x clk, phase 0 (else unused)
     input  logic        rst,
     input  logic        tick,
+    input  logic        slp,            // the DS sleeps (nds_top SLEEP_DS): the timers and the sound's step stand still
+    input  logic        ph,             // DVD: the second clock of a bus cycle (nds_vslot)
     // register port
     input  logic        io_req,
     input  logic        io_pre,     // io_req without the GX hold, which never holds a timer access: the timers' visit, off g_busy's path
@@ -61,6 +80,8 @@ module nds_sys #(
     // DMA events
     input  logic [7:1]  dma_trig9,
     input  logic        dma_hb_wait,    // nds_disp HBD: a passed HBlank's DMA pulse is still to come
+    input  logic        dma_trig9_now,  // DMA_HBN
+    input  logic        dma_prio7,      // DMA_P7F
     input  logic        dma_trig9_hbm,  // DMA_HBM (0: ignored)
     input  logic        dma_gx_low,
     input  logic [7:1]  dma_stop9,
@@ -74,6 +95,8 @@ module nds_sys #(
     output logic [31:0] m_src,
     output logic        m_unit,
     output logic [31:0] m_dst,
+    output logic        m_sfix,     // sys_dma m_sfix: the run's source address is fixed
+    output logic        m_dfix,     // sys_dma m_dfix
     output logic        m_pair,     // DMA_PAIR: the request is two 16-bit units
     output logic [1:0] m_ln,       // sys_dma m_ln
     output logic        m_more,
@@ -82,6 +105,7 @@ module nds_sys #(
     input  logic [31:0] m_rdata,
     output logic [1:0]  dma_busy,
     output logic        dma_hb_run,     // sys_dma hb_run
+    output logic        dma_m_run, dma_m_pend,      // sys_dma m_run, m_pend
     // interrupts: external sources as pulses (VBlank, HBlank, VCount, RTC,
     // keypad, card, GX FIFO, SPI, ...), the CPUs' IRQ lines out
     input  logic [31:0] irq_ext9,
@@ -90,6 +114,7 @@ module nds_sys #(
     output logic        f1024,          // the timers' F/1024 tick (sound's output step)
     output logic        irq9,
     output logic        irq7,
+    output logic [31:0] i7_ime, i7_ie, i7_if,   // the ARM7's IME, IE, IF now (nds_arm7_port QR)
     output logic        wake7,          // IE & IF of the ARM7, not gated by IME (a HALTCNT halt ends)
     output logic        math_late,  // simulation check
     output logic [7:0]  dbg_dma_run, // test bench
@@ -186,7 +211,8 @@ module nds_sys #(
     logic        ipc_we;            // RG1: a FIFO push or clear, and the access's FIFO word
     logic [4:0]  ipc_a;
     wire         ms     = RG1 && mx_sel;
-    wire         ip     = RG1 && !mx_sel && (d_send || d_recv || d_cnt);
+    wire         ip_clr = !IPC_DS && d_cnt;          // (IPC_DS: a clear writes no word)
+    wire         ip     = RG1 && !mx_sel && (d_send || d_recv || ip_clr);
     wire         cpu_rg = RG1 ? mx_req && !io_we || rd && (rg_hit || d_recv) : rd && rg_hit;
     // (not double-pumped: the DMA reads both halves in one clock and the CPU
     // read takes its lane straight into the fabric's read mux, so a pumped
@@ -198,11 +224,11 @@ module nds_sys #(
         ca = {1'b0, io_cpu, rg_idx}; ch = rg_lane;
         if (ms) begin ca = {3'b110, mx_i[3:1]}; ch = mx_i[0]; end
         else if (ip) begin
-            ca = {2'b10, ipc_a[4], d_cnt ? 3'd0 : ipc_a[3:1]};           // (a clear zeroes entry 0)
+            ca = {2'b10, ipc_a[4], ip_clr ? 3'd0 : ipc_a[3:1]};           // (a clear zeroes entry 0)
 `ifdef SYS_RG1_HALF_MUT
             ch = 1'b0;                                                   // (mutant: entries 2n and 2n + 1 are one word)
 `else
-            ch = !d_cnt && ipc_a[0];
+            ch = !ip_clr && ipc_a[0];
 `endif
         end
     end
@@ -216,15 +242,38 @@ module nds_sys #(
     // a halfword SEND doubles, IPCFIFOCNT's word is a clear's 0. (Neither needs !mx_sel: nds_io's words whose address reads as
     // one of these here are no mirror words and write no byte)
     wire  [31:0] c_wd = {RG1 && d_send && io_be == 4'b0011 ? io_wdata[15:0] : io_wdata[31:16], io_wdata[15:0]}
-                        & c_mk & {32{!(RG1 && d_cnt)}} & (d_tmr && !ms ? 32'hFFC7_FFFF : 32'hFFFF_FFFF);
-    sys_ram64be #(.AW(RG1 ? 6 : 5)) u_regs (.clk, .we(c_we), .waddr(ca[4 + 32'(RG1):0]),
+                        & c_mk & {32{!(RG1 && ip_clr)}} & (d_tmr && !ms ? 32'hFFC7_FFFF : 32'hFFFF_FFFF);
+    // (u_regs in no generate block and by its old name also with RGL, which leaves it unread and so out of the core: the lists of paths name it.
+    //  build_ds.sh's "one clock" list, the memories whose write address is the fabric's on every clock, has u_lo and u_hi as well)
+    localparam bit RL = RGL && RG1;
+    // synthesis translate_off
+    initial if (RGL && !RG1) $fatal(1, "nds_sys: RGL needs RG1");
+    // synthesis translate_on
+    wire [63:0] rg_w;
+    sys_ram64be #(.AW(RG1 ? 6 : 5)) u_regs (.clk, .we(c_we && !RL), .waddr(ca[4 + 32'(RG1):0]),
         .be(ch ? {c_be, 4'h0} : {4'h0, c_be}), .wdata({2{c_wd}}),
-        .raddr(cpu_rg ? ca[4 + 32'(RG1):0] : (5 + 32'(RG1))'(dma_raddr)), .rdata(reg_rd));
+        .raddr(cpu_rg ? ca[4 + 32'(RG1):0] : (5 + 32'(RG1))'(dma_raddr)), .rdata(rg_w));
+    generate if (RL) begin : g_rgl
+`ifdef SYS_RGL_HI_MUT
+        wire hi_we = c_we;                                              // (mutant: a low word also lands in the high words' block)
+`else
+        wire hi_we = c_we && ch;
+`endif
+`ifdef SYS_RGL_ROW_MUT
+        wire [6:0] ra = {ch, cpu_rg ? ca : {1'b0, dma_raddr}};          // (mutant: the DMA's low word from the CPU's half)
+`else
+        wire [6:0] ra = cpu_rg ? {ch, ca} : {2'b00, dma_raddr};
+`endif
+        sys_ram32bz #(.AW(7)) u_lo (.clk, .we(c_we), .be(c_be), .waddr({ch, ca}), .wdata(c_wd), .raddr(ra), .rdata(reg_rd[31:0]));
+        sys_ram32bz #(.AW(6)) u_hi (.clk, .we(hi_we), .be(c_be), .waddr(ca), .wdata(c_wd), .raddr({1'b0, dma_raddr}), .rdata(reg_rd[63:32]));
+    end else begin : g_rgw
+        assign reg_rd = rg_w;
+    end endgenerate
 
     // ---- blocks
     logic [7:0]  dma_en;
     logic [3:0]  dirq9, dirq7;
-    sys_dma #(.FAST(DMA_FAST), .FILL1(DMA_FILL1), .UALL(DMA_UALL), .PAIR(DMA_PAIR), .HBA(DMA_HBA), .RDL(DMA_RDL), .HBM(DMA_HBM)) u_dma (
+    sys_dma #(.FAST(DMA_FAST), .FILL1(DMA_FILL1), .UALL(DMA_UALL), .PAIR(DMA_PAIR), .HBA(DMA_HBA), .RDL(DMA_RDL), .HBM(DMA_HBM), .LQ(DMA_LQ), .RST(DMA_RST), .CLR(DMA_CLR), .NXT(DMA_NXT), .P7F(DMA_P7F), .HBN(DMA_HBN), .RUN(DMA_RUN), .OPN(DMA_OPN)) u_dma (
         .clk, .rst, .cnt_we(wr && d_dma && dsel == 2'd2 && cnt_ok), .cpu(io_cpu), .ch(dch),
         .be(io_be), .wdata(io_wdata), .en_q(dma_en),
 `ifdef SYS_RG1_GNT_MUT
@@ -232,9 +281,9 @@ module nds_sys #(
 `else
         .reg_gnt(!cpu_rg), .reg_raddr(dma_raddr), .reg_rd,
 `endif
-        .trig9(dma_trig9), .hb_wait(dma_hb_wait), .trig9_hbm(dma_trig9_hbm), .gx_low(dma_gx_low), .stop9(dma_stop9), .trig7(dma_trig7),
-        .m_req, .m_we, .m_cpu, .m_size32, .m_addr, .m_src, .m_unit, .m_dst, .m_pair, .m_ln, .m_more, .m_wdata, .m_ack, .m_rdata,
-        .busy(dma_busy), .hb_run(dma_hb_run), .irq9(dirq9), .irq7(dirq7), .dbg_run(dbg_dma_run), .lat_lost(dma_lat_lost));
+        .trig9(dma_trig9), .hb_wait(dma_hb_wait), .trig9_hbm(dma_trig9_hbm), .trig9_now(dma_trig9_now), .prio7(dma_prio7), .gx_low(dma_gx_low), .stop9(dma_stop9), .trig7(dma_trig7),
+        .m_req, .m_we, .m_cpu, .m_size32, .m_addr, .m_src, .m_unit, .m_dst, .m_sfix, .m_dfix, .m_pair, .m_ln, .m_more, .m_wdata, .m_ack, .m_rdata,
+        .busy(dma_busy), .hb_run(dma_hb_run), .m_run(dma_m_run), .m_pend(dma_m_pend), .irq9(dirq9), .irq7(dirq7), .dbg_run(dbg_dma_run), .lat_lost(dma_lat_lost));
 
     logic [31:0] t9_rd, t7_rd;
     logic [3:0]  tirq9, tirq7;
@@ -252,12 +301,13 @@ module nds_sys #(
     // be -> u_tmr7 ctr[1] -0.316 ns through the DSP; system-blocks.md, "Timers")
     // the timers' free-running prescaler, from power-on: reset doesn't touch it
     logic [9:0] tmr_dv = '0;
-    always_ff @(posedge clk) if (tick) tmr_dv <= tmr_dv + 10'd1;
-    wire [3:0] tmr_tap = {&tmr_dv[9:0], &tmr_dv[7:0], &tmr_dv[5:0], 1'b1} & {4{tick}};
+    wire tick_t = tick && !slp;
+    always_ff @(posedge clk) if (tick_t) tmr_dv <= tmr_dv + 10'd1;
+    wire [3:0] tmr_tap = {&tmr_dv[9:0], &tmr_dv[7:0], &tmr_dv[5:0], 1'b1} & {4{tick_t}};
     assign f1024 = tmr_tap[3];
     logic [31:0] t_rd;
     logic [7:0]  tirq /*verilator public_flat_rd*/;
-    sys_timers u_tmr (.clk, .rst, .tick, .dv(tmr_dv), .acc(io_tmr), .acc_i({!a9, w[1:0]}), .we(wr), .be(io_be),
+    sys_timers u_tmr (.clk, .rst, .tick(tick_t), .dv(tmr_dv), .acc(io_tmr), .acc_i({!a9, w[1:0]}), .we(wr), .be(io_be),
         .wdata(io_wdata), .rdata(t_rd), .irq(tirq));
     assign t9_rd = t_rd; assign t7_rd = t_rd;
     assign tirq9 = tirq[3:0]; assign tirq7 = tirq[7:4];
@@ -265,7 +315,7 @@ module nds_sys #(
     logic [15:0] sync_rd, cnt_rd;
     logic [31:0] recv_rd;
     logic [2:0]  pirq9, pirq7;
-    sys_ipc #(.XR(RG1)) u_ipc (.a_we(io_we), .xwe(ipc_we), .xa(ipc_a), .clk, .rst, .cpu(io_cpu), .sync_we(wr && d_sync), .cnt_we(wr && d_cnt),
+    sys_ipc #(.XR(RG1), .EMPTY_DS(IPC_DS)) u_ipc (.a_we(io_we), .xwe(ipc_we), .xa(ipc_a), .clk, .rst, .cpu(io_cpu), .sync_we(wr && d_sync), .cnt_we(wr && d_cnt),
         .send_we(wr && d_send), .recv_re(rd && d_recv), .be(io_be), .wdata(io_wdata),
         .rd_sync(sync_rd), .rd_cnt(cnt_rd), .rd_recv(recv_rd), .irq9(pirq9), .irq7(pirq7));
 
@@ -292,20 +342,20 @@ module nds_sys #(
         // (re only under io_pre: in the first of a request's two clocks the address is still on its way (build_ds.sh's two-clock paths), and no
         // memory block may have an address register that catches it then, for reads as for writes: Quartus's message 176045. u_regs' address likewise
         // is the CPU's under cpu_rg alone)
-        sys_math1 u_math (.clk, .rst, .we(wr && d_math), .be(io_be), .wa(w[3:0]), .wdata(io_wdata), .ra(w[3:0]), .re((RDZ ? sys_rd : io_pre && !io_we) && d_res && !ms), .rdata(math_rd), .res_q(math_res));
+        sys_math1 #(.SQD(SQD), .DVD(DVD), .RM1(RM1), .NP1(NP1), .DN1(DN1)) u_math (.clk, .rst, .ph, .we(wr && d_math), .be(io_be), .wa(w[3:0]), .wdata(io_wdata), .ra(w[3:0]), .re((RDZ ? sys_rd : io_pre && !io_we) && d_res && !ms), .rdata(math_rd), .res_q(math_res));
         assign math_late = 1'b0;
         // synthesis translate_off
         assign mm_b = {u_math.divcnt[15], u_math.sqrtcnt[15]}; assign mm_d = 7'(u_math.ic) + 7'd1; assign mm_s = u_math.sit;
         // synthesis translate_on
     end else begin : g_m0
-        sys_math #(.PUMP(PUMP)) u_math (.clk, .clk2, .rst, .tick, .we(wr && d_math), .be(io_be), .wa(w[3:0]),
+        sys_math #(.SQD(SQD), .DVD(DVD), .PUMP(PUMP)) u_math (.clk, .clk2, .rst, .tick, .ph, .we(wr && d_math), .be(io_be), .wa(w[3:0]),
             .wdata(io_wdata), .ra(w[3:0]), .rdata(math_rd), .res_q(math_res), .late(math_late));
         // synthesis translate_off
         assign mm_b = {u_math.dst != 2'd0, u_math.sst != 2'd0}; assign mm_d = 7'(u_math.dim) + 7'd1; assign mm_s = u_math.sit;
         // synthesis translate_on
     end endgenerate
 
-    logic [31:0] i9_ime, i9_ie, i9_if, i7_ime, i7_ie, i7_if;
+    logic [31:0] i9_ime, i9_ie, i9_if;
     sys_irq #(.PUT(IF_PUT9)) u_irq9 (.clk, .rst, .we(wr && d_irq && a9), .be(io_be), .sel(isel), .wdata(io_wdata),
         .src(irq_ext9 | {13'd0, pirq9, 4'd0, dirq9, 1'b0, tirq9, 3'd0}), .put(if_put),
         .rd_ime(i9_ime), .rd_ie(i9_ie), .rd_if(i9_if), .irq(irq9));
@@ -351,14 +401,14 @@ module nds_sys #(
         lane_q <= ch;
         io_hit <= io_req && (d_dma || d_tmr || d_sync || d_cnt || d_send || d_recv || d_irq || d_math);
     end
-    wire [31:0] rw = lane_q ? reg_rd[63:32] : reg_rd[31:0];
+    wire [31:0] rw = lane_q && !RL ? reg_rd[63:32] : reg_rd[31:0];
 `ifdef SYS_RDOR_MUT
     wire [31:0] rw_m = {rw_g[5], {15{rw_g[4]}}, rw_g[3], rw_g[2], {12{rw_g[1]}}, rw_g[2], rw_g[2]};
 `else
     wire [31:0] rw_m = {rw_g[5], {15{rw_g[4]}}, rw_g[3], rw_g[2], {12{rw_g[1]}}, rw_g[2], rw_g[0]};
 `endif
     wire [31:0] rd_w = (rw & rw_m) | ff_or | (recv_rd & {32{recv_q}}) | (math_res & {32{MA1 || mres_q}});
-    // RDZ: one cell a bit (the lane, the two halves, the group's select, ff_or, the math result: with RG1 and MA1 six signals)
+    // RDZ: one cell a bit (the lane, the two halves, the group's select, ff_or, the math result: with RG1 and MA1 six signals; with RGL four)
     generate if (RDZ) begin : g_rdz
         (* keep = 1 *) wire [31:0] rd_k;
         assign rd_k = rd_w;

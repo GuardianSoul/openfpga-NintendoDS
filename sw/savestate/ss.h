@@ -66,7 +66,7 @@ struct ss
     struct cpu c9, c7;
     u32 cp15[15];                   // c2,0 c2,1 c3 c5,2 c5,3 c6,0-7 c9,0 c9,1
     u32 snd[16];                    // SOUNDxCNT as read
-    u32 gxstat, capcnt;
+    u32 gxstat, capcnt;             // (gxstat bit 7, 0 in the DS: STUCK)
     u32 pm0;                        // the power manager's control register (amplifier, backlights)
     u32 if9, if7;                   // IF: the IRQs pending and not taken yet (a state of version 1 has none)
     u32 state_end;
@@ -80,5 +80,7 @@ struct ss
     u32 h[6];                       // the header as the DS read it
     vu32 game;                      // the running game's code
     vu32 x[8];                      // the checksum after each 512 KiB of the buffer
+    u32 pos[16];                    // the state's own again (version 4): how many samples of each sound channel have played (ss7.c places)
 };
 enum { GO_NONE, GO_SAVE, GO_LOAD };
+#define STUCK 0x80u                     // the ARM9 card block asked for and not begun when the state was made (ss9.c)

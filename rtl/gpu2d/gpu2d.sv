@@ -21,6 +21,9 @@
 //   19 [4:0] EVY as written, [31:16] MASTER_BRIGHT
 //      (EVA, EVB and EVY are clamped to 16 here)
 //   20 DISPCAPCNT       21 [3:0] VRAM A-D mapped to LCDC, [4] capture enabled this frame
+// STW: four words as nds_disp's register RAM has them (SWR): 13 [15:0] WIN0H and 14 [31:16] WIN1H as written ({x1,x2});
+//   16 [3:0] BG and [11:8] OBJ mosaic W (MOSAIC as written), its bits 11:0 above in [27:16]; 21's five bits in [20:16].
+//   The rest of these words, and 20 [31], may hold anything
 module gpu2d
     import gpu2d_pkg::*;
 #(
@@ -29,6 +32,13 @@ module gpu2d
     // start empty every line and vram_wr is ignored.
     parameter bit PERSIST   = 0,
     parameter bit ER        = 0,  // gpu2d_cache ER (nds_top G2D_ER)
+    parameter bit STW       = 0,  // state words 13, 14, 16 and 21 in the register RAM's layout (above)
+    parameter bit LAD       = 0,  // gpu2d_bg LAD (nds_top GL_CUT 8388608)
+    parameter bit GLF = 0,        // gpu2d_cgen GLF, both sides
+    parameter bit RMP = 0,        // gpu2d_obj RMP
+    parameter bit ORW = 0,        // gpu2d_obj ORW (needs RMP)
+    parameter bit OBW = 0,        // gpu2d_obj OBW (needs ORW and OMQ)
+    parameter bit [1:0] PALH = 0, // a palette is read 16 bits wide (gpu2d_ram_pal), no half to choose behind it: [0] the OBJ side's, [1] the BG side's
     parameter bit SZR       = 0,  // gpu2d_bg SZR (nds_top TSP_2D bit 0)
     parameter bit CBQ       = 0,  // gpu2d_bg CBQ (nds_top TSP_2D bit 5)
     parameter bit OMQ       = 0,  // gpu2d_obj OMQ (nds_top TSP_2D bit 8)
@@ -41,6 +51,7 @@ module gpu2d
     // blocks), the BG side's on vram_wr (one that can reach a BG view's); 0: both on vram_wr
     // 2: also one BG cache generation per engine (gpu2d_bg ESPLIT, vram_wr_e); 3: instead, volatile engines (gpu2d_bg VOL)
     parameter int WSPLIT    = 0,
+    parameter int VRL       = 0,  // gpu2d_bg VRL (nds_top G2D_VRL)
     parameter int THASH     = 1,  // gpu2d_bg THASH (nds_top G2D_THASH)  // gpu2d_bg/obj AMF (nds_top G2D_CFL 2: 1, 3: 2)
     parameter int MAP_IDXW  = 6,
     parameter int TEX_IDXW  = 6,
@@ -65,7 +76,15 @@ module gpu2d
     // WST_RF: the BG side reads the per-pass state words (3..12: scroll,
     // affine reference points and parameters) from the register file as it
     // sets up each pass, so the working copy holds only the rest
-    parameter bit WST_RF = 1
+    parameter bit WST_RF = 1,
+    // X230 (Fill Screen with 230 real lines, docs/results/fill-230-20261231): a job with bg_x shows the 3D layer alone, over black, with the state's
+    // colour effects: no windows, no OBJ, no capture, whatever the display mode. No pixels come out if the state doesn't show the 3D layer
+    parameter bit X230 = 0,
+    // LQ (nds_disp LQ): the state words of four lines ({st_bk, engine, word}), 40 bits wide, so a line's can come while another one's jobs run (with rd_bk's);
+    // what the OBJ side needs of them is in a small RAM of the same banks. Bits 39:32 of word 0 are the 3D layer's scroll, of word 1 its top bit [0] and the
+    // screens' bit [1]
+    parameter bit LQO = 0,           // (nds_disp LQO) the OBJ side's state from words 24 and 25
+    parameter bit LQ = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -77,13 +96,19 @@ module gpu2d
     input  logic [2:0]  w_view,
     input  logic        w_vbl,
     input  logic        w_chg,
+    input  logic [5:0]  w_vis,          // gpu2d_wdec
     input  logic        vw_v,        // AMF: a CPU/DMA write through a BG/OBJ view, its block
     input  blk_t        vw_blk,
+    input  logic [5:0]  w_pg,        // WSPLIT 3 with VRL bit 4: the written address's bits 16:11
     // state
     input  logic        st_we,
     input  logic        st_eng,
     input  logic [4:0]  st_addr,
     input  logic [31:0] st_data,
+    input  logic [1:0]  st_bk, rd_bk, rd_bo,   // LQ (rd_bo: the OBJ job's)
+    input  logic [7:0]  st_x,
+    output logic [8:0]  l3d_x,          // LQ: the BG job's 3D scroll and screens' bit
+    output logic        px_swap,
     // palette (2 KB) and OAM (2 KB), CPU writes: 32-bit word address
     input  logic        pal_we,
     input  logic [8:0]  pal_waddr,
@@ -94,6 +119,8 @@ module gpu2d
     input  logic [8:0]  oam_cra,
     output logic        oam_cgnt,
     output logic [31:0] oam_cq,         // the granted word, the clock after oam_cgnt
+    output logic [63:0] oam_cw,         // and before the choice between its halves (nds_fabric RDC): the half is oam_chs
+    output logic        oam_chs,
     input  logic        oam_we,
     input  logic [8:0]  oam_waddr,
     input  logic [31:0] oam_wdata,
@@ -103,6 +130,7 @@ module gpu2d
     input  logic        bg_eng,
     input  logic [7:0]  bg_line,
     input  logic        bg_slot,
+    input  logic        bg_x,
     output logic        bg_busy,
     output logic        bg_done,
     input  logic        obj_start,
@@ -155,9 +183,9 @@ module gpu2d
     always_ff @(posedge clk) begin
         if (st_we) begin
             if (st_addr == 5'd20) capcnt <= st_data;
-            if (st_addr == 5'd21) begin lcdc_map <= st_data[3:0]; cap_en <= st_data[4]; end
+            if (st_addr == 5'd21) begin lcdc_map <= STW ? st_data[19:16] : st_data[3:0]; cap_en <= STW ? st_data[20] : st_data[4]; end
             if (st_addr == 5'd0)  o_dispcnt[st_eng] <= st_data;
-            if (st_addr == 5'd16) begin o_en[st_eng] <= st_data[0]; o_oen[st_eng] <= st_data[2]; end
+            if (st_addr == 5'd16) begin o_en[st_eng] <= STW ? st_data[16] : st_data[0]; o_oen[st_eng] <= STW ? st_data[18] : st_data[2]; end
             if (st_addr == 5'd17) o_mosl[st_eng] <= st_data[23:16];
         end
     end
@@ -182,12 +210,16 @@ module gpu2d
             5'd10: r.yref[1] = d;
             5'd11: begin r.rota[0] = d[15:0]; r.rotc[0] = d[31:16]; end
             5'd12: begin r.rota[1] = d[15:0]; r.rotc[1] = d[31:16]; end
-            5'd13: r.win0 = d;
-            5'd14: r.win1 = d;
+            5'd13: r.win0 = STW ? {16'd0, d[7:0], d[15:8]} : d;
+            5'd14: r.win1 = STW ? {16'd0, d[23:16], d[31:24]} : d;
             5'd15: r.wincnt = d;
             5'd16: begin
                 r.enabled = d[0]; r.forced_blank = d[1]; r.obj_enable = d[2]; r.layer_enable = d[7:3];
                 r.w0act = d[9:8]; r.w1act = d[11:10]; r.bg_mos_w = d[15:12]; r.obj_mos_w = d[19:16];
+                if (STW) begin
+                    r.enabled = d[16]; r.forced_blank = d[17]; r.obj_enable = d[18]; r.layer_enable = d[23:19];
+                    r.w0act = d[25:24]; r.w1act = d[27:26]; r.bg_mos_w = d[3:0]; r.obj_mos_w = d[11:8];
+                end
             end
             5'd17: begin r.bg_mos_line = d[8:0]; r.obj_mos_line = d[23:16]; end
             5'd18: begin r.blendcnt = d[13:0]; r.eva = ev16(d[20:16]); r.evb = ev16(d[28:24]); end
@@ -199,9 +231,12 @@ module gpu2d
 
     logic [5:0]  rf_ra;
     logic [31:0] rf_q;
-    // (an M10K: written only while the engine is idle)
-    gpu2d_m10k #(.W(32), .AW(6)) u_rf (.clk, .we(st_we && st_addr < 5'd20), .waddr({st_eng, st_addr}),
-        .wdata(st_data), .raddr(rf_ra), .rdata(rf_q));
+    // (an M10K: written only while the engine is idle; LQ: only while no job reads the bank)
+    localparam int RFW = LQ ? 40 : 32, RFA = LQ ? 8 : 6;
+    logic [RFW-1:0] rf_w;
+    gpu2d_m10k #(.W(RFW), .AW(RFA)) u_rf (.clk, .we(st_we && st_addr < 5'd20), .waddr(RFA'({st_bk, st_eng, st_addr})),
+        .wdata(RFW'({st_x, st_data})), .raddr(RFA'({rd_bk, rf_ra})), .rdata(rf_w));
+    assign rf_q = rf_w[31:0];
 
     eng_state_t  wst;              // the BG job's working copy
     logic        ld, ld_q, ld_go;
@@ -238,6 +273,39 @@ module gpu2d
         if (ld_q && ld_kq == 5'd19) ld_go <= 1'b1;
     end
 
+    generate if (LQ) begin : g_lqx
+        always_ff @(posedge clk) begin
+            // (engine A's words for both engines' jobs: a write between the two engines' would send both to one screen)
+            if (ld_q && !ld_eng && ld_kq == 5'd0) l3d_x[7:0] <= rf_w[RFW-1 -: 8];
+            if (ld_q && !ld_eng && ld_kq == 5'd1) {px_swap, l3d_x[8]} <= rf_w[RFW-7 -: 2];
+        end
+`ifndef SYNTHESIS
+        // synthesis translate_off
+        always_ff @(posedge clk) if (!rst && st_we && (st_bk == rd_bk && bg_busy && st_addr < 5'd24 || st_bk == rd_bo && obj_busy && (!LQO || st_addr > 5'd23))) $error("gpu2d LQ: state words written into the running jobs' bank %0d", rd_bk);
+        // synthesis translate_on
+`endif
+    end else begin : g_nlqx assign l3d_x = 9'd0; assign px_swap = 1'b0; end endgenerate
+
+    eng_state_t  wsb;                // X230: what the job sees
+    logic        jx, x_no;
+    generate if (X230) begin : g_x230
+        always_ff @(posedge clk) begin
+            if (rst) jx <= 1'b0; else if (bg_start) jx <= bg_x;
+`ifdef G2D_X230N_MUT
+            x_no <= 1'b0;                                                    // (mutant: a line without the 3D layer goes out)
+`else
+            x_no <= jx && !(wst.enabled && !wst.forced_blank && wst.layer_enable[0] && wst.dispcnt[3] && wst.dispcnt[17:16] == 2'd1);
+`endif
+        end
+        always_comb begin
+            wsb = wst;
+            if (jx) begin
+                wsb.layer_enable = {4'd0, wst.layer_enable[0] && wst.dispcnt[3]};
+                wsb.dispcnt[15:13] = 3'd0; wsb.dispcnt[17:16] = 2'd1;
+            end
+        end
+    end else begin assign jx = 1'b0; assign x_no = 1'b0; assign wsb = wst; end endgenerate
+
     // ---------------------------------------------------------------- jobs
     logic bg_eng_q, obj_eng_q, bg_slot_q, obj_slot_q;
     always_ff @(posedge clk) begin
@@ -259,11 +327,29 @@ module gpu2d
     logic [31:0] bpal_q, opal_q;
     // (copy 0 is true dual port: its write port also serves the CPU's
     // palette reads, so nds_fabric keeps no copy of its own)
+    // (u_pal0 and u_pal1 by their old names also with PALH, which leaves them unread and so out of the core: the tools' lists of paths have them)
+    logic        bpal_rh, opal_rh;
+    logic [31:0] bpal_w, opal_w, pal_cw;
     nds_tdp_ram #(.AW(9), .MIXED("OLD_DATA")) u_pal0 (.clk,
-        .a_addr(pal_waddr), .a_we(pal_we ? pal_be : 4'd0), .a_d(pal_wdata), .a_q(pal_cq),
-        .b_addr(bpal_ra), .b_astall(bg_astall[0]), .b_we(4'd0), .b_d(32'd0), .b_q(bpal_q));
-    gpu2d_ram_be_as #(.AW(9)) u_pal1 (.clk, .we(pal_we), .be(pal_be), .waddr(pal_waddr), .wdata(pal_wdata),
-        .astall(obj_astall[0]), .raddr(opal_ra), .rdata(opal_q));
+        .a_addr(pal_waddr), .a_we(pal_we && !PALH[1] ? pal_be : 4'd0), .a_d(pal_wdata), .a_q(pal_cw),
+        .b_addr(bpal_ra), .b_astall(bg_astall[0]), .b_we(4'd0), .b_d(32'd0), .b_q(bpal_w));
+    gpu2d_ram_be_as #(.AW(9)) u_pal1 (.clk, .we(pal_we && !PALH[0]), .be(pal_be), .waddr(pal_waddr), .wdata(pal_wdata),
+        .astall(obj_astall[0]), .raddr(opal_ra), .rdata(opal_w));
+    generate if (PALH[1]) begin : g_palb
+        logic [15:0] q;
+        gpu2d_ram_pal #(.AW(9), .CPU(1)) u_ram (.clk, .we(pal_we), .be(pal_be), .waddr(pal_waddr), .wdata(pal_wdata), .wq(pal_cq), .astall(bg_astall[0]), .raddr({bpal_ra, bpal_rh}), .rdata(q));
+        assign bpal_q = {16'd0, q};
+    end else begin : g_palbw
+        assign pal_cq = pal_cw; assign bpal_q = bpal_w;
+    end
+    if (PALH[0]) begin : g_palo
+        logic [15:0] q;
+        logic [31:0] nq;
+        gpu2d_ram_pal #(.AW(9)) u_ram (.clk, .we(pal_we), .be(pal_be), .waddr(pal_waddr), .wdata(pal_wdata), .wq(nq), .astall(obj_astall[0]), .raddr({opal_ra, opal_rh}), .rdata(q));
+        assign opal_q = {16'd0, q};
+    end else begin : g_palow
+        assign opal_q = opal_w;
+    end endgenerate
 
     // OAM as 256 x 64: entry n of engine e is word {e, n} (explicit byte-enable blocks, gpu2d_ram_be_as with no stall:
     // the inferred byte-enable template cost 5 ALUTs of glue per RAM; aa-grind 2026-12-19)
@@ -276,6 +362,7 @@ module gpu2d
     assign oam_ra   = oam_cgnt ? oam_cra[8:1] : o_oam_ra;
     always_ff @(posedge clk) oam_ch <= oam_cra[0];
     assign oam_cq   = oam_ch ? oam_q[63:32] : oam_q[31:0];
+    assign oam_cw   = oam_q, oam_chs = oam_ch;
     gpu2d_ram_be_as #(.AW(8)) u_oam_lo (.clk, .we(oam_we && !oam_waddr[0]), .be(oam_be), .waddr(oam_waddr[8:1]),
         .wdata(oam_wdata), .astall(1'b0), .raddr(oam_ra), .rdata(oam_q[31:0]));
     gpu2d_ram_be_as #(.AW(8)) u_oam_hi (.clk, .we(oam_we && oam_waddr[0]), .be(oam_be), .waddr(oam_waddr[8:1]),
@@ -366,6 +453,8 @@ module gpu2d
             && (bg_busy && bg_slot_q == 1'(p) || obj_slot_q == 1'(p)))
             $error("gpu2d: line buffer %0d changed hands under its reader's stall", p);
     end
+    always_ff @(posedge clk) if (!rst && bg_busy && obj_busy && bg_slot_q == obj_slot_q)
+        $error("nds_disp X230: a BG and an OBJ job in line buffer %0d", bg_slot_q);
     // synthesis translate_on
 `endif
 
@@ -544,31 +633,65 @@ module gpu2d
     assign fblk = q_blk[0];
     // ---------------------------------------------------------------- units
     eng_state_t st_obj;
-    always_comb begin
-        st_obj = '0;
-        st_obj.dispcnt = o_dispcnt[obj_e];
-        st_obj.enabled = o_en[obj_e];
-        st_obj.obj_enable = o_oen[obj_e];
-        st_obj.obj_mos_line = o_mosl[obj_e];
-    end
+    generate if (LQ) begin : g_osq
+        // DISPCNT's 31, 23:20 and 6:4, the engine's and the layer's enable (held until word 17 comes) and the OBJ mosaic's line
+        logic [9:0]  h;
+        logic [17:0] o;
+        always_ff @(posedge clk) if (st_we) begin
+            if (st_addr == (LQO ? 5'd24 : 5'd0)) h[9:2] <= {st_data[31], st_data[23:20], st_data[6:4]};
+            if (!LQO && st_addr == 5'd16) h[1:0] <= {STW ? st_data[16] : st_data[0], STW ? st_data[18] : st_data[2]};
+        end
+        (* ramstyle = "MLAB, no_rw_check" *) logic [17:0] mem [0:7];
+        always_ff @(posedge clk) if (st_we && st_addr == (LQO ? 5'd25 : 5'd17)) mem[{st_bk, st_eng}] <= {h[9:2], LQO ? st_data[25:24] : h[1:0], st_data[23:16]};
+        assign o = mem[{rd_bo, obj_e}];
+        always_comb begin
+            st_obj = '0;
+            {st_obj.dispcnt[31], st_obj.dispcnt[23:20], st_obj.dispcnt[6:4], st_obj.enabled, st_obj.obj_enable, st_obj.obj_mos_line} = o;
+        end
+    end else begin : g_os
+        always_comb begin
+            st_obj = '0;
+            st_obj.dispcnt = o_dispcnt[obj_e];
+            st_obj.enabled = o_en[obj_e];
+            st_obj.obj_enable = o_oen[obj_e];
+            st_obj.obj_mos_line = o_mosl[obj_e];
+        end
+    end endgenerate
     logic bg_ubusy;
     assign bg_busy = bg_ubusy || ld || ld_q || ld_go;
 
     logic       vram_wr_b, vram_wr_o;
     logic [1:0] vram_wr_e;
-    gpu2d_wdec #(.WSPLIT(WSPLIT)) u_wdec (.vram_wr, .w_v, .w_arm7, .w_view, .w_vbl, .w_chg,
+    gpu2d_wdec #(.WSPLIT(WSPLIT)) u_wdec (.vram_wr, .w_v, .w_arm7, .w_view, .w_vbl, .w_chg, .w_vis,
         .bg(vram_wr_b), .obj(vram_wr_o), .eng(vram_wr_e));
-    gpu2d_bg #(.ESPLIT(WSPLIT == 2), .VOL(WSPLIT == 3), .ER(ER), .THASH(THASH), .CBD(CBD), .LBX(LBX), .SZR(SZR), .CBQ(CBQ), .PFN(PFN), .PERSIST(PERSIST), .CFL(CFL), .AMF(AMF), .MAP_IDXW(MAP_IDXW), .TEX_IDXW(TEX_IDXW), .EXT_IDXW(EXT_IDXW), .EHASH(EHASH), .PREFETCH(PREFETCH),
+    gpu2d_bg #(.GLF(GLF), .ESPLIT(WSPLIT == 2), .VOL(WSPLIT == 3), .VRL(VRL), .ER(ER), .THASH(THASH), .CBD(CBD), .LBX(LBX), .SZR(SZR), .CBQ(CBQ), .PFN(PFN), .LAD(LAD && WST_RF), .PALH(PALH[1]), .PERSIST(PERSIST), .CFL(CFL), .AMF(AMF), .MAP_IDXW(MAP_IDXW), .TEX_IDXW(TEX_IDXW), .EXT_IDXW(EXT_IDXW), .EHASH(EHASH), .PREFETCH(PREFETCH),
                .WST_RF(WST_RF), .MOSAIC(MOSAIC), .CAPTURE(CAPTURE), .EXT_TAG_MLAB(TAG_MLAB)) u_bg (
         .clk, .rst, .start(ld_go), .eng(ld_eng), .line(ld_line), .objslot(ld_slot),
-        .busy(bg_ubusy), .done(bg_done), .st(wst), .rf_raddr(b_rf_ra), .rf_rdata(rf_q), .rf_free(b_rf_free), .pre(b_pre), .capcnt, .cap_en, .lcdc_map, .vram_wr(vram_wr_b), .vram_wr_e, .vw_v, .vw_blk,
+        .busy(bg_ubusy), .done(bg_done), .st(wsb), .x_bk(jx), .x_no, .rf_raddr(b_rf_ra), .rf_rdata(rf_q), .rf_free(b_rf_free), .pre(b_pre), .capcnt, .cap_en(cap_en && !jx), .lcdc_map, .vram_wr(vram_wr_b), .vram_wr_e, .w_pg, .vw_v, .vw_blk,
         .fill_req(b_req), .fill_blk(b_blk), .fill_word(b_wd), .pf_ack(b_pf_ack), .fill_we(b_fwe), .fill_fblk(fblk), .fill_beat(fbeat), .fill_first(ffirst), .fill_last(flast),
         .fill_data(vr_rdata),
-        .pal_raddr(bpal_ra), .pal_rdata(bpal_q),
+        .pal_raddr(bpal_ra), .pal_rh(bpal_rh), .pal_rdata(bpal_q),
         .olb_raddr(b_olb_ra), .olb_rdata(olb_q[bg_slot_q]), .olb_we(b_olb_we), .olb_waddr(b_olb_wa), .lbx_we(b_lbx_we), .lbx_wdata(b_lbx_wd), .lbx_rdata(lbx_q[bg_slot_q]),
         .l3d_raddr, .l3d_rdata, .fifo_raddr, .fifo_rdata,
         .eng_dark, .out_valid, .out_eng, .out_x, .out_rgb,
         .cap_we, .cap_addr, .cap_data, .cap_ready, .stat_stall(stat_bg_stall));
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    // LAD: the pass's words, held against the state RAM's own (written only while no job runs)
+    generate if (LAD && WST_RF && !LQ) begin : g_ladc
+        wire [31:0] w_t = u_rf.mem[{ld_eng, 5'(5'd3 + {3'd0, u_bg.pk_bg})}], w_x = u_rf.mem[{ld_eng, 5'(5'd7 + {3'd0, u_bg.pk_bg[0], 1'b0})}],
+                    w_y = u_rf.mem[{ld_eng, 5'(5'd8 + {3'd0, u_bg.pk_bg[0], 1'b0})}], w_r = u_rf.mem[{ld_eng, 5'(5'd11 + {4'd0, u_bg.pk_bg[0]})}],
+                    w_b = u_rf.mem[{ld_eng, 5'd18}], w_m = u_rf.mem[{ld_eng, 5'd19}];
+        always_ff @(posedge clk) begin
+            if (u_bg.lad_c == 2'd1 && {u_bg.rc, u_bg.ra} != w_t) $error("gpu2d_bg LAD: BG%0d's scroll %h, not %h", u_bg.pk_bg, {u_bg.rc, u_bg.ra}, w_t);
+            if (u_bg.lad_c == 2'd2 && {u_bg.rx, u_bg.ry, u_bg.rc, u_bg.ra} != {w_x[27:0], w_y[27:0], w_r})
+                $error("gpu2d_bg LAD: BG%0d starts at %h %h by %h, not %h %h by %h", u_bg.pk_bg, u_bg.rx, u_bg.ry, {u_bg.rc, u_bg.ra}, w_x[27:0], w_y[27:0], w_r);
+            if (u_bg.lad_c == 2'd3 && {u_bg.rc, u_bg.ra, u_bg.mbm, u_bg.rx} != {w_b, w_m[31:30], w_m[27:0]})
+                $error("gpu2d_bg LAD: the composite pass has %h, %b, %h, not words 18 and 19 (%h, %h)", {u_bg.rc, u_bg.ra}, u_bg.mbm, u_bg.rx, w_b, w_m);
+        end
+    end endgenerate
+    // synthesis translate_on
+`endif
 
     // An OBJ line buffer slot is dirty from the OBJ job that fills it until the
     // BG job that reads it (whose composite pass clears it) is done. A job
@@ -578,16 +701,16 @@ module gpu2d
     always_ff @(posedge clk)
         if (rst) olb_dirty <= '0;
         else begin
-            if (bg_done) olb_dirty[ld_slot][ld_eng] <= 1'b0;
+            if (bg_done && !jx) olb_dirty[ld_slot][ld_eng] <= 1'b0;      // (X230: after a late line the mark stays, so line 1 starts as without the extra lines)
             if (obj_start) olb_dirty[obj_slot][obj_eng] <= 1'b1;
         end
 
-    gpu2d_obj #(.OMQ(OMQ), .ER(ER), .PERSIST(PERSIST), .AMF(AMF), .OHASH(OHASH), .OPFT(OPFT), .TEX_IDXW(OTEX_IDXW), .EXT_IDXW(OEXT_IDXW), .MOSAIC(MOSAIC), .EXT_TAG_MLAB(TAG_MLAB)) u_obj (
+    gpu2d_obj #(.GLF(GLF), .RMP(RMP), .ORW(ORW), .OBW(OBW), .PALH(PALH[0]), .OMQ(OMQ), .ER(ER), .PERSIST(PERSIST), .AMF(AMF), .OHASH(OHASH), .OPFT(OPFT), .TEX_IDXW(OTEX_IDXW), .EXT_IDXW(OEXT_IDXW), .MOSAIC(MOSAIC), .EXT_TAG_MLAB(TAG_MLAB)) u_obj (
         .clk, .rst, .start(obj_start), .clr(olb_dirty[obj_slot][obj_eng]), .eng(obj_eng), .line(obj_line),
         .busy(obj_busy), .done(obj_done), .st(st_obj), .vram_wr(vram_wr_o), .vw_v, .vw_blk,
         .fill_req(o_req), .fill_blk(o_blk), .fill_word(o_wd), .pf_ack(o_pf_ack), .fill_we(o_fwe), .fill_fblk(fblk), .fill_beat(fbeat), .fill_first(ffirst), .fill_last(flast),
         .fill_data(vr_rdata),
-        .oam_raddr(o_oam_ra), .oam_rdata(oam_q), .pal_raddr(opal_ra), .pal_rdata(opal_q),
+        .oam_raddr(o_oam_ra), .oam_rdata(oam_q), .pal_raddr(opal_ra), .pal_rh(opal_rh), .pal_rdata(opal_q),
         .olb_raddr(o_olb_ra), .olb_rdata(olb_q[obj_slot_q]), .olb_we(o_olb_we), .olb_waddr(o_olb_wa),
         .olb_wdata(o_olb_wd), .stat_stall(stat_obj_stall));
 endmodule
@@ -605,6 +728,7 @@ module gpu2d_wdec #(parameter int WSPLIT = 0) (
     input  logic       w_v, w_arm7,
     input  logic [2:0] w_view,
     input  logic       w_vbl, w_chg,
+    input  logic [5:0] w_vis,          // a write that 2D reads can see from now on: {line 0, valid, ARM7, view}
     output logic       bg, obj,
     output logic [1:0] eng
 );
@@ -613,10 +737,20 @@ module gpu2d_wdec #(parameter int WSPLIT = 0) (
 `else   // mutant (simulation): a BG-view write in VBlank neither restarts nor turns an engine volatile
     wire bgv = 1'b0;
 `endif
+    // w_v comes when the write is taken; the word may wait in nds_vram's queue, which a 2D block read passes. A job that
+    // started in between cleared its caches, read the old words again and kept them as new, until some later write.
+    // So the word that has left the queue restarts them once more (the BG side in the visible lines needs none: what is
+    // written there is read again every line, eng). w_vis is a clock late, and an empty queue's 17 words fit in a line: line 0 too
+`ifndef G2D_VIS_MUT
+    wire vis_bg  = w_vis[4] && !w_vis[3] && w_vis[2:1] == 2'd0 && (w_vbl || w_vis[5]);
+    wire vis_obj = w_vis[4] && !w_vis[3] && w_vis[2:1] == 2'd1;
+`else   // mutant (simulation): as before, at the ack only
+    wire vis_bg = 1'b0, vis_obj = 1'b0;
+`endif
     wire all = (w_v && (w_arm7 || w_view[2])) || w_chg;
     assign bg  = WSPLIT == 0 ? vram_wr
-               : all || (w_v && !w_view[1] && (WSPLIT != 3 || bgv));
-    assign obj = WSPLIT == 0 ? vram_wr : all || (w_v && w_view[1]);
+               : all || (w_v && !w_view[1] && (WSPLIT != 3 || bgv)) || vis_bg;
+    assign obj = WSPLIT == 0 ? vram_wr : all || (w_v && w_view[1]) || vis_obj;
     wire [1:0] own = {w_v && !w_arm7 && w_view == 3'd1, w_v && !w_arm7 && w_view == 3'd0};
 `ifndef G2D_WSPLIT_MUT
     assign eng = WSPLIT == 3 ? own & {2{!w_vbl}} : {2{all}} | own;

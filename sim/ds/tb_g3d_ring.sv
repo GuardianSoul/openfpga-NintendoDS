@@ -20,15 +20,20 @@
 //   port (refused one clock in four, as the final pass takes it); a late line
 //   the ring copied must read back as drawn so far: a prefix of the line's
 //   pixels, the clear colour after it
-module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bit RPRI = 0, parameter bit NX2 = 0, parameter bit TR3 = 0, parameter bit WYLD = 0, parameter bit FENCE = 0, parameter bit NDQ = 0, parameter bit RA = 0, parameter bit FGI = 0, parameter bit RING3 = 0, parameter bit CS = 0, parameter int LEAD = 46, parameter int RH_AT = 0);
+//   -GNL=230: Fill Screen's 230 lines (l230), the first composed in line 244 of the frame before
+module tb_g3d_ring #(parameter int NL = 192, parameter int YLAG = 0, parameter bit LLR = 0, parameter bit RPRI = 0, parameter bit NX2 = 0, parameter bit TR3 = 0, parameter bit WYLD = 0, parameter bit FENCE = 0, parameter bit NDQ = 0, parameter bit RA = 0, parameter bit FGI = 0, parameter bit RING3 = 0, parameter bit CS = 0, parameter int LEAD = 46, parameter int RH_AT = 0);
     localparam int LS = TR3 ? 3 : 4;      // the raster's line buffer slots (TR3: line mod 3)
     logic clk = 0;
     always #5 clk = !clk;
     logic rst = 1;
-    logic        frame_go = 0, l3d_go = 0;
+    wire  l230 = NL == 230;
+    localparam int V0 = NL == 230 ? 244 : 0;    // the display line that composes line 0
+    logic        frame_go = 0, l3d_go = 0, again = 0;
+    logic [8:0]  lv_fin = 0;           // the lines finished, as nds_gpu3d counts them
     logic [7:0]  l3d_line = 0, l3d_raddr = 0;
     logic [22:0] l3d_rdata;
     logic [8:0]  y_lim;
+    wire         l3d_next;
     logic        px_valid = 0;
     logic [7:0]  px_x = 0, px_y = 0;
     logic [22:0] px_color = 0;
@@ -49,7 +54,7 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     logic        fp_act = 1'b0;
     logic [22:0] ll_q = '0;
     localparam logic [22:0] CLR = 23'h2A5A5A;
-    int fp_fin [192];                      // the frame whose final pass finished each line
+    int fp_fin [NL];                      // the frame whose final pass finished each line
     initial foreach (fp_fin[i]) fp_fin[i] = -1;
     // a copy may only start for a line the final pass has not finished (its slot is cleared)
     logic est_lc_q = 0;
@@ -71,12 +76,25 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     // YLAG (-GYLAG=2): the producer is the final pass, YLAG lines behind the
     // line the store streams (y_lim gates y + YLAG, up to 191), and it holds
     // each pixel while its line's staging slot is still full (st_busy)
+    always_ff @(posedge clk) if (rst) lv_fin <= 0; else if (px_valid && px_x == 8'hFF) lv_fin <= {1'b0, px_y} + 9'd1; else if (frame_go) lv_fin <= 0;
     nds_g3d_ring #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD), .FENCE(FENCE), .RING3(RING3), .COPY_SHARE(CS), .LEAD(LEAD), .RH_AT(RH_AT), .NDQ(NDQ), .RA(RA), .FGI(FGI)) dut (.*);
+`ifdef RING_BASE
+    // the ring before a change (its module renamed nds_g3d_ring_b) beside it, clock for clock (sim/ds/ring_eq.sh)
+    logic [22:0] b_rd; logic [8:0] b_yl; logic b_hv, b_llr, b_wr, b_rr, b_hu; wire b_nx; logic [3:0] b_sb; logic [1:0] b_ls; logic [7:0] b_lx; logic [23:0] b_wa, b_ra; logic [31:0] b_wd;
+    nds_g3d_ring_b #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD), .FENCE(FENCE), .RING3(RING3), .COPY_SHARE(CS), .LEAD(LEAD), .RH_AT(RH_AT), .NDQ(NDQ), .RA(RA), .FGI(FGI)) base (.*,
+        .l3d_rdata(b_rd), .y_lim(b_yl), .l3d_have(b_hv), .l3d_next(b_nx), .st_busy(b_sb), .ll_rd(b_llr), .ll_slot(b_ls), .ll_x(b_lx), .rg_wreq(b_wr), .rg_waddr(b_wa), .rg_wdata(b_wd), .rg_rreq(b_rr), .rg_hurry(b_hu), .rg_raddr(b_ra));
+    int eqn = 0, eqc = 0;
+    always @(posedge clk) if (!rst) begin
+        eqc++;
+        if ({l3d_rdata, y_lim, l3d_have, l3d_next, st_busy, ll_rd, rg_wreq, rg_rreq, rg_hurry} !== {b_rd, b_yl, b_hv, b_nx, b_sb, b_llr, b_wr, b_rr, b_hu} || (ll_rd && {ll_slot, ll_x} !== {b_ls, b_lx}) ||
+            (rg_wreq && {rg_waddr, rg_wdata} !== {b_wa, b_wd}) || (rg_rreq && rg_raddr !== b_ra)) eqn++;
+    end
+`endif
     // -GNDQ=1: the ring without it beside it, on the same inputs: every output the same on every clock (an address or word while it counts)
     generate if (NDQ) begin : g_ref
         logic r_wreq, r_rreq, r_hurry, r_have, r_llrd; logic [23:0] r_wa, r_ra; logic [31:0] r_wd; logic [22:0] r_q; logic [8:0] r_yl; logic [3:0] r_sb; logic [1:0] r_ls; logic [7:0] r_lx;
         nds_g3d_ring #(.YLAG(YLAG), .LLR(LLR), .RPRI(RPRI), .NX2(NX2), .TR3(TR3), .WYLD(WYLD), .FENCE(FENCE), .RING3(RING3), .COPY_SHARE(CS), .LEAD(LEAD), .RH_AT(RH_AT), .RA(RA), .FGI(FGI)) rf (.*,
-            .rg_wreq(r_wreq), .rg_waddr(r_wa), .rg_wdata(r_wd), .rg_rreq(r_rreq), .rg_raddr(r_ra), .rg_hurry(r_hurry), .l3d_rdata(r_q), .l3d_have(r_have), .y_lim(r_yl), .st_busy(r_sb), .ll_rd(r_llrd), .ll_slot(r_ls), .ll_x(r_lx));
+            .rg_wreq(r_wreq), .rg_waddr(r_wa), .rg_wdata(r_wd), .rg_rreq(r_rreq), .rg_raddr(r_ra), .rg_hurry(r_hurry), .l3d_rdata(r_q), .l3d_have(r_have), .l3d_next(), .y_lim(r_yl), .st_busy(r_sb), .ll_rd(r_llrd), .ll_slot(r_ls), .ll_x(r_lx));
         longint nc = 0; int nd = 0, nw = 0, nr = 0, ncp = 0; logic cpq = 0;
         always @(negedge clk) if (!rst) begin
             nc++; if (rg_wreq && rg_wack) nw++; if (rg_rreq && rg_rack) nr++; cpq <= rf.est == 3'd5; if (rf.est == 3'd5 && !cpq) ncp++;
@@ -196,8 +214,8 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     always @(posedge clk) if (!rst) begin
         l3d_go <= 0; frame_go <= 0;
         vpos++;
-        if (cut > 0 && vline > 12 && vline < 190 && vpos > 300 && (cuta != 0 || dut.est == 3'd4) && $urandom % (cut * 600) == 0) begin      // (in a block's words)
-            vline = 259; vpos = 0; frame_go <= 1; frame++; cuts++; if (rq_a.size() > 1) cuts2++;
+        if (cut > 0 && (vline > 12 && vline < 190 || NL == 230 && vline < 211) && vpos > 300 && (cuta != 0 || dut.est == 3'd4) && $urandom % (cut * 600) == 0) begin      // (in a block's words)
+            vline = NL == 230 ? 240 : 259; vpos = 0; frame_go <= 1; frame++; cuts++; if (rq_a.size() > 1) cuts2++;
         end
         if (vpos == 4260) begin
             vpos = 0;
@@ -205,11 +223,11 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
             if (vline == 215) begin frame_go <= 1; frame++; end
             sk = 1'b0;
             if (skip > 0 && vline > 0) sk = $urandom % skip == 0;   // (no draw when off: the seeds' streams stay)
-            if (vline < 192 && !sk) begin
+            if ((NL == 230 ? vline >= V0 || vline < 211 : vline < 192) && !sk) begin
                 l3d_go <= 1;
-                sweep_d = vline;
-                sweep_ok = dut.rb_v[vline[0]] && dut.rb_y[vline[0]] == 8'(vline);
-                sweep_p = sweep_ok && dut.rb_p[vline[0]];
+                sweep_d = NL == 230 ? (vline >= V0 ? vline - V0 : vline + 19) : vline;
+                sweep_ok = dut.rb_v[sweep_d[0]] && dut.rb_y[sweep_d[0]] == 8'(sweep_d);
+                sweep_p = sweep_ok && dut.rb_p[sweep_d[0]];
                 sweep_k = 0;
                 sweep_x = 0;
             end
@@ -245,10 +263,10 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
     int rf_last = -1;
     task automatic draw_frame(input int f);
         r_go <= 9'd0;
-        for (int y = 0; y < 192; y++) begin
+        for (int y = 0; y < NL; y++) begin
             int t;
             t = ($urandom % heavy == 0) ? 4260 * (3 + $urandom % 6) : (600 + $urandom % 3000) * slow / 100;
-            while (dut.y_lim < 9'(y + YLAG > 191 ? 191 : y + YLAG) && frame == f) @(posedge clk);
+            while (dut.y_lim < 9'(y + YLAG > NL - 1 ? NL - 1 : y + YLAG) && frame == f) @(posedge clk);
             // the line buffer: the clear colour, then the pixels left to right
             for (int x = 0; x < 256; x++) lb[y % LS][x] = CLR;
             r_go <= 9'(y + 1);
@@ -293,6 +311,9 @@ module tb_g3d_ring #(parameter int YLAG = 0, parameter bit LLR = 0, parameter bi
                 fork draw_frame(frame); join_none
             end
         end
+`ifdef RING_BASE
+        $display("EQ: %0d of %0d clocks differ from the base", eqn, eqc);
+`endif
         if (WYLD) $display("WYLD: %0d line writes paused for the needed line's read, %0d copies", yields, copies);
         if (cut > 0) $display("cut: %0d frames cut short, %0d with two block reads on the way, %0d in the clock an operation begins", cuts, cuts2, cutw);
         if (RA) $display("RA: %0d of the block reads taken while another's words were due", ahead);

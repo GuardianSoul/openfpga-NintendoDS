@@ -7,6 +7,11 @@
 #include <string>
 #include <vector>
 
+// the picture's lines: 192, or 230 for the raster with l230 (Fill Screen; rules.sh LINES=230)
+#ifndef G3D_LINES
+#define G3D_LINES 192
+#endif
+
 namespace g3d
 {
 

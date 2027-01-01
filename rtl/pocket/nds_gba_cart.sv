@@ -29,11 +29,24 @@
 // before /RD falls; /RD and /WR low T_RD, high T_HI: 120 / 120 / 120 / 300 / 120 ns, near kewalker/gba-core's
 // (108 / 108 / 108 / 269 / 108 ns at 74.25 MHz) and slower than the GBA's 4-cycle first access (240 ns): the Pocket's
 // level translators sit between the pins and the cartridge.
+// DEV 1 (docs/results/slot2-real-20261229): DS accessories in the slot too (Paddle Controller, Guitar Grip, Motion Pack, Rumble Pak), by the DS's bus
+// alone, nothing per device:
+//  - they have no GBA header; they pull a few data lines low (GBATEK, DeSmuME, BlocksDS: the paddle's ROM reads 0xEFFF, the grip's 0xF9FF, the motion
+//    pack's 0xFCFF). ok: the header's halfword reads neither all ones nor all zeros;
+//  - a line nobody drives must read 1, not the address that was on it: AD is driven to ones for T_TA between the address and the release, and
+//    A[23:16] before a save read's /CS2 (/CS2 high: a GBA cartridge drives nothing then);
+//  - a ROM write reaches the slot (x_rom: a halfword; /CS falls on the address, the data on AD, /WR pulsed): the Rumble Pak's motor, a cartridge's GPIO;
+//  - a slot whose header reads all ones F_BLIND times is opened all the same (blind): what is in it may answer only at other addresses (the Slide
+//    Controller answers with A19 high), and an empty slot reads all ones through it anyway. While blind the GB check and the header are done again
+//    every F_RETRY between two accesses: a GB cartridge pushed in later is still found and left alone, its last access answered without the pins;
+//  - PHI runs at EXMEMCNT bits 6:5's rate (off, 4.19, 8.38, 16.76 MHz): Arkanoid DS sets 4.19 for the paddle.
 // dg_*: what the last attempt saw (core_top_ds GC_DIAG reads them back in gba-slot.sav); pruned when unconnected.
 `default_nettype none
 module nds_gba_cart #(
+    parameter integer DEV = 0,          // 1: accessories without a GBA header, ROM writes, PHI (above)
     parameter integer F_PWR = 2,        // slow ticks (DS frames, 16.7 ms) from en to the first access: 17-33 ms
     parameter integer F_RETRY = 6,      // slow ticks between attempts: 84-100 ms
+    parameter integer F_BLIND = 3,      // DEV: attempts that read all ones before the slot is opened blind
     parameter integer T_SU  = 8,
     parameter integer T_LH  = 8,
     parameter integer T_TA  = 8,
@@ -52,8 +65,12 @@ module nds_gba_cart #(
     output logic        r_rvalid,
     input  logic        x_req,          // save: one byte, held until x_ack
     input  logic        x_we,
+    input  logic        x_rom,          // DEV: with x_we a ROM halfword write at {x_ah, x_addr[15:1]}
+    input  logic [24:16] x_ah,
     input  logic [15:0] x_addr,
-    input  logic [7:0]  x_wd,
+    input  logic [15:0] x_wd,           // (the save: bits 7:0)
+    input  logic [1:0]  phs,            // DEV: EXMEMCNT bits 6:5
+    output logic        phi = 1'b0,     // the slot's PHI pin while pin30 is driven
     output logic        x_ack,
     output wire  [31:0] rdata,          // with r_rvalid the ROM word, with x_ack the save byte in every lane
     // the pins (core_top_ds drives cart_tran_* from these)
@@ -84,6 +101,23 @@ module nds_gba_cart #(
     logic [2:0]  n;             // halfwords left in the burst (the header: 1)
     logic        sig;           // byte 0xB2 was 0x96
     logic        hw;            // the word's high halfword
+    logic        w = 1'b0;      // DEV: a ROM write
+    logic        chk = 1'b0;    // the header is being read, not data
+    logic        ones;          // DEV: it read all ones
+    logic        bl = 1'b0;     // DEV: open blind
+    logic [1:0]  bn = 2'd0;     // DEV: attempts that read all ones
+    logic        pre;           // DEV: C_AD's second part (AD at ones, or the write's data)
+    logic [3:0]  phc = 4'd0;    // DEV: PHI's divider (67.03 MHz / 16, 8, 4)
+    generate if (DEV != 0) begin : g_phi
+        always_ff @(posedge clk) begin
+            phc <= phc + 4'd1;
+`ifdef SD_PHI_MUT
+            phi <= phs == 2'd1 && phc[2];                                                       // (mutant: twice the rate)
+`else
+            phi <= phs == 2'd1 ? phc[3] : phs == 2'd2 ? phc[2] : phs == 2'd3 && phc[1];
+`endif
+        end
+    end endgenerate
     wire         tz = t == 5'd0;
     // the read data: the pins sampled every clock (no logic in front of the registers), the word's low halfword kept;
     // core_top_ds's choice between this and the ROM cache's word takes the rest in the same LUT
@@ -103,7 +137,12 @@ module nds_gba_cart #(
 `else
     assign p30_oe = st != C_OFF && st != C_DEAD;
 `endif
-    assign r_ack  = st == C_IDLE && r_req && !x_req;
+    wire         dead = DEV != 0 && st == C_DEAD;            // (a request made while the check found the GB cartridge)
+`ifdef SD_DEAD_MUT
+    assign r_ack  = st == C_IDLE && r_req && !x_req;                                            // (mutant: it waits for ever)
+`else
+    assign r_ack  = (st == C_IDLE || dead && n == 3'd0) && r_req && !x_req;
+`endif
 
     always_ff @(posedge clk) begin
         r_rvalid <= 1'b0; x_ack <= 1'b0;
@@ -119,30 +158,50 @@ module nds_gba_cart #(
                    else if (tz) begin
                        n_rd <= 1'b1; dg_gbb <= a_i;
 `ifdef GC_GB_MUT
-                       if (1'b0) begin gb <= 1'b1; st <= C_DEAD; ad_oe <= 1'b0; end          // (mutant: no GB check)
+                       if (1'b0) begin gb <= 1'b1; ok <= 1'b0; st <= C_DEAD; n <= 3'd0; ad_oe <= 1'b0; end          // (mutant: no GB check)
 `else
-                       if (a_i == 8'hCE) begin gb <= 1'b1; st <= C_DEAD; ad_oe <= 1'b0; end
+                       if (a_i == 8'hCE) begin gb <= 1'b1; ok <= 1'b0; st <= C_DEAD; n <= 3'd0; ad_oe <= 1'b0; end
 `endif
                        else begin                            // the header's halfword 0x59 (byte 0xB2)
                            st <= C_CS; ad_o <= 16'h0059; a_o <= 8'h00; a_oe <= 1'b1; t <= 5'(T_SU);
-                           n <= 3'd0; sig <= 1'b0;
+                           n <= 3'd0; sig <= 1'b0; chk <= 1'b1;
                        end
                    end
-            C_IDLE: if (x_req) begin                        // the save: /CS2 with A[15:0] on AD
-                       st <= C_X; ad_o <= x_addr; ad_oe <= 1'b1; a_o <= x_wd; a_oe <= x_we; t <= 5'(T_SU);
+            C_IDLE: if (DEV != 0 && x_req && x_rom) begin   // a ROM write (x_ack is its end: not again in that clock)
+                       if (!x_ack) begin
+                           st <= C_CS; ad_o <= {x_ah[16], x_addr[15:1]}; ad_oe <= 1'b1; a_o <= x_ah[24:17]; a_oe <= 1'b1; t <= 5'(T_SU);
+                           n <= 3'd0; w <= 1'b1;
+                       end
+                    end else if (x_req) begin               // the save: /CS2 with A[15:0] on AD
+                       st <= C_X; ad_o <= x_addr; ad_oe <= 1'b1; t <= 5'(T_SU);
+`ifdef SD_PRE_MUT
+                       a_o <= x_wd[7:0]; a_oe <= x_we;                                          // (mutant: what was on it stays)
+`else
+                       a_o <= x_wd[7:0] | {8{DEV != 0 && !x_we}}; a_oe <= x_we || DEV != 0;
+`endif
                     end else if (r_req) begin
                        st <= C_CS; ad_o <= {r_addr[16:4], 3'd0}; ad_oe <= 1'b1; a_o <= r_addr[24:17]; a_oe <= 1'b1; t <= 5'(T_SU);   // halfword byte >> 1
                        n <= 3'd7; hw <= 1'b0;
-                    end
+                    end else if (DEV != 0 && bl && f == 3'd0) st <= C_PWR;      // blind: what is in the slot now?
             // a ROM burst: /CS falls on the address, AD turns around, then /RD pulses
-            C_CS:  if (tz) begin n_cs <= 1'b0; st <= C_AD; t <= 5'(T_LH - 1); end
+            C_CS:  if (tz) begin n_cs <= 1'b0; st <= C_AD; t <= 5'(T_LH - 1); pre <= 1'b0; end
             C_AD:  if (tz) begin
-                       if (ad_oe) begin ad_oe <= 1'b0; t <= 5'(T_TA - 1); end
+                       if (DEV != 0 && ad_oe && !pre) begin
+                           pre <= 1'b1; t <= 5'(T_TA - 1);
+`ifdef SD_PRE_MUT
+                           if (w) ad_o <= x_wd;                                                 // (mutant: the address stays on AD)
+`else
+                           ad_o <= w ? x_wd : 16'hFFFF;
+`endif
+                       end else if (DEV != 0 && w) begin n_wr <= 1'b0; st <= C_RD; t <= 5'(T_RD - 1); end
+                       else if (ad_oe) begin ad_oe <= 1'b0; t <= 5'(T_TA - 1); end
                        else begin n_rd <= 1'b0; st <= C_RD; t <= 5'(T_RD - 1); end
                    end
             C_RD:  if (tz) begin
                        n_rd <= 1'b1; st <= C_HI; t <= 5'(T_HI - 1);
-                       if (ok) begin                          // the ROM read: two halfwords a word (the high one is ad_q
+                       if (DEV != 0) n_wr <= 1'b1;
+                       if (DEV != 0 && w) ;
+                       else if (!chk) begin                        // the ROM read: two halfwords a word (the high one is ad_q
                            if (!hw) lo <= ad_i;               // in the clock r_rvalid shows it)
                            hw <= !hw;
                            r_rvalid <= hw;
@@ -150,21 +209,26 @@ module nds_gba_cart #(
 `ifdef GC_SIG_MUT
                            sig <= ad_i[7:0] != 8'h00;                                       // (mutant: any byte)
 `else
-                           sig <= ad_i[7:0] == 8'h96;
+                           sig <= DEV != 0 ? ad_i != 16'hFFFF && ad_i != 16'h0000 : ad_i[7:0] == 8'h96;
 `endif
-                           dg_h <= ad_i;
+                           dg_h <= ad_i; ones <= ad_i == 16'hFFFF;
                        end
                    end
             C_HI:  if (tz) begin
                        if (n != 3'd0) begin n <= n - 3'd1; n_rd <= 1'b0; st <= C_RD; t <= 5'(T_RD - 1); end
                        else begin
                            n_cs <= 1'b1; a_oe <= 1'b0;
-                           if (ok) st <= C_IDLE;
-                           else if (sig) begin ok <= 1'b1; st <= C_IDLE; end
+                           if (DEV != 0) begin ad_oe <= 1'b0; w <= 1'b0; x_ack <= w; end
+                           chk <= 1'b0;
+                           if (!chk) st <= C_IDLE;
+                           else if (sig) begin ok <= 1'b1; bl <= 1'b0; st <= C_IDLE; end
+`ifndef SD_BLIND_MUT
+                           else if (DEV != 0 && (bl || ones && bn == 2'(F_BLIND - 1))) begin ok <= 1'b1; bl <= 1'b1; st <= C_IDLE; f <= 3'(F_RETRY); end
+`endif
 `ifdef GC_RETRY_MUT
                            else st <= C_DEAD;                                               // (mutant: one attempt)
 `else
-                           else begin st <= C_PWR; f <= 3'(F_RETRY); end                   // again later
+                           else begin st <= C_PWR; f <= 3'(F_RETRY); bn <= ones ? bn + 2'd1 : 2'd0; end    // again later
 `endif
                        end
                    end
@@ -172,7 +236,10 @@ module nds_gba_cart #(
 `ifdef GC_CS2_MUT
             C_X:   if (tz) begin n_cs2 <= 1'b0; st <= C_XS; t <= 5'd1; end                         // (mutant: the old margins)
 `else
-            C_X:   if (tz) begin n_cs2 <= 1'b0; st <= C_XS; t <= 5'(T_LH + T_TA - 1); end
+            C_X:   begin
+                       if (tz) begin n_cs2 <= 1'b0; st <= C_XS; t <= 5'(T_LH + T_TA - 1); end
+                       if (DEV != 0 && !x_we && t == 5'd1) a_oe <= 1'b0;   // (the ones on A[23:16]: off again before /CS2 falls)
+                   end
 `endif
             C_XS:  if (tz) begin
                        if (x_we) n_wr <= 1'b0; else n_rd <= 1'b0;
@@ -202,10 +269,14 @@ module nds_gba_cart #(
                        x_ack <= 1'b1;
 `endif
                    end
-            default: ;                                      // C_DEAD (a GB cartridge): until en drops
+            default: if (dead) begin                        // C_DEAD (a GB cartridge): until en drops
+                if (x_req) x_ack <= !x_ack;
+                if (r_ack) n <= 3'd4;
+                else if (n != 3'd0) begin n <= n - 3'd1; r_rvalid <= 1'b1; end
+            end
         endcase
-        if (rst || !en) begin
-            st <= C_OFF; ok <= 1'b0; gb <= 1'b0; t <= 5'd0; f <= 3'd0;
+        if (rst || !en && st != C_XE) begin                     // (C_XE: address and byte held after a write, /CS2 last)
+            st <= C_OFF; ok <= 1'b0; gb <= 1'b0; t <= 5'd0; f <= 3'd0; w <= 1'b0; chk <= 1'b0; bl <= 1'b0; bn <= 2'd0;
             ad_oe <= 1'b0; a_oe <= 1'b0; n_cs <= 1'b1; n_rd <= 1'b1; n_wr <= 1'b1; n_cs2 <= 1'b1;
         end
     end

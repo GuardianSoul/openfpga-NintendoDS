@@ -1,6 +1,6 @@
 @ ARM9 dirty-line evictions (a write-back cache allocates on reads only: each word is read, then stored) (arm9_mem EVB):
 @ 2.5x the D-cache in distinct words written through the write-back D-cache (every line is evicted dirty many times
-@ over; 10 KB at the DS's 4 KB), then twice the D-cache read from elsewhere to push the last dirty lines out, then every
+@ over; 10 KB at the DS's 4 KB), then 8 times the D-cache read from elsewhere to push the last dirty lines out, then every
 @ word compared through the uncached alias of the same memory. The cache's shape comes from the testbench (cp15.inc
 @ D_GEOM; the DS's when absent). Exit code 0 = pass, else 0x100 + the failing word, or 0x400 + the failing set (part 4).
 .syntax unified
@@ -33,14 +33,21 @@ _start:
     add     r1, r1, #1
     cmp     r1, r12
     bne     1b
-    @ push the last dirty lines out: read twice the D-cache elsewhere
-    mov     r6, r14, lsl r10
-    mov     r6, r6, lsr #1                  @ words
+    @ push the last dirty lines out: every line of 8 times the D-cache elsewhere, and one line more after each way's size:
+    @ the DS's one round-robin counter for all sets would otherwise give each set the same way on every pass (R95)
+    mov     r6, r14, lsl #3                 @ passes, each a way's size
     ldr     r4, =OTHER
-    mov     r1, #0
-2:  ldr     r3, [r4, r1, lsl #2]
-    add     r1, r1, #1
-    cmp     r1, r6
+    mov     r5, #1
+    mov     r5, r5, lsl r10
+2:  mov     r1, #0
+21: ldr     r3, [r4, r1]
+    add     r1, r1, #32
+    cmp     r1, r5
+    bne     21b
+    add     r4, r4, r5
+    add     r3, r4, #0x50000
+    ldr     r3, [r3]
+    subs    r6, r6, #1
     bne     2b
     @ compare through the alias
     ldr     r0, =ALIAS

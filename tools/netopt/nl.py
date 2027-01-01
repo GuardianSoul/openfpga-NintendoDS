@@ -278,7 +278,10 @@ def arrival(N):
     return arr
 REGPORTS = ('clk', 'd', 'asdata', 'clrn', 'aload', 'sclr', 'sload', 'ena', 'prn', 'q')
 PLAIN = re.compile(r'^[A-Za-z_][A-Za-z0-9_$]*(\[\d+\])?$|^\d+\'[bdh][0-9a-fA-F]+$')
-def em(s): return s if PLAIN.match(s) else '\\' + s + ' '
+# nets of the top level that the netlist declares as escaped names, \count[13]: written without the backslash they would be a bit of a bus `count` that is not there
+ESCAPED = set(); BITS = re.compile(r'^wire \\([A-Za-z_][A-Za-z0-9_$]*\[\d+\]) ;$', re.M)
+def em(s): return s if PLAIN.match(s) and s not in ESCAPED else '\\' + s + ' '
+def ec(s): t = em(s); return t if t.endswith(' ') else t + ' '      # a cell's name: vqm.py needs the blank behind a plain one too
 def emit(nl, orig_pkl, fin, fout):
     """write nl as VQM text: the original text with dead cells removed, changed logic cells written anew, changed
     inputs of other cells rewritten, the new inverted aliases declared and new plain logic cells (restruct.py) added
@@ -286,6 +289,7 @@ def emit(nl, orig_pkl, fin, fout):
     ocells, oalias = pickle.load(open(orig_pkl, 'rb'))[:2]
     cells = nl.cells; alias = nl.alias
     src = open(fin, errors='replace').read()
+    ESCAPED.update(BITS.findall(src))
     src = src.replace('| renamed_net_', '|renamed_net_').replace('__ALT_INV__ renamed_net_', '__ALT_INV__renamed_net_').split('\n')
     deadnets = set()
     for n, c in ocells.items():
@@ -300,9 +304,9 @@ def emit(nl, orig_pkl, fin, fout):
         P = c['ports']; ls = []
         for p in DIN + ('cin', 'sharein') + LOUT:
             if p in P: ls.append('\t.' + p + '(' + em(P[p][0]) + ')')
-        out.append('cyclonev_lcell_comb ' + em(name) + '(\n' + ',\n'.join(ls) + ');')
+        out.append('cyclonev_lcell_comb ' + ec(name) + '(\n' + ',\n'.join(ls) + ');')
         for k in ('shared_arith', 'extended_lut', 'lut_mask'):
-            out.append('defparam ' + em(name) + '.' + k + ' = "' + c['params'][k] + '";')
+            out.append('defparam ' + ec(name) + '.' + k + ' = "' + c['params'][k] + '";')
     ASG = re.compile(r'^assign (\S+)\s+= (~ )?(\S+)\s*;$')
     while i < N:
         l = src[i]; m = CELL.match(l)
@@ -322,7 +326,7 @@ def emit(nl, orig_pkl, fin, fout):
             body = '\n'.join(src[i:j + 1])
             if ctype == 'dffeas' and set(c['ports']) != set(oc['ports']):       # controls added (ctl.py): written anew
                 assert set(c['ports']) <= set(REGPORTS), name
-                out.append('dffeas ' + em(name) + '(\n' + ',\n'.join('\t.' + p + '(' + em(c['ports'][p][0]) + ')' for p in REGPORTS if p in c['ports']) + ');')
+                out.append('dffeas ' + ec(name) + '(\n' + ',\n'.join('\t.' + p + '(' + em(c['ports'][p][0]) + ')' for p in REGPORTS if p in c['ports']) + ');')
                 st['registers written anew'] += 1; i = j + 1; continue
             if ctype not in PLL and c['ports'] != oc['ports']:
                 outs = OUTS[ctype]

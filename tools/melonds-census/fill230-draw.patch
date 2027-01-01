@@ -1,0 +1,112 @@
+# after fill230.patch: the software renderer draws 230 lines (run with FILL3D=1), the screen shows its lines 19 to 210, and F230OUT=DIR (env) writes
+# every picture's 230 lines as DIR/NNN.raw, 256 x 230 words of the 3D colour buffer {alpha, b6, g6, r6}. patch -p1.
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -1766,7 +1766,7 @@
+         AttrBuffer[x] = polyid;
+     }
+ 
+-    for (int x = ScanlineWidth; x < ScanlineWidth*193; x+=ScanlineWidth)
++    for (int x = ScanlineWidth; x < ScanlineWidth*231; x+=ScanlineWidth)
+     {
+         ColorBuffer[x] = 0;
+         DepthBuffer[x] = clearz;
+@@ -1776,7 +1776,7 @@
+         AttrBuffer[x+257] = polyid;
+     }
+ 
+-    for (int x = ScanlineWidth*193; x < ScanlineWidth*194; x++)
++    for (int x = ScanlineWidth*231; x < ScanlineWidth*232; x++)
+     {
+         ColorBuffer[x] = 0;
+         DepthBuffer[x] = clearz;
+@@ -1788,9 +1788,9 @@
+     if (GPU3D.RenderDispCnt & (1<<14))
+     {
+         u8 xoff = (GPU3D.RenderClearAttr2 >> 16) & 0xFF;
+-        u8 yoff = (GPU3D.RenderClearAttr2 >> 24) & 0xFF;
++        u8 yoff = (GPU3D.RenderClearAttr2 >> 24) & 0xFF - 19;
+ 
+-        for (int y = 0; y < ScanlineWidth*192; y+=ScanlineWidth)
++        for (int y = 0; y < ScanlineWidth*230; y+=ScanlineWidth)
+         {
+             for (int x = 0; x < 256; x++)
+             {
+@@ -1828,7 +1828,7 @@
+ 
+         polyid |= (GPU3D.RenderClearAttr1 & 0x8000);
+ 
+-        for (int y = 0; y < ScanlineWidth*192; y+=ScanlineWidth)
++        for (int y = 0; y < ScanlineWidth*230; y+=ScanlineWidth)
+         {
+             for (int x = 0; x < 256; x++)
+             {
+@@ -1852,7 +1852,7 @@
+ 
+     RenderScanline(0, j);
+ 
+-    for (s32 y = 1; y < 192; y++)
++    for (s32 y = 1; y < 230; y++)
+     {
+         RenderScanline(y, j);
+         ScanlineFinalPass(y-1);
+@@ -1862,7 +1862,7 @@
+             Platform::Semaphore_Post(Sema_ScanlineCount);
+     }
+ 
+-    ScanlineFinalPass(191);
++    ScanlineFinalPass(229);
+ 
+     if (threaded)
+         // If this renderer is threaded, notify the main thread that we're done with the frame.
+@@ -1921,7 +1921,7 @@
+         RenderThreadRendering = true;
+         if (FrameIdentical)
+         { // If no rendering is needed, just say we're done.
+-            Platform::Semaphore_Post(Sema_ScanlineCount, 192);
++            Platform::Semaphore_Post(Sema_ScanlineCount, 230);
+         }
+         else
+         {
+@@ -1948,7 +1948,7 @@
+ 
+     if (RenderThreadRunning.load(std::memory_order_relaxed))
+     {
+-        if (line < 192)
++        if (line < 230)
+             // We need a scanline, so let's wait for the render thread to finish it.
+             // (both threads process scanlines from top-to-bottom,
+             // so we don't need to wait for a specific row)
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -533,7 +533,7 @@
+     // offscreen in that border
+ 
+     static constexpr int ScanlineWidth = 258;
+-    static constexpr int NumScanlines = 194;
++    static constexpr int NumScanlines = 232;
+     static constexpr int BufferSize = ScanlineWidth * NumScanlines;
+     static constexpr int FirstPixelOffset = ScanlineWidth + 1;
+ 
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <cstdio>
+ /*
+     Copyright 2016-2026 melonDS team
+ 
+@@ -112,7 +114,12 @@
+     if (line < 192)
+     {
+         // retrieve 3D output
+-        Output3D = Rend3D->GetLine(line);
++        Output3D = Rend3D->GetLine(line + 19);
++        if (line == 191) if (const char* o = getenv("F230OUT"))
++        {
++            static int fr = 0; char n[512]; snprintf(n, sizeof n, "%s/%03d.raw", o, fr++);
++            if (FILE* f = fopen(n, "wb")) { for (int y = 0; y < 230; y++) fwrite(Rend3D->GetLine(y), 4, 256, f); fclose(f); }
++        }
+ 
+         CENSUS_HOOK(Line2D, line);
+         // draw BG/OBJ layers

@@ -101,6 +101,7 @@ module nds_io #(
     input  logic [31:0] rom_size,
     input  logic        mem_dirty,      // main RAM / VRAM power up random (the boot program clears them)
     input  logic        fw_boot,        // the firmware start-up, Core Setting "Skip Firmware" Off (the boot program starts the BIOS)
+    input  logic [2:0]  fs_miss,        // files the Pocket did not load, static: {firmware.bin, bios7.bin, bios9.bin} (sw/cheats/read9.c says so)
     input  logic [7:0]  save_info,      // from the shell, static: {tables valid, type, .sav size valid, type}
     input  logic        rtc_valid,      // the APF's date and time (BCD 0xYYYYMMDD, 0x00HHMMSS), static once valid:
     input  logic [31:0] rtc_date,       // read by the boot program, which sets the RTC from them (nds_rtc)
@@ -111,9 +112,10 @@ module nds_io #(
     output logic [15:0] powcnt1,
     output logic [1:0]  pow2d,           // {powcnt1[9], powcnt1[1]}
     output logic [1:0]  powcnt2,
+    output logic        exmem_m7,       // EXMEMCNT bit 15: the ARM7 goes first in main RAM (sys_dma P7F)
     output wire         exmem_o,        // EXMEMCNT bit 11: the ARM7 has the card slot
     output logic        exmem_g7,       // EXMEMCNT bit 7: the ARM7 has the GBA slot (nds_gbaslot)
-    output logic [4:0]  exmem_tm,       // EXMEMCNT bits 4:0: the GBA slot's times (the ARM9's register)
+    output logic [6:0]  exmem_tm,       // EXMEMCNT bits 6:0: the GBA slot's times and PHI (the ARM9's register)
     output logic [1:0]  wramcnt,
     output logic [71:0] vramcnt,
     output logic        vramcnt_chg,    // a clock with vramcnt just changed
@@ -282,7 +284,7 @@ module nds_io #(
         if (rst) begin
             keycnt9 <= 16'd0; keycnt7 <= 16'd0;
             postflg9 <= 2'd0; postflg7 <= 1'b0;
-            powcnt1 <= 16'd0; powcnt2 <= 2'd0; exmem_o7 <= 1'b0; exmem_g7 <= 1'b0; exmem_tm <= 5'd0; wramcnt <= 2'd0;
+            powcnt1 <= 16'd0; powcnt2 <= 2'd0; exmem_o7 <= 1'b0; exmem_m7 <= 1'b0; exmem_g7 <= 1'b0; exmem_tm <= 7'd0; wramcnt <= 2'd0;
             bootctl <= 32'd0;
             tsc_kx <= 14'h1000; tsc_ky <= 14'h1000; tsc_ox <= 14'd8; tsc_oy <= 14'd8;
             disp3dcnt <= 32'd0; gx_irqmode <= 2'd0;
@@ -306,8 +308,8 @@ module nds_io #(
                 // (0x134 RCNT and 0xF04 scratch: only read back, the mirror holds them)
                 // 0x204 EXMEMCNT: bit 11 here, the rest only reads back (the mirror holds the ARM9's; the ARM7
                 // reads them too, its own GBA-slot timing bits are not kept)
-                if (a9 && wa[11:0] == 12'h081 && io_be[1]) exmem_o7 <= io_wdata[11];
-                if (a9 && wa[11:0] == 12'h081 && io_be[0]) begin exmem_g7 <= io_wdata[7]; exmem_tm <= io_wdata[4:0]; end
+                if (a9 && wa[11:0] == 12'h081 && io_be[1]) begin exmem_o7 <= io_wdata[11]; exmem_m7 <= io_wdata[15]; end
+                if (a9 && wa[11:0] == 12'h081 && io_be[0]) begin exmem_g7 <= io_wdata[7]; exmem_tm <= io_wdata[6:0]; end
                 if (a9 && wa[11:0] == 12'h090)                    // 0x240 VRAMCNT_A-D
                     for (int b = 0; b < 4; b++) if (io_be[b]) begin
                         vcnt[b] <= io_wdata[b*8 +: 8] & vmask(b);
@@ -468,7 +470,7 @@ module nds_io #(
 `ifdef IO_NOID_MUT
         if (NO_ID && wa[11:0] == 12'h3C6) misc_r |= 32'h5053_444E;      // (mutant: the word beside them changed)
 `endif
-        if (wa[11:0] == 12'h3C6) misc_r |= {30'd0, fw_boot, mem_dirty};  // 0xF18
+        if (wa[11:0] == 12'h3C6) misc_r |= {27'd0, fs_miss, fw_boot, mem_dirty};  // 0xF18
         // 0xF1C: [7:0] the shell's save information (docs/saves.md: the boot ROM's save type), [20:16] nds_ss's status
         // (the save states' program, sw/savestate/ss.h S_*). One word: two decodes of it left save_info unreachable
         if (wa[11:0] == 12'h3C7) misc_r |= {9'd0, ss_rd, 8'd0, save_info};

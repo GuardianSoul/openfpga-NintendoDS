@@ -28,7 +28,7 @@ module tb_ds_dev #(
     input  logic [15:0] oy,
     output logic        pen_down
 );
-    nds_spi u_spi (
+    nds_spi u_spi (.boot(1'b0),
         .clk, .rst, .tick, .io_req(spi_req), .io_we, .io_be, .io_wdata, .io_rdata(spi_rdata),
         .irq(spi_irq), .pwr_off, .fw_req, .fw_half(1'b0), .fw_addr, .fw_ack, .fw_rdata,
         .pen, .tx, .ty, .kx, .ky, .ox, .oy, .pen_down);

@@ -24,8 +24,15 @@ module nds_top #(
     parameter bit KEY1 = 1'b0,          // the card's KEY1 start answered by SERV (nds_cart KEY1; the firmware start-up, Core Setting "Skip Firmware" Off)
     parameter bit SND_CAPTURE = 1'b1,   // sound CAPTURE (0: temporary, docs/ds-rules.md)
     parameter bit SND_CAP_DS = 1'b0,    // sound CAP_DS: the capture's channel source and rounding as the DS's (R196, R297, R258, R260)
-    parameter integer SND_HOLD_DS = 0,  // sound HOLD_DS: SOUNDxCNT bit 15 keeps the last sample of an ended one-shot (1, R416), of any stop (2, assumed)
+    parameter integer SND_HOLD_DS = 0,  // sound HOLD_DS: SOUNDxCNT bit 15 keeps the last sample of an ended one-shot (1), of any stop and with its volume (2, the DS's rule, R416)
+    parameter bit SND_SHORT_DS = 1'b0,  // sound SHORT_DS: a PCM loop of 1 to 3 words plays (R423)
+    parameter bit SND_LAST_DS = 1'b0,   // sound LAST_DS: a one-shot's last sample plays on for its time after busy went off (R424)
     parameter integer SND_TM = 0,       // sound TM: five of its paths shortened, one bit each (exact, timing only; 8 and 16 new, #4422)
+    parameter bit VCM_DS = 1'b0,        // nds_disp VCM: the VCOUNT match compared all the time (R426)
+    // the ARM7's sleep (HALTCNT C0h) stops the ARM9, both CPUs' timers, the sound's step and the display's interrupts and DMA starts until it
+    // wakes (R436). The raster itself runs on: the Pocket's picture, the save states' trap and the save's timer count its frames
+    parameter bit SLEEP_DS = 1'b0,
+    parameter bit IPC_DS = 1'b0,        // sys_ipc EMPTY_DS: a read of an empty IPC FIFO gives the entry before the read index (R422)
     parameter bit SND_PAN_W0 = 1'b0,    // sound PAN_W0: the mixer's pan from registers, not the register RAM (exact, timing only)
     parameter integer SOUND = 0,        // 1: rtl/sound (16 channels, capture); 0: a register stub
     parameter integer GPU3D = 0,        // 1: rtl/gpu3d (geometry engine, rasterizer: nds_gpu3d); 0: a register stub
@@ -62,6 +69,18 @@ module nds_top #(
     parameter integer GX_LVO = 0,       // GX: LSTATE: LIGHT_VECTORs overlapped, 12 clocks each for 20 (gpu3d_gxlight3 LVO)
     parameter integer GX_SRCH1 = 0,     // GX: one search for a packed command word's next command, a clock after the word is taken (gpu3d_gxfront SRCH1); the same clocks
     parameter integer GX_TXW = 0,       // GX: a TEXIMAGE_PARAM token writes three words, not five: 4 clocks for 6
+    parameter integer GX_TX1 = 0,       // GX: with GX_TXW, TEXIMAGE_PARAM's token writes TEXP alone: 2 clocks for 4 (the DS's one cycle); TEXM and TRT have no reader left
+    parameter integer GX_STG = 4,       // GX: the slot groups a triangle strip may use, 4 to 6; 6 with GX_CUF: culled strips at the DS's rate
+    parameter integer GX_CUF = 0,       // GX: the cull unit takes a polygon every 19 clocks for 29 (gpu3d_gxcull1 FAST): the DS's culled strip, 9.5 cycles a triangle
+    parameter integer GX_CM2 = 0,       // GX: VIEWPORT, SHININESS and a BOX_TEST outside the view at the DS's rate (gpu3d_gxeng CM2)
+    parameter integer GX_MRS = 0,       // GX: the clip and vector matrix are read from a copy of their words (gpu3d_gxeng MRS; needs RAM_MOVE 32768)
+    parameter integer GX_BOXT = 0,      // GX: a BOX_TEST takes the DS's time (gpu3d_gxeng BOXT; needs GX_FILL)
+    parameter integer GX_F230 = 0,      // Fill Screen with 230 real lines, + 2: a game reads the DS's values back (gpu3d_gxeng F230R), + 4: fill3d_s (F230S) (docs/results/fill-230-20261231; needs GX_FILL and GX_BOXT): GX, the raster's frame and engine A's extra lines
+    parameter integer GX_FILL = 0,      // GX: Fill Screen (gpu3d_gxeng FILL)
+    parameter integer GX_OCM = 0,       // GX: the vertex groups' outcodes in one MLAB (gpu3d_gxeng OCM)
+    parameter integer GX_PSW = 0,       // GX: a SWAP_BUFFERS sorts before the VBlank it waits for (gpu3d_gxeng PSW)
+    parameter integer GX_PTM = 0,       // GX: polygons take the DS's time in the cost model (gpu3d_gxfront PTM)
+    parameter integer GX_CM3 = 0,       // GX: IDENTITY, SHININESS, POS_TEST and VEC_TEST at the DS's rate (gpu3d_gxeng CM3)
     parameter integer GX_MTF = 0,       // GX: with MPC, LFU: a matrix command and the polygon behind it 9 to 12 clocks shorter: the finish unit's key goes before the collected parameters
     parameter integer GX_NALU = 0,      // GX: the microcode's ALU of 17 bits, all matrix products on the lanes (gpu3d_gxeng NALU, gpu3d_gxrom_up3my; needs M32 and CUL1)
     parameter integer GX_DSA = 0,      // GX: with NALU, the lanes' sums down two chains of four DSP blocks (gpu3d_gxeng DSA, gpu3d_gxrom_up3mz)
@@ -104,15 +123,46 @@ module nds_top #(
     parameter integer A7_ER = 0,        // cpu_domain A7_ER: the ARM7 port's critical word first + early restart
     parameter integer A7_XB = 0,        // cpu_domain A7_XB: the ARM7 port's line fills as SRAM bursts
     parameter integer A7_ITD = 0,       // cpu_domain A7_ITD
+    parameter integer GL_CUT2 = 0,      // the same, continued: 1 nds_fabric RDC (needs GL_CUT 1024 and MEM's PWSD; docs/results/room-rdc-20261231),
+                                        // 2 the divider's divisor in one RAM (nds_sys DN1, with 65536: a block less),
+                                        // 4 the boot loader without a count and a word of its own (LDS below; WIFI 3),
+                                        // 8 the 2D caches' generations from shift registers, not counts (gpu2d_cgen GLF),
+                                        // 16 the Pocket link's time-outs count the turns of apf_top's free-running count (core_top_ds T19),
+                                        // 32 the sound's run state in one M10K instead of four (sound RUN1),
+                                        // 64 the 2D line queue (nds_disp LQ; docs/results/line-queue-20261231; needs GL_CUT's LNC, SWR), 128 with it the sprite lines from
+                                        // their line's start (LQO), 256 with it BGxX, BGxY and WINxH latched at the line's end (LQL), 1024 with it Fast Forward
+                                        // waits at a line's end for a line that should have begun (nds_ff WAIT2D), 512 with it the 3D's
+                                        // texture reads pause while the drawing is a line behind and the 3D far ahead (nds_gpu3d TXH, nds_disp LQH)
     parameter integer GL_CUT = 0,       // exact area cuts outside the CPUs (docs/results/room-cuts-20261223), a bit each: 1 nds_io NO_ID, 2 nds_fabric RA_ADD1, 8 sound BUSY_RAM,
                                         // 32 nds_fabric SQ_M10K (two blocks), 64 nds_fabric PWSD (4 and 16 are core_top_ds's),
                                         // 256 the IPC FIFOs and nds_io's mirror in nds_sys's register RAM (nds_sys RG1, nds_io MR_X: two blocks less),
                                         // 512 the divider's dividend and quotient through RAMs a bit a clock (nds_sys MA1: two blocks more)
                                         // 1024 the I/O words are 0 outside their answers and meet in an OR (RDZ: docs/results/room-io-rdz-20261224)
+                                        // 2048 a root is busy as long as the DS's (nds_sys SQD), 4096 a division too, and both start with the DS's bus cycle
+                                        // (nds_sys DVD; needs 2048 and nds_vslot's phase, A9_RDP bit 25 or 26: docs/results/gxstr-div-20261230): not cuts
+                                        // 8192 the 3D unit's clear, fog and alpha registers in its table RAM (nds_gpu3d CR_RAM; needs sw/boot/boot9.s of 2026-12-30),
+                                        // 16384 the sound engine's memory address without a copy, 32768 nds_apf_host's millisecond counters in the bits they need (core_top_ds;
+                                        // docs/results/room-copies-20261230)
+                                        // 65536 the divider's remainder in the root's RAM (nds_sys RM1, with 512 and 4096: a block less), 131072 its dividend and the root's operand
+                                        // in one (NP1, with 512, 2048 and 4096: another; docs/results/room-blocks-20261231)
+                                        // 262144 the 2D reference points in nds_disp's parameter RAM (RPR), 524288 the windows' Y bytes too (WYR; same note),
+                                        // 1048576 the drawn line's number once (nds_disp LNC; same note)
+                                        // 2097152 DISPCAPCNT, MOSAIC and the mosaic lines there too, and the 2D engine takes the state words as the RAM has them (nds_disp SWR, gpu2d
+                                        // STW; with 262144 and 524288), 4194304 a window's X1 > X2 by the line's own edges (WXR, with 2097152),
+                                        // 8388608 the next background layer's words straight into its registers (gpu2d_bg LAD; not with a queue of 2D lines),
+                                        // 16777216 the CPU reads its display registers from nds_disp's parameter RAM itself (PRD; needs 4194304: an M10K less),
+                                        // 33554432 the CPU's words of u_regs from one block, no half chosen behind it (nds_sys RGL; needs 256),
+                                        // 67108864 the OBJ palette and 134217728 the background palette read a color at a time (gpu2d PALH),
+                                        // 268435456 the OBJ prefetch scan in the drawing pipeline's address path (gpu2d_obj RMP), 536870912 an ordinary OBJ's row in the
+                                        // rotated ones' row path (ORW; needs 268435456), 1073741824 the OBJs' work limit, right edge and offsets after the
+                                        // scan's clock (OBW; needs 536870912 and TSP_2D 256)
     parameter integer A9_CUT = 0,       // cpu_domain A9_CUT: exact area cuts of the ARM9, a bit each
     parameter integer CPU_TM = 0,       // cpu_domain CPU_TM: timing only, a bit each: 1 arm9_core, 2 arm9_mem, 4 arm7_ds; 8-128 arm_cpu's list (32 nds_fabric ACKQ too)
     parameter integer A7_CUT = 0,       // cpu_domain A7_CUT: exact area cuts of the ARM7, a bit each
     parameter integer A7_DW = 1,        // cpu_domain A7_DW: the ARM7 data cache's ways
+    parameter integer A7_QR = 0,        // cpu_domain A7_QR: the ARM7's loads of IME, IE, IF (1) and of SPICNT, SPIDATA (2) straight from the registers, 3 cycles as on the DS
+    parameter integer A7_CL = 0,        // cpu_domain and nds_fabric A7_CL: 1: the ARM7's main RAM and VRAM in 32-byte lines, its stores gathered; + 2: no faster than the DS
+    parameter integer A7_SB = 0,        // cpu_domain A7_SB + nds_fr_arb SNP: the ARM7's SRAM stores in 2 / 4 merging lines instead of a 4-word FIFO (docs/results/arm7-store-merge-20261229)
     parameter integer A7_HS = 0,        // nds_fr_arb HS + cpu_domain A7_HS: the ARM7 port keeps the SRAM between its accesses
     parameter         A9_RF = "MLAB",  // cpu_domain A9_RF     // the ARM7 port's tag stores double-pumped on clk_2x (cpu_domain A7_TPUMP)
     parameter integer DISP_AR_RAM = 1,  // nds_disp: 2D engine registers in MLAB (AR_RAM)
@@ -124,7 +174,8 @@ module nds_top #(
     // the calibrated and a harsher VRAM model (docs/2d-engine.md); the maintainer's #557
     // (256, hashed) showed KH's menu clean on hardware
     parameter integer G2D_TEX_IDXW = GPU3D != 0 ? 7 : 9,
-    parameter integer G2D_THASH = 0,       // gpu2d_bg THASH: the 2D BG texel cache's index: 0: c0 ^ c1; 4 (G2D_TEX_IDXW 8): fewer conflicts between layers (gpu2d_cache HASH 4)
+    parameter integer G2D_THASH = 0,       // gpu2d_bg THASH: the 2D BG texel cache's index: 0: c0 ^ c1; 4 (G2D_TEX_IDXW 8): fewer conflicts between layers (gpu2d_cache HASH 4); 5: and none within a bitmap turned by 90 degrees
+    parameter integer G2D_OHASH = 0,       // gpu2d_obj OHASH: the 2D OBJ texel cache's index: 0: c0 ^ c1; 6 (G2D_OTEX_IDXW 8): the rows of 64-wide OBJs 8 to 128 KB apart no longer evict each other (gpu2d_cache HASH 6)
     parameter integer G2D_EHASH = 0,       // nds_disp EHASH: 1: the 2D BG ext-palette cache keeps two layers' palettes of any two slots apart (gpu2d_cache HASH 3)
     parameter integer G2D_TXF = 0,          // nds_blk_arb TXF: 3D texture blocks before 2D blocks unless the 2D line is hurried (hurry2d)
     // G2D_WSPLIT: a CPU/DMA write through a BG view restarts only the 2D BG side's caches, one through an OBJ view only
@@ -132,6 +183,7 @@ module nds_top #(
     // 2: also one BG cache generation per engine, a write through one engine's BG view restarts only its;
     // 3: instead, an engine whose BG view is written turns volatile (its BG blocks job-local, gpu2d_bg VOL), the other's persist
     parameter integer G2D_WSPLIT = 0,
+    parameter integer G2D_VRL = 0,          // gpu2d_bg VRL (with G2D_WSPLIT 3): bit 0 the volatile state ends also with a restart due, bits 3:1 the written lines that start it
     parameter integer G2D_CFL = 0,          // nds_disp CFL: a capture write does not start the 2D caches over (LCDC blocks tagged by job)
     parameter integer G2D_OPFT = 0,         // nds_disp OPFT: the OBJ prefetch queues only blocks its texel cache misses (the 2D block-read fix)
     parameter integer G2D_OTEX_IDXW = 6,    // nds_disp OTEX_IDXW: the OBJ texel cache, log2 blocks (7: 128, both engines' OBJ tiles of a line stay in)
@@ -159,6 +211,7 @@ module nds_top #(
     parameter integer G3D_TCV2 = 0,     // ... nds_g3d_cache2: a scanner prefetches ahead of the head (timing only)
     parameter integer G3D_TXD = 0,      // gpu3d_raster TXD: texel misses overlap the pixels behind (timing only)
     parameter integer G3D_PXD = 0,      // gpu3d_raster PXD: palette request-to-use stages added (timing only)
+    parameter integer G3D_RULES = 0,                // 3D: the DS's 3D rules of 2026-12-30, one bit each (docs/results/3d-rules-20261230): 1 to 32 gpu3d_raster RULES (whole depth steps X, Y; shared edges; W factor; texture rounding; coverage start), 64 gpu3d_gxfin VTXZ (vertex depth), 128 gpu3d_gxclip1 CLTU (a clipped vertex's texture coordinates rounded up), 256 gpu3d_raster RULES 256 (mister-fd72af86.md: six more, one bit), 512 its CLRF (its red from (c << 12) | 0FFh), 1024 LFR (needs 512; toon and highlight take red with the light's four bits below its five), 2048 gpu3d_gxclip1 CLXY (needs 256; a clipped vertex's Z and W to the nearest, Y down, X up), 4096 gpu3d_raster RULES 4096 (mister-1604cd06.md: coverage steps at undrawn pixels, shadow masks from frame to frame, a wire frame's transparent texel black); 1 only with 32 (one multiplier; alone it misses timing by 4.9 ns), 1 to 4 only with 64; 94 leaves out 1 and 32, +81 ALMs against +192 for 127; 8192 to 131072 the batch of 2026-12-31 (docs/results/3d-rules-20261230/ties.md): 8192 facing by the line's width, 16384 equal depth only front over back, 32768 shared edges flat or steep alike (needs 4), 65536 the ends' depth without bit 0, 131072 W-buffer depth from the pixel's W
     parameter integer G3D_TSP = 0,                  // 3D, bits: 1 three paths cut by registers and nearer decodes, timing only (gpu3d_front, gpu3d_gxeng, gpu3d_gxfin TSP); 2 four more (nds_gpu3d, gpu3d_gxeng, gpu3d_gxlight2, gpu3d_gxfin TSP2); 4 the finish unit's rows (gpu3d_gxfin TSP3)
     parameter integer G3D_TSR = 0,                  // 3D raster: bit 0 the late descriptor's load without the pipeline's stall, bit 1 the shade weights' tests before their register, bit 2 the final pass's fog product registered (timing only, gpu3d_raster TSR)
     parameter integer G3D_NP5 = 0,                  // 3D raster: the two-palette stall without the format test (timing only)
@@ -167,6 +220,7 @@ module nds_top #(
     parameter integer G3D_EQW = 6,                  // 3D raster: with G3D_EQT, log2 texture / palette words asked for ahead
     parameter integer G3D_EQWP = 0,                 // 3D raster: the same for the palette's alone (0: as G3D_EQW; 5: one MLAB deep)
     parameter integer G3D_TCP2 = 0,                 // 3D raster: with G3D_TCP, the palette cache in 2 ways of 256 sets, still 8 KiB (nds_g3d_tcp P2)
+    parameter integer G3D_TCHX = 0,                 // 3D raster: with G3D_TCP, textures 8 KiB apart in different sets of the texture cache (nds_g3d_tcq HX)
     parameter integer G3D_TCPF = 0,                 // 3D raster: with G3D_TCP, the palette's blocks asked for before the texture's (nds_g3d_tcp PF)
     parameter integer G3D_TCP = 0,                  // 3D raster: both texel caches as one that looks a request up once (nds_g3d_tcp; for G3D_TCV2 and its options; 16-byte blocks, four on the way: VR_BF 4)
     parameter integer G3D_FPSKIP = 0,   // gpu3d_raster FPSKIP: the final pass skips unused fog steps
@@ -226,6 +280,8 @@ module nds_top #(
     parameter integer G3D_TCNF = 2,     // 3D: texture/palette blocks on the way (nds_gpu3d TC_NF; 4 with VR_BF 4)
     parameter integer VR_BF = 2,        // nds_vram VR_BF: blocks in flight on the VRAM port (2 or 4)
     parameter integer G3D_LMARK = 0,    // 3D (debug cards): late lines in colours by cause (nds_gpu3d LMARK)
+    parameter integer BLOW = 0,         // 1: `blow` puts noise on the microphone (nds_spi BLOW; docs/results/mic-blow-20261228)
+    parameter integer FASTFWD = 0,      // 1: Fast Forward (nds_ff; docs/results/fast-forward-20261227)
     parameter integer G3D_SWL = 15,     // 3D: the late-swap window stays open this many lines past line 215 (nds_gpu3d SWHOLD; at most 40)
     // 3D: a 3D frame shown late (the engine behind the DS model's swap: SWHOLD/SWPC) is shown with the POWCNT1 bit 15
     // of the frame the DS shows it in, not the live one (disp_swap; docs/ds-rules.md, a known difference)
@@ -248,6 +304,7 @@ module nds_top #(
     parameter integer A9_EVB = 0,    // 1: the ARM9's dirty fill victim goes to an eviction buffer, the fill starts at once (arm9_mem EVB)
     parameter integer A9_XD = 0,      // ARM9 cache sets: 2^XD (D) / 2^XI (I) times the DS's
     parameter integer A9_XI = 0,
+    parameter integer A9_DWAYS = 0,     // the ARM9 D-cache's ways (0: 2 with the 3D unit, else 4; the DS: 4)
     parameter integer A9_IWAYS = 0,     // the ARM9 I-cache's ways (0: as the D-cache's)
     parameter integer A9_OPT = 0,     // ARM9 speed options (arm_core / arm9_mem bitmask)
     parameter integer A9_RDP = 0,    // cpu_domain A9_RDP: bit 0 the refused uncached read sent again as its answer comes, bit 1 an LDM's main-RAM words as a burst, 3:2 a block transfer's first word with its address step, 7:4 DS pacing; bit 9 an LDM's VRAM, palette and OAM words as one request
@@ -298,6 +355,17 @@ module nds_top #(
     parameter integer G2D_L3X = 0,        // nds_l3d_xscroll LN: the 3D layer's scroll taken once per line, as the line's other registers (R166)
     parameter integer GX_REL = 1,         // nds_fabric GX_REL: an ARM9 waiting on the geometry engine releases the bus
     parameter integer A7_FIRST = 1,       // nds_fabric A7_FIRST: an ARM7 main-RAM request before an ARM9 one (0: the CPUs take turns)
+    // DMA_DS (dstrip, 2026-12-30), a bit each: 1 the ARM9 gets a turn between the units of an ARM7 DMA (nds_fabric DMA_A7 bit 0),
+    // 2 the ARM7's DMA within main RAM at the DS's pace (DMA_A7 bit 1, with DMA_PMM), 4 a DMA started again takes the new count (sys_dma RST),
+    // 32 a CNT written 0 as its channel starts ends it, not a run of 2,097,152 units (sys_dma CLR),
+    // 64 two clocks from one DMA channel to the next, for 6 (sys_dma NXT), 128 the DMAs of both CPUs in main RAM by EXMEMCNT bit 15 (sys_dma P7F),
+    // 256 an HBlank DMA into main RAM or WRAM starts at the HBlank (sys_dma HBN), 512 an address in main RAM that counts down or stands still costs the
+    // DS's time for a new row at every unit, as a source and as a target (nds_fabric DMA_RUN, sys_dma RUN), 1024 a run out of main RAM into
+    // palette, VRAM or OAM pays for its first row, 6 cycles (sys_dma OPN)
+    parameter integer DMA_DS = 0,
+    // NO_MIR (R125, 2026-12-31): addresses where the DS has nothing read 0 and take no store, a bit each: 1 the ARM7 from 0x10000000 up (nds_arm7_port NM),
+    // 2 the ARM9's 0x80000000-0xFFFEFFFF, 4 the ARM7's 0x00004000-0x00FFFFFF (nds_fabric NM), 8 sound channels below main RAM are silent (sound NM)
+    parameter integer NO_MIR = 0,
     parameter integer DMA_PMM = 0,        // nds_fabric DMA_PMM: main->main DMA reads paced to the DS (36)        // nds_fabric DMA_IOF: DMA I/O / GX-port writes acked without S_DONE
     parameter integer DMA_GX = 0,    // 1 (with DMA_UNIT, GPU3D): a unit's GX FIFO/command word posted to the geometry engine (nds_fabric DMA_GX); 3: the ARM9's too
     // 1: the GBA slot (slot 2) with a .gba file in it (nds_gbaslot; docs/results/gba-slot-20261219); without gba_on the
@@ -305,7 +373,9 @@ module nds_top #(
     parameter integer GBA_SLOT = 0,
     // 1 (with GBA_SLOT): gba_ext puts a real cartridge in the slot instead (core_top_ds nds_gba_cart): its ROM through
     // the cache port (byte addresses with bit 29), its save through gbx_* (the byte read back on cr_rdata)
-    parameter integer GBA_CART = 0
+    parameter integer GBA_CART = 0,
+    // 1 (with GBA_CART): DS accessories in the slot (core_top_ds SLOT_DEV): ROM writes reach it, EXMEMCNT's PHI rate goes out
+    parameter integer SLOT_DEV = 0
 ) (
     input  logic        clk,
     input  logic        clk_cpu,        // CPU_FAST: the CPUs' clock (unused otherwise)
@@ -341,7 +411,7 @@ module nds_top #(
     input  logic        clk_74a, ss_start, ss_load,
     // (clk_74a, nds_ss) the bridge's reset_n and its other host commands; the save flush's target command (in flight,
     // taken up by the Pocket) and its start, the Pocket's own slot read (0x0080); no new flush, the flush's run again
-    input  logic        ss_rn, ss_other, ss_tsv, ss_tack, ss_fls, ss_prq, ss_gone,
+    input  logic        ss_rn, ss_other, ss_tsv, ss_tack, ss_rfly, ss_fls, ss_prq, ss_gone,
     input  logic        ss_svw,                 // (clk) nds_ss svw
     output logic        ss_blk, ss_rerun,
     output logic        sst_ack, sst_busy, sst_ok, sst_err, ss_run, ss_prog, ss_took,
@@ -349,6 +419,7 @@ module nds_top #(
     output logic [3:0]  ss_page,
     input  logic        lid,            // the lid is closed (EXTKEYIN bit 7); opening it raises the ARM7's IF 22
     input  logic [11:0] keys,           // DS order: A B Sel Start Right Left Up Down R L X Y
+    input  logic        blow,            // (BLOW)
     input  logic        pen,
     input  logic [7:0]  pen_x,
     input  logic [7:0]  pen_y,
@@ -361,6 +432,7 @@ module nds_top #(
     input  logic [2:0]  k1_sel,
     output logic [7:0]  k1_byte,
     input  logic        chen,           // CHEATS: Core Setting "Enable Cheats" On (static, nds_ss)
+    input  logic [2:0]  fs_miss,        // files not loaded, static (nds_io)
     input  logic        fw_boot,        // the firmware start-up, Core Setting "Skip Firmware" Off (static), the boot program's 0xF18 bit 1
     input  logic        rtc_valid,
     input  logic [31:0] rtc_date,
@@ -430,12 +502,16 @@ module nds_top #(
     output wire         sr_we,          // (FWR) a byte write: sr_wd at sr_be
     output wire  [7:0]  sr_wd,
     output wire  [3:0]  sr_be,
+    input  logic        fill3d,         // GX_FILL: Fill Screen is on (clk); taken at a swap
+    input  logic        fill3d_s,       // GX_F230 bit 2: Fill + Stretch, the DS's 192 lines (clk); taken at the same swap
     input  logic        gba_on,         // GBA_SLOT: a .gba is in the slot (static while the DS runs; clk_bus's, synchronous)
-    input  logic        gba_ext,        // GBA_CART: the slot is the Pocket's cartridge (gba_on: it answered)
+    input  logic        gba_ext,        // GBA_CART: the slot is the Pocket's cartridge (gba_on: it answered); changes only with gba_quiet
+    output logic        gba_quiet,      // nds_gbaslot quiet
     output logic        gbx_req,        // GBA_CART: the cartridge's save byte at gbx_addr, held until gbx_ack
     output logic        gbx_we,
-    output logic [15:0] gbx_addr,
-    output logic [7:0]  gbx_wd,
+    output logic [25:0] gbx_addr,       // (bit 25: the save; SLOT_DEV: without it a ROM write)
+    output logic [15:0] gbx_wd,
+    output wire  [1:0]  gbx_phs,        // EXMEMCNT bits 6:5: the slot's PHI
     input  logic        gbx_ack,
     // cartridge ROM (16-byte reads; GBA_SLOT: the .gba's at 0x20000000 + its byte address too)
     output logic        cr_req,
@@ -451,8 +527,18 @@ module nds_top #(
     output logic [17:0] px_rgb,
     output logic        line_start,
     output logic [8:0]  vcount,
+    // Fast Forward (nds_ff): the player wants it; the output's own raster (line_start and vcount while it is off) and the
+    // frames' store in nds_video
+    input  logic        ff_req, ff_take,
+    output logic [7:0]  ff_spd,             // the speed reached, in tenths (BCD)
+    input  logic        ff_slow, ff_vbusy,  // Fast Forward: the DS's own pace for now; nds_video still stores a line
+    output logic        o_ls,
+    output logic [8:0]  o_vc,
+    output logic        ff_want, ff_on, ff_first, ff_store, ff_flip, ff_fresh,
     output logic [15:0] powcnt1,
     output logic        disp_swap,       // the screens' POWCNT1 bit 15 for nds_video (G3D_SWROUTE: a late 3D frame's own)
+    output logic        px_swap,         // GL_CUT2 64 (nds_disp LQ): the bit px_line was drawn with
+    input  logic        px_full,         // nds_video has two lines to copy still
     // sound: one stereo sample per output step (32,768 Hz), melonDS's 16-bit values
     output logic        aud_valid,
     output logic        aud_pre,        // the clock before aud_l/aud_r load (sound out_pre)
@@ -516,24 +602,32 @@ module nds_top #(
     // ---------------------------------------------------------------- BIOS loader
     // BIOS9: 1K words, BIOS7: 4K words (BOOT_SRAM: then the boot ROM, 2K words, sel 3), from the boot image port
     logic        ld_busy, ld_done, ld_sel, ld_bt, ld_ss;      // ld_ss: the save states' program, 4K words at the image's 32 KiB
-    logic [11:0] ld_a;
+    // LDS (GL_CUT2 4): no count and no word of its own: the count is the WiFi RAM port's pointer (g_wifi_store wl_pa), the word waits in
+    // nds_vram's w1 (g_rdata's upper half). Both rest until the DS runs; the pointer starts at 0, as after power-up
+    localparam bit LDS = (GL_CUT2 & 4) != 0 && WIFI == 3;
+    localparam bit LQ = (GL_CUT2 & 64) != 0;                 // the 2D line queue
+    logic [11:0] ld_ar;
+    logic [12:1] wl_pa;
+    wire  [11:0] ld_a = LDS ? wl_pa : ld_ar;
     logic        ld_we;
-    logic [31:0] ld_d;
+    logic [31:0] ld_dr;
+    logic [63:0] g_rdata;
+    wire  [31:0] ld_d = LDS ? g_rdata[63:32] : ld_dr;
     logic        fw_req, fw_ack;
     logic [17:2] fw_addr;
     always_ff @(posedge clk) begin
         ld_we <= 1'b0;
         if (rst) begin
-            ld_busy <= 1'b0; ld_done <= 1'b0; ld_sel <= 1'b0; ld_bt <= 1'b0; ld_ss <= 1'b0; ld_a <= 12'd0;
+            ld_busy <= 1'b0; ld_done <= 1'b0; ld_sel <= 1'b0; ld_bt <= 1'b0; ld_ss <= 1'b0; ld_ar <= 12'd0;
         end else if (!ld_done) begin
             if (!ld_busy) begin if (go) ld_busy <= 1'b1; end
-            else if (sr_ack) begin ld_we <= 1'b1; ld_d <= sr_rdata; end
+            else if (sr_ack) begin ld_we <= 1'b1; ld_dr <= sr_rdata; end
             else if (lw_done) begin
-                if (!ld_sel && ld_a == 12'd1023) begin ld_sel <= 1'b1; ld_a <= 12'd0; end
-                else if (BOOT_SRAM != 0 && ld_sel && !ld_bt && ld_a == 12'd4095) begin ld_bt <= 1'b1; ld_a <= 12'd0; end
-                else if (BOOT_SRAM != 0 && ld_bt && !ld_ss && ld_a == 12'd2047) begin ld_ss <= 1'b1; ld_a <= 12'd0; end
+                if (!ld_sel && ld_a == 12'd1023) begin ld_sel <= 1'b1; ld_ar <= 12'd0; end
+                else if (BOOT_SRAM != 0 && ld_sel && !ld_bt && ld_a == 12'd4095) begin ld_bt <= 1'b1; ld_ar <= 12'd0; end
+                else if (BOOT_SRAM != 0 && ld_bt && !ld_ss && ld_a == 12'd2047) begin ld_ss <= 1'b1; ld_ar <= 12'd0; end
                 else if (BOOT_SRAM == 0 ? ld_sel && ld_a == 12'd4095 : ld_ss && ld_a == 12'd4095) begin ld_done <= 1'b1; ld_busy <= 1'b0; end
-                else ld_a <= ld_a + 12'd1;
+                else ld_ar <= ld_ar + 12'd1;
             end
         end
     end
@@ -544,6 +638,13 @@ module nds_top #(
         else if (ld_we) lw_v <= 1'b1;
         else if (lw_done) lw_v <= 1'b0;
     wire ld_fin = ld_done && !lw_v && !ld_we;
+    // LDS: a word is in the SRAM and the count goes on, ld_z: from 0 (a region that ends short of the count's own turn)
+    wire ld_st = ld_busy && lw_done;
+`ifdef LDS_Z_MUT
+    wire ld_z  = !ld_sel && ld_a == 12'd1023;                       // (mutant: the save states' program begins in its middle)
+`else
+    wire ld_z  = !ld_sel && ld_a == 12'd1023 || BOOT_SRAM != 0 && ld_bt && !ld_ss && ld_a == 12'd2047;
+`endif
     assign sr_req  = ld_busy ? !lw_v && !ld_we : fw_req;
     assign sr_sel  = ld_busy ? (ld_bt ? 2'd3 : {1'b0, ld_sel}) : 2'd2;
     assign sr_addr = ld_busy ? {4'd0, ld_ss, 1'b0, ld_a} : {2'd0, fw_addr};
@@ -571,9 +672,9 @@ module nds_top #(
     logic [1:0]  dg_halt, dg_fill;              // {ARM7, ARM9} halted; ARM9 {I, D} fill starts
 
     // ---------------------------------------------------------------- memories
-    logic        exmem_o7;
+    logic        exmem_o7, exmem_m7, dma_hbn;
     logic        exmem_g7;      // EXMEMCNT bit 7 (the GBA slot's owner) and bits 4:0 (its times)
-    logic [4:0]  exmem_tm;
+    logic [6:0]  exmem_tm;
     // the GBA slot (GBA_SLOT): the fabric's request, nds_gbaslot's answer
     logic        gb_req, gb_ack, gb_dv, gb_rom;
     logic [25:0] gb_addr;
@@ -594,9 +695,18 @@ module nds_top #(
         assign boot_qa = 32'd0; assign boot_qb = 32'd0;     // (the ARM7 and the fabric read the SRAM copy)
     end endgenerate
 
+    generate if (WIFI != 3) begin : g_nowp assign wl_pa = 12'd0; end endgenerate
+
     // the SRAM's clients
     // save states (nds_ss)
     logic        ss_trap, ss_mode, ss_ctrap, hv9;
+    wire         ds_slp, dsp_slp;       // SLEEP_DS: the DS sleeps
+`ifdef SLEEP_SIM                         // sim/ds/sleep.sh: +slp_mut=N, 1 off, a planted bug: 2 the ARM9 runs on, 4 the display's interrupts and DMA, 8 the timers, 16 asleep under the save program
+    reg [4:0] slp_mut = 5'd0;
+    initial void'($value$plusargs("slp_mut=%d", slp_mut));
+`else
+    wire [4:0] slp_mut = 5'd0;
+`endif
     logic [6:0]  ss_rd;
     logic [6:0]  ss_gxpage;
     logic        ss_lid;
@@ -608,7 +718,7 @@ module nds_top #(
     logic [17:2] x7_addr, fx_addr, fr_inv_a;
     logic [3:0]  x7_be, fx_be;
     logic [31:0] x7_wdata, fx_wdata;
-    nds_fr_arb #(.HS(A7_HS != 0 && CPU_FAST == 0)) u_frarb (.clk, .rst,
+    nds_fr_arb #(.HS(A7_HS != 0 && CPU_FAST == 0), .SNP(A7_SB != 0 && CPU_FAST == 0 && ARM7_CACHE != 0 && (A9_SOLO & 6) == 4)) u_frarb (.clk, .rst,
         .l_req(lw_v), .l_addr(ld_ss ? {4'b1001, ld_a} : ld_bt ? {5'b01111, ld_a[10:0]} : ld_sel ? {4'b0110, ld_a} : {6'b011100, ld_a[9:0]}), .l_wdata(ld_d), .l_done(lw_done),
         .a_req(x7_req), .a_we(x7_we), .a_addr(x7_addr), .a_be(x7_be), .a_wdata(x7_wdata), .a_stores(x7_stores), .a_burst(x7_burst),
         .a_done(x7_done),
@@ -616,7 +726,9 @@ module nds_top #(
         .inv(fr_inv), .inv_addr(fr_inv_a),
         .fr_req, .fr_pre, .fr_we, .fr_addr, .fr_be, .fr_wdata, .fr_done, .fr_last, .fr_burst);
 
-    logic        f7_req, f7_we, f7_ack;
+    logic [31:0] q7_ime, q7_ie, q7_if;                      // A7_QR: the ARM7's interrupt registers, the SPI unit's word
+    wire  [31:0] q7_spi;
+    logic        f7_req, f7_we, f7_ack, b9_swp, f7_swp, f7_line, f7_rvalid;
     logic [31:0] f7_addr, f7_wdata, f7_rdata;
     logic [3:0]  f7_be;
     generate if (ARM7_CACHE != 0 && CPU_FAST == 0) begin : g_a7mon
@@ -873,7 +985,7 @@ module nds_top #(
     (* preserve, dont_merge *) reg cpu_rst9_q = 1'b1;
     (* preserve, dont_merge *) reg cpu_rst7_q = 1'b1;
     always_ff @(posedge clk) begin cpu_rst9_q <= rst || !ld_fin; cpu_rst7_q <= rst || !ld_fin; end
-    cpu_domain #(.CPU_TM(CPU_TM), .A9_CUT(A9_CUT), .A7_CUT(A7_CUT), .A7_ER(A7_ER), .A7_XB(A7_XB), .A7_HS(A7_HS), .A7_DW(A7_DW), .A7_ITD(A7_ITD), .A9_ITCLK(A9_ITCLK), .CPU_FAST(CPU_FAST), .ARM9_WAYS(GPU3D ? 2 : 4), .ARM9_IWAYS(A9_IWAYS), .ARM7_CACHE(ARM7_CACHE),
+    cpu_domain #(.A7_NM(NO_MIR & 1), .CPU_TM(CPU_TM), .A9_CUT(A9_CUT), .A7_CUT(A7_CUT), .A7_ER(A7_ER), .A7_XB(A7_XB), .A7_HS(A7_HS), .A7_SB(A7_SB), .A7_CL(A7_CL), .A7_QR(A7_QR), .A7_DW(A7_DW), .A7_ITD(A7_ITD), .A9_ITCLK(A9_ITCLK), .CPU_FAST(CPU_FAST), .ARM9_WAYS(A9_DWAYS != 0 ? A9_DWAYS : GPU3D ? 2 : 4), .ARM9_IWAYS(A9_IWAYS), .ARM7_CACHE(ARM7_CACHE),
                  .A7_IL(A7_IL), .A7_DL(A7_DL), .A7_TPUMP(A7_TPUMP), .A7_IW(A7_IW), .A9_RF(A9_RF), .A9_BURST(A9_BURST), .A9_EVB(A9_EVB), .A9_EARLYD(A9_EARLYD), .A9_RDP(A9_RDP), .A7_BOOTF(BOOT_SRAM), .A9_OPT(A9_OPT), .A9_XD(A9_XD), .A9_XI(A9_XI), .MR_BLOCK(MR_BLOCK), .A9_SOLO(A9_SOLO)
 `ifdef FAB_BW_MUT
                  , .A9_EVBW(1)   // (mutant: the ARM9 drains its evictions as block writes; nds_fabric's check fires)
@@ -882,13 +994,13 @@ module nds_top #(
 `endif
                  ) u_cpud (
         .clk, .clk_cpu, .clk_2x, .clk_sys_e, .rst, .cpu_rst(cpu_rst_q), .cpu_rst9(cpu_rst9_q), .cpu_rst7(cpu_rst7_q),
-        .run({!dma_busy[1], DMA9_RUN != 0 || !dma_busy[0]}), .irq({irq7, irq9}), .fiq({ss_trap || CHEATS != 0 && ss_ctrap, ss_trap}), .hivecs9(hv9), .wake7, .wramcnt,
-        .b9_n8, .b9_rvalid, .b9_wnext, .b9_req, .b9_we, .b9_addr, .b9_wdata, .b9_be, .b9_tmr, .b9_gx, .b9_ack, .b9_pre, .b9_rdata,
+        .run({!dma_busy[1], (DMA9_RUN != 0 || !dma_busy[0]) && !(ds_slp && !slp_mut[1])}), .irq({irq7, irq9}), .fiq({ss_trap || CHEATS != 0 && ss_ctrap, ss_trap}), .hivecs9(hv9), .wake7, .wramcnt,
+        .b9_n8, .b9_rvalid, .b9_wnext, .b9_req, .b9_we, .b9_addr, .b9_wdata, .b9_be, .b9_tmr, .b9_gx, .b9_ack, .b9_pre, .b9_rdata, .b9_snh, .v9_ph, .v9_bn,
         .p7_ib, .boot_qa, .p7_db, .p7_dboot, .boot_qb,
-        .x7_req, .x7_we, .x7_addr, .x7_be, .x7_wdata, .x7_stores, .x7_burst, .x7_done, .x7_rdata(fr_rdata),
+        .x7_req, .x7_we, .x7_addr, .x7_be, .x7_wdata, .x7_stores, .x7_burst, .x7_done, .x7_rdata(fr_rdata), .fx_req, .fx_done, .fx_line(fx_addr[17:4]),
         .fr_inv, .fr_inv_a,
-        .f7_req, .f7_we, .f7_addr, .f7_be, .f7_wdata, .f7_ack, .f7_rdata,
-        .mon_we, .mon_addr,
+        .b9_swp, .f7_swp, .f7_line, .q7_ime, .q7_ie, .q7_if, .q7_spi, .f7_rvalid, .f7_req, .f7_we, .f7_addr, .f7_be, .f7_wdata, .f7_ack, .f7_rdata,
+        .mon_two, .mon_we, .mon_addr,
         .dbg_wen, .dbg_wa, .dbg_wd, .dbg_retire, .dbg_tid, .dbg_pc, .dbg_cpsr, .dbg_halt(dg_halt), .dg_fill(dg_fill));
 `ifndef ALTERA_RESERVED_QIS
     // (the ARM7 port's pipeline side, for the simulation monitors below)
@@ -902,7 +1014,7 @@ module nds_top #(
     logic [31:0] sn_addr, sn_wdata, sn_rdata;
     logic        snd_ack;
     logic [31:0] snd_rdata;
-    logic        dm_req, dm_we, dm_cpu, dm_size32, dm_ack, dm_pair;
+    logic        dm_req, dm_we, dm_cpu, dm_size32, dm_ack, dm_pair, dm_sfix, dm_dfix;
     logic [31:0] dm_addr, dm_wdata, dm_rdata, dm_dst, dm_src;
     logic        dm_unit, dm_more;
     logic        dx_valid, dx_ready, dx_idle;     // DMA_GX: a unit's word posted to the geometry engine
@@ -924,6 +1036,19 @@ module nds_top #(
     logic        fm_n8, fm_wnext;
     // the ARM9's block requests (MR_BLOCK; arm9_mem's side connects b9_n8)
     logic        b9_n8, b9_rvalid, b9_wnext, b9_pre;
+    // A9_RDP bits 25, 26: the DS's bus cycles and the display's own in BG VRAM and the palettes, for the ARM9's pacing count (arm9_mem VPA, VDW)
+    logic        v9_ph;
+    wire         vs_act;
+    wire [1:0][4:0] vs_dc;
+    logic [2:0]  v9_bn;
+    logic        mon_two;                   // a write ended beside a sound write (nds_fabric)
+    logic        b9_snh;                    // A9_RDP bit 27: a sound fetch has main RAM
+    generate if ((A9_RDP >> 25 & 3) != 0) begin : g_vslot
+        nds_vslot u_vslot (.clk, .rst, .line_start, .act(vs_act), .dc(vs_dc), .we(disp_req && io_we && !io_cpu && io_addr[11:5] == 7'd0), .e(io_addr[12]), .w({2'd0, io_addr[4:2]}), .be(io_be), .wdata(io_wdata),
+            .ph(v9_ph), .busy(v9_bn));
+    end else begin : g_no_vslot
+        assign v9_ph = 1'b0, v9_bn = 3'd0;
+    end endgenerate
 
     // diagnostics (outputs diag_*, docs/diag.md): plain wires, pruned when unconnected
     logic        dg_b9q;
@@ -951,13 +1076,15 @@ module nds_top #(
     logic [31:0] po_wdata;
     logic [3:0]  po_be;
     logic [31:0] pal_cq, oam_cq;
+    logic [63:0] oam_cw;
+    logic        oam_chs;
     logic        oam_cre, oam_cgnt;
     logic [7:0] io_tmr_oh;               // timer writes, decoded by the fabric on its grant edge
     logic io_cart_hit;
     logic [2:0] io_cart_reg;
     assign ss_busy = ss_mode;
     assign ss_took = ss_lid;
-    nds_ss #(.CHEATS(CHEATS), .DEFER(SS_DEFER != 0), .BOOT(SS_BOOT != 0)) u_ss (.st(!post9 || bootctl[0] || cart_k1), .clk, .rst, .io_req, .io_we, .io_cpu, .io_be, .io_addr, .io_wdata, .rd_bits(ss_rd), .vbl(line_start && vcount == 9'd192), .wake7, .k1(cart_k1), .off(rs_pend), .hv(SS_IF == 0 || hv9), .svw(ss_svw), .c9rst(cpu_rst_q), .rn(ss_rn), .other(ss_other), .tsv(ss_tsv), .tack(ss_tack), .fls(ss_fls), .prq(ss_prq), .gone(ss_gone), .blk(ss_blk), .rerun(ss_rerun), .lid(ss_lid), .trap(ss_trap), .chen, .ctrap(ss_ctrap), .mode(ss_mode), .page(ss_page),
+    nds_ss #(.CHEATS(CHEATS), .DEFER(SS_DEFER != 0), .BOOT(SS_BOOT != 0)) u_ss (.st(!post9 || bootctl[0] || cart_k1), .clk, .rst, .io_req, .io_we, .io_cpu, .io_be, .io_addr, .io_wdata, .rd_bits(ss_rd), .vbl(line_start && vcount == 9'd192), .wake7, .k1(cart_k1), .off(rs_pend), .hv(SS_IF == 0 || hv9), .svw(ss_svw), .c9rst(cpu_rst_q), .rn(ss_rn), .other(ss_other), .tsv(ss_tsv), .tack(ss_tack), .rfly(ss_rfly), .fls(ss_fls), .prq(ss_prq), .gone(ss_gone), .blk(ss_blk), .rerun(ss_rerun), .lid(ss_lid), .trap(ss_trap), .chen, .ctrap(ss_ctrap), .mode(ss_mode), .page(ss_page),
         .gxpage(ss_gxpage),
         .clk_74a, .start(ss_start), .load(ss_load), .ack(sst_ack), .busy(sst_busy), .ok(sst_ok), .err(sst_err), .pages(ss_pages), .prog(ss_prog), .rd_run(ss_run));
     // A9_BW 0: cpu_domain's A9_EVBW is 0 (above), so the ARM9's blocks are line fills only (arm9_mem b_n8 in S_FILL /
@@ -965,13 +1092,13 @@ module nds_top #(
     wire  [1:0]  wf_vr;           // RDZ: a WiFi read's halves that are nds_vram's word (WIFI 3)
     logic        gx_on;           // RDZ: the 3D engine's answer (its word is gxp_rdata)
     logic [15:0] io_rdlo;         // RDZ: the I/O words of the lower half that are not in io_rdata
-    nds_fabric #(.PWL((FAB_TM & 512) != 0), .RDZ((GL_CUT & 1024) != 0), .BLK_ST(BLK_ST), .DMA_WG(DMA_WG), .A9_WG(A9_WG), .SS_FRO(SS_FRO), .UGA((FAB_TM & 128) != 0 ? 1 : 0), .FQ3((FAB_TM & 32) != 0 ? 1 : 0), .GSEL((FAB_TM & 4) != 0 ? 1 : 0), .UGO((FAB_TM & 8) != 0 ? 1 : 0), .IOHQ((FAB_TM & 16) != 0 ? 1 : 0), .ACKQ((CPU_TM & 32) != 0 ? 1 : 0), .RA_ADD1((GL_CUT & 2) != 0 ? 1 : 0), .SQ_M10K((GL_CUT & 32) != 0 ? 1 : 0), .PWSD((GL_CUT & 64) != 0 ? 1 : 0), .CHEATS(CHEATS), .DMA_B16(MR_B16), .SS_Q(SS_Q), .SQ_T(FAB_TM & 1), .DMA_PCR(DMA_PCR), .A9_CWF((A9_OPT >> 30) & 1), .MR_BLOCK(MR_BLOCK), .A9_BW(0), .BOOT_SRAM(BOOT_SRAM), .OAM_SHARE(OAM_SHARE), .A7_IO(A7_IO), .DMA_FAST(DMA_UNIT != 0), .DMA_RA(DMA_RA), .DMA_B8(DMA_B8), .DMA_PACE(DMA_PACE), .DMA_RAW(DMA_RAW), .DMA_VRP(DMA_VRP), .DMA_PACE_GX(DMA_PACE_GX), .DMA_GX(GPU3D != 0 ? DMA_GX : 0), .DMA_PW(DMA_PW), .PO_WD(PO_WD), .DMA_IOF(DMA_IOF), .GX_REL(GX_REL), .DMA_PMM(DMA_PMM), .A7_FIRST(A7_FIRST), .DMA_UALL(DMA_UNIT != 0 && DMA_UALL != 0 ? 1 : 0), .GBA_SLOT(GBA_SLOT)) u_fab (.clk, .rst, .wramcnt, .pb_busy(use_d),
-        .dm_req, .dm_we, .dm_cpu, .dm_size32, .dm_addr, .dm_src, .dm_pair, .dm_unit, .dm_ln, .dm_more, .dm_dst, .dx_valid, .dx_ready, .dx_idle, .dm_wdata, .dm_ack, .dm_rdata,
+    nds_fabric #(.NM(NO_MIR >> 1 & 3), .DMA_A7(DMA_DS & 3), .DMA_RUN((DMA_DS & 512) != 0), .PWL((FAB_TM & 512) != 0), .RDZ((GL_CUT & 1024) != 0), .RDC((GL_CUT2 & 1) != 0), .BLK_ST(BLK_ST), .DMA_WG(DMA_WG), .A9_WG(A9_WG), .SS_FRO(SS_FRO), .UGA((FAB_TM & 128) != 0 ? 1 : 0), .FQ3((FAB_TM & 32) != 0 ? 1 : 0), .GSEL((FAB_TM & 4) != 0 ? 1 : 0), .UGO((FAB_TM & 8) != 0 ? 1 : 0), .IOHQ((FAB_TM & 16) != 0 ? 1 : 0), .ACKQ((CPU_TM & 32) != 0 ? 1 : 0), .RA_ADD1((GL_CUT & 2) != 0 ? 1 : 0), .SQ_M10K((GL_CUT & 32) != 0 ? 1 : 0), .PWSD((GL_CUT & 64) != 0 ? 1 : 0), .CHEATS(CHEATS), .DMA_B16(MR_B16), .SS_Q(SS_Q), .SQ_T(FAB_TM & 1), .DMA_PCR(DMA_PCR), .A9_CWF((A9_OPT >> 30) & 1), .MR_BLOCK(MR_BLOCK), .A9_BW(0), .BOOT_SRAM(BOOT_SRAM), .OAM_SHARE(OAM_SHARE), .A7_IO(A7_IO), .A7_CL(A7_CL & 1), .A7_BH((A7_CL >> 2) & 1), .DMA_FAST(DMA_UNIT != 0), .DMA_RA(DMA_RA), .DMA_B8(DMA_B8), .DMA_PACE(DMA_PACE), .DMA_RAW(DMA_RAW), .DMA_VRP(DMA_VRP), .DMA_PACE_GX(DMA_PACE_GX), .DMA_GX(GPU3D != 0 ? DMA_GX : 0), .DMA_PW(DMA_PW), .PO_WD(PO_WD), .DMA_IOF(DMA_IOF), .GX_REL(GX_REL), .DMA_PMM(DMA_PMM), .A7_FIRST(A7_FIRST), .DMA_UALL(DMA_UNIT != 0 && DMA_UALL != 0 ? 1 : 0), .GBA_SLOT(GBA_SLOT)) u_fab (.clk, .rst, .wramcnt, .pb_busy(use_d),
+        .dm_req, .dm_we, .dm_cpu, .dm_b9(dma_busy[0]), .dm_size32, .dm_addr, .dm_src, .dm_pair, .dm_sfix, .dm_dfix, .dm_unit, .dm_ln, .dm_more, .dm_dst, .dx_valid, .dx_ready, .dx_idle, .dm_wdata, .dm_ack, .dm_rdata,
         .a9_req(b9_req && !(DMA9_RUN != 0 && dma_busy[0])), .a9_we(b9_we), .a9_addr(b9_addr), .a9_be(b9_be), .a9_tmr(b9_tmr), .a9_gx(b9_gx), .a9_wdata(b9_wdata),
         .a9_ack(b9_ack), .a9_pre(b9_pre), .a9_rdata(b9_rdata), .a9_n8(b9_n8), .a9_rvalid(b9_rvalid), .a9_wnext(b9_wnext),
-        .a7_req(f7_req), .a7_we(f7_we), .a7_addr(f7_addr), .a7_be(f7_be), .a7_wdata(f7_wdata),
-        .a7_ack(f7_ack), .a7_rdata(f7_rdata),
-        .sn_req(sn_req), .sn_we(sn_we), .sn_addr(sn_addr), .sn_wdata(sn_wdata), .sn_ack(sn_ack), .sn_rdata(sn_rdata),
+        .a9_swp(b9_swp), .a7_swp(f7_swp), .a7_req(f7_req), .a7_we(f7_we), .a7_addr(f7_addr), .a7_be(f7_be), .a7_wdata(f7_wdata),
+        .a7_ack(f7_ack), .a7_rdata(f7_rdata), .a7_line(f7_line), .a7_rvalid(f7_rvalid),
+        .sn_req(sn_req), .sn_we(sn_we), .sn_addr(sn_addr), .sn_wdata(sn_wdata), .sn_h(b9_snh), .sn_ack(sn_ack), .sn_rdata(sn_rdata),
         .mr_req(fm_req), .mr_we(fm_we), .mr_addr(fm_addr), .mr_be(fm_be), .mr_wdata(fm_wdata),
         .mr_ack(fm_ack), .mr_rvalid(fm_rvalid), .mr_rdata, .mr_n8(fm_n8), .mr_w4(fm_w4), .mr_n16(fm_n16), .mr_wnext(fm_wnext),
         .ss_mode, .ss_win(|ss_rd[1:0]), .ch_win(ss_ctrap), .fx_req, .fx_we, .fx_addr, .fx_be, .fx_wdata, .fx_done, .fx_rdata(fr_rdata),
@@ -980,8 +1107,8 @@ module nds_top #(
         .vr_req(vc_req), .vr_cpu(vc_cpu), .vr_dma(vc_dma), .vr_we(vc_we), .vr_addr(vc_addr), .vr_be(vc_be),
         .vr_wdata(vc_wdata), .vr_ack(vc_ack), .vr_wack(vc_wack), .vr_wpost(vc_wpost), .vr_n8(vc_n8), .vr_rv(vc_rv), .vr_rdata(vc_rdata),
         .gb_on(GBA_SLOT != 0 && gba_on), .gb_own7(exmem_g7), .gb_req, .gb_addr, .gb_ack, .gb_dv, .gb_rom, .gb_rdata(cr_rdata), .wf_vr, .gx_on, .io_rdlo,
-        .pal_we, .oam_we, .po_waddr, .po_wdata, .po_be, .pal_cq, .oam_cre, .oam_cgnt, .oam_cq,
-        .mon_we, .mon_master, .mon_cpu, .mon_addr, .mon_be, .mon_wdata, .io_tmr_oh);
+        .pal_we, .oam_we, .po_waddr, .po_wdata, .po_be, .pal_cq, .oam_cre, .oam_cgnt, .oam_cq, .oam_cw, .oam_chs,
+        .mon_two, .mon_we, .mon_master, .mon_cpu, .mon_addr, .mon_be, .mon_wdata, .io_tmr_oh);
 
     // ---------------------------------------------------------------- I/O
     logic        sys_req, disp_req, cart_req, spi_req, rtc_req, snd_req;
@@ -1014,8 +1141,8 @@ module nds_top #(
         .snd_req, .snd_ack, .snd_rdata, .snd_real(SOUND != 0),
         .gx_req, .gx_ack, .gx_rdata, .gx_real(GPU3D != 0), .gx_park, .gxp_done, .gxp_rdata, .gx_ovf, .gx_udf, .disp3dcnt_o(disp3dcnt), .tsc_kx, .tsc_ky, .tsc_ox, .tsc_oy,
         .wf_req, .wf_ack, .wf_rdata,
-        .keys, .pen_down, .ss_rd, .lid_closed(lid || ss_lid), .rom_size, .mem_dirty, .fw_boot, .save_info, .rtc_valid, .rtc_date, .rtc_time, .vramstat, .vr_busy(vr_wb_busy),
-        .powcnt1, .pow2d, .powcnt2, .exmem_o(exmem_o7), .exmem_g7, .exmem_tm, .wramcnt, .vramcnt, .vramcnt_chg, .bootctl, .post9,
+        .keys, .pen_down, .ss_rd, .lid_closed(lid || ss_lid), .rom_size, .mem_dirty, .fw_boot, .fs_miss, .save_info, .rtc_valid, .rtc_date, .rtc_time, .vramstat, .vr_busy(vr_wb_busy),
+        .powcnt1, .pow2d, .powcnt2, .exmem_o(exmem_o7), .exmem_m7, .exmem_g7, .exmem_tm, .wramcnt, .vramcnt, .vramcnt_chg, .bootctl, .post9,
         .halt7(), .irq_key9, .irq_key7, .gx_irq(gx_irq_stub));
 
     // display
@@ -1028,9 +1155,9 @@ module nds_top #(
     gpu2d_pkg::blk_t g_blk, d_blk, t_blk;
     logic [1:0]  d_word, g_word;      // the 2D block's first 64-bit word (0: the removed G2D_CWF)
     logic        l3d_go;
+    wire         l3d_next;
     logic [7:0]  l3d_line, l3d_raddr;
     logic [31:0] l3d_rdata;
-    logic [63:0] g_rdata;
     logic        cap_we, cap_ready;
     assign cw_cap = CAP_CHAIN != 0 && CAP_DB == 0 && !cap_ready;
 `ifndef ALTERA_RESERVED_QIS
@@ -1050,6 +1177,10 @@ module nds_top #(
     // (Golden Sun on the Pocket: NDSDiagGS2, docs/results/gsdd-stats-wsplit-20261127)
     wire vram_wr = vc_wr || vramcnt_chg;     // G2D_WSPLIT 0
     wire vc_vbl = vcount >= 9'd192;
+    logic        vr_vis_v, vr_vis_cpu;
+    logic [23:2] vr_vis_addr;
+    logic [5:0]  vc_vis;                    // (gpu2d_wdec w_vis)
+    always_ff @(posedge clk) vc_vis <= {vcount == 9'd0, vr_vis_v && !rst, vr_vis_cpu, vr_vis_addr[23:21]};
     // the 3D caches start over only on a VRAMCNT change: the CPU port (and
     // DMA) reaches the ARM7, BG, OBJ and LCDC views only (nds_vram), so no
     // write lands in a bank mapped as texture or texture palette
@@ -1086,16 +1217,20 @@ module nds_top #(
 `endif
     logic [1:0] bl_off, eng_dark;       // the screens' backlights off {upper, lower}; the same by engine {B, A}
     wire hurry2d_a;                 // hurry2d's own register for the block arbiter
-    nds_disp #(.RDZ(RDZ), .LBX((MEM_CUT & 1) != 0), .OMQ((TSP_2D & 256) != 0), .PRQ((TSP_2D & 128) != 0), .HBD(G2D_HBD != 0), .HBE(G2D_HBE != 0), .REFS_FE((RAM_MOVE & 64) != 0), .REFS_FE_S((RAM_MOVE & 128) != 0), .AR_RAM(DISP_AR_RAM != 0), .OAM_CPU(OAM_SHARE != 0), .WST_RF(G2D_WST_RF != 0), .TEX_IDXW(G2D_TEX_IDXW), .MOSAIC(G2D_MOSAIC != 0), .CAPTURE(G2D_CAPTURE != 0), .TAG_MLAB(G2D_TAG_MLAB != 0), .HURRY_AT(G2D_HURRY), .CBD(G2D_CBD != 0), .SZR((TSP_2D & 1) != 0), .CBQ((TSP_2D & 32) != 0), .PFN((TSP_2D & 8) != 0), .ER(G2D_ER != 0), .OTEX_IDXW(G2D_OTEX_IDXW), .OPFT(G2D_OPFT != 0), .CWF(0 != 0), .CFL(G2D_CFL != 0), .THASH(G2D_THASH), .EHASH(G2D_EHASH != 0), .AMF(0 >= 2 ? 0 - 1 : 0), .WSPLIT(G2D_WSPLIT)) u_disp (.hurry2d, .hurry2d_a, .clk, .rst, .vram_wr, .w_v(vc_wr), .w_arm7(vc_cpu), .w_view(vc_addr[23:21]), .w_vbl(vc_vbl), .w_chg(vramcnt_chg),
+    wire ff_jump, ff_hold, ff_skip, ff_ev, ff_idle, ff_cap, ff_late, lq_bh, ff_go3d;    // Fast Forward (nds_ff, below); lq_bh: nds_gpu3d TXH
+    wire f230;                                              // the 3D frame has 230 lines
+    wire [8:0] x3d_live, x3d_line;                          // LQ: BG0HOFS for the 3D layer, as written and the running line's
+    wire dma_hbl_m, dma_m_run, dma_m_pend;                  // LQ: the HBlank DMA into palette, VRAM and OAM: its pulse, it works, a channel is still to start
+    nds_disp #(.LQ(LQ), .LQH((GL_CUT2 & 512) != 0), .LQO((GL_CUT2 & 128) != 0), .LQL((GL_CUT2 & 256) != 0), .X230(GX_F230 != 0 && GPU3D != 0), .RDZ(RDZ), .LBX((MEM_CUT & 1) != 0), .OMQ((TSP_2D & 256) != 0), .PRQ((TSP_2D & 128) != 0), .RPR((GL_CUT & 262144) != 0), .WYR((GL_CUT & 524288) != 0), .LNC((GL_CUT & 1048576) != 0), .SWR((GL_CUT & 2097152) != 0), .WXR((GL_CUT & 4194304) != 0), .LAD((GL_CUT & 8388608) != 0), .PRD((GL_CUT & 16777216) != 0), .PALH({(GL_CUT & 134217728) != 0, (GL_CUT & 67108864) != 0}), .GLF((GL_CUT2 & 8) != 0), .RMP((GL_CUT & 268435456) != 0), .ORW((GL_CUT & 536870912) != 0), .OBW((GL_CUT & 1073741824) != 0), .HBD(G2D_HBD != 0), .VCM(VCM_DS), .HBE(G2D_HBE != 0), .REFS_FE((RAM_MOVE & 64) != 0), .REFS_FE_S((RAM_MOVE & 128) != 0), .AR_RAM(DISP_AR_RAM != 0), .OAM_CPU(OAM_SHARE != 0), .WST_RF(G2D_WST_RF != 0), .TEX_IDXW(G2D_TEX_IDXW), .MOSAIC(G2D_MOSAIC != 0), .CAPTURE(G2D_CAPTURE != 0), .TAG_MLAB(G2D_TAG_MLAB != 0), .HURRY_AT(G2D_HURRY), .CBD(G2D_CBD != 0), .SZR((TSP_2D & 1) != 0), .CBQ((TSP_2D & 32) != 0), .PFN((TSP_2D & 8) != 0), .ER(G2D_ER != 0), .OTEX_IDXW(G2D_OTEX_IDXW), .OPFT(G2D_OPFT != 0), .CWF(0 != 0), .CFL(G2D_CFL != 0), .THASH(G2D_THASH), .OHASH(G2D_OHASH), .EHASH(G2D_EHASH != 0), .AMF(0 >= 2 ? 0 - 1 : 0), .WSPLIT(G2D_WSPLIT), .VRL(G2D_VRL)) u_disp (.lq_bh, .hurry2d, .hurry2d_a, .clk, .rst, .vram_wr, .w_v(vc_wr), .w_arm7(vc_cpu), .w_view(vc_addr[23:21]), .w_vis(vc_vis), .w_pg(vc_addr[16:11]), .w_vbl(vc_vbl), .w_chg(vramcnt_chg),
         .io_req(disp_req), .io_cpu, .io_we, .io_be, .io_addr(io_addr[12:2]), .io_wdata, .io_rdata(disp_rdata),
-        .powcnt1({powcnt1[15:10], pow2d[1], powcnt1[8:2], pow2d[0], powcnt1[0]}), .lcdc_ab, .vcount, .line_start,
+        .powcnt1({powcnt1[15:10], pow2d[1], powcnt1[8:2], pow2d[0], powcnt1[0]}), .lcdc_ab, .vcount, .line_start, .vs_act, .vs_dc, .ff_jump, .ff_hold, .ff_skip, .ff_on, .ff_ev, .ff_idle, .ff_cap, .ff_late,
         .irq_vblank(irq_vbl), .irq_hblank(irq_hbl), .irq_vcount(irq_vct),
-        .dma_vblank(dma_vbl), .dma_hblank(dma_hbl), .dma_hb_wait(dma_hbw), .dma_dstart(dma_dst), .dma_dstop, .dma_mmstop, .frame_start,
+        .dma_vblank(dma_vbl), .dma_hblank(dma_hbl), .dma_hblank_m(dma_hbl_m), .dma_m_run, .dma_m_pend, .vwb_busy(vr_wb_busy), .dma_hb_wait(dma_hbw), .dma_hb_now(dma_hbn), .dma_dstart(dma_dst), .dma_dstop, .dma_mmstop, .frame_start,
         .vr_req(d_req), .vr_blk(d_blk), .vr_word(d_word), .vr_ack(`ABL_DACK), .vr_rvalid(`ABL_DRV), .vr_rdata(`ABL_VRD),
-        .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata,
+        .x230(f230), .x3d(x3d_live), .l3d_x(x3d_line), .l3d_next(l3d_next || GPU3D == 0), .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata,
         .cap_we, .cap_addr, .cap_data, .cap_ready,
-        .pal_we, .oam_we, .po_waddr, .po_wdata, .po_be, .pal_cq, .oam_cre, .oam_cgnt, .oam_cq,
-        .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .eng_dark, .stat_late,
+        .pal_we, .oam_we, .po_waddr, .po_wdata, .po_be, .pal_cq, .oam_cre, .oam_cgnt, .oam_cq, .oam_cw, .oam_chs,
+        .px_valid, .px_eng, .px_line, .px_x, .px_rgb, .swap(disp_swap), .px_swap, .px_full, .eng_dark, .stat_late,
         .diag_d_ev, .diag_d_bgmax, .diag_v_start, .diag_v_stop, .diag_l2d_v, .diag_l2d_line);
 
     // G3D_SWROUTE: the screens of a 3D frame shown late. Dual-screen 3D games flip POWCNT1 bit 15 every frame and
@@ -1174,6 +1309,19 @@ module nds_top #(
     // 3D: the geometry engine and rasterizer; their texture caches share the
     // VRAM block port with the 2D engine (which goes first)
     wire g_bsel;                    // the block port's request is the 3D side's (nds_vram VR_GSPL)
+    // Fast Forward: diag_g_ev[0], the geometry engine works (also on a swap; waiting for the VBlank that takes one it does not);
+    // sr_n, the swaps taken whose sort has not ended
+    // l3d_next, the 3D line the 2D engine draws next is ready (3D rendering off: none is needed)
+    generate if (FASTFWD != 0) begin : g_ff
+        nds_ff #(.WAIT2D((GL_CUT2 & 1024) != 0)) u_ff (.clk, .rst, .req(ff_req), .ss_busy, .late(ff_late), .idle(&dg_halt && dma_busy == 2'd0 && !diag_g_ev[0] && sr_n == 3'd0 && ff_idle && !ff_vbusy), .rdy(!powcnt1[2] || l3d_next), .sw(g3_swtake), .slow(ff_slow), .ev(ff_ev),
+            .ds_ls(line_start), .ds_vc(vcount), .cap(ff_cap), .take(ff_take), .jump(ff_jump), .hold(ff_hold), .skip(ff_skip), .go3d(ff_go3d),
+            .o_ls, .o_vc, .want(ff_want), .on(ff_on), .first(ff_first), .store(ff_store), .flip(ff_flip), .fresh(ff_fresh), .spd(ff_spd));
+    end else begin : g_noff
+        assign ff_jump = 1'b0; assign ff_hold = 1'b0; assign ff_skip = 1'b0; assign ff_go3d = 1'b1;
+        assign o_ls = line_start; assign o_vc = vcount;
+        assign ff_want = 1'b0; assign ff_on = 1'b0; assign ff_first = 1'b0; assign ff_store = 1'b0; assign ff_flip = 1'b0; assign ff_fresh = 1'b0; assign ff_spd = 8'h10;
+    end endgenerate
+
     generate if (GPU3D != 0) begin : g_3d
         logic [7:0]  g3_ra;           // the 3D line read after the X scroll
         logic [31:0] g3_rd;
@@ -1181,23 +1329,23 @@ module nds_top #(
             .a_req(`ABL_AREQ), .a_hurry(hurry2d_a), .a_blk(d_blk), .a_word(d_word), .a_ack(d_ack), .a_rvalid(d_rvalid),
             .b_req(t_req), .b_blk(t_blk), .b_half(t_half), .b_word(t_word), .b_ack(t_ack), .b_rvalid(t_rvalid),
             .g_req, .g_blk, .g_half, .g_word, .b_sel(g_bsel), .g_ack, .g_rvalid);
-        nds_gpu3d #(.IO_CR((FAB_TM & 16) != 0), .GX_M32(GX_M32 != 0), .GX_CUL1(GX_CUL1 != 0), .GX_CLU1(GX_CLU1 != 0), .GX_LVO(GX_LVO != 0), .GX_TXW(GX_TXW != 0), .GX_SRCH1(GX_SRCH1 != 0), .GX_MTF(GX_MTF != 0), .GX_NALU(GX_NALU != 0), .GX_DSA(GX_DSA != 0), .GX_GLD((FAB_TM & 2) != 0 && GX_SKID2 != 0), .GX_SKID2(GX_SKID2 != 0), .GX_EFLOOR(GX_EFLOOR != 0), .GX_NOGAP(GX_NOGAP != 0), .RAM_MOVE(RAM_MOVE), .RING3(G3D_RING3 != 0), .FEAT_AA(G3D_AA != 0), .FEAT_TOON(G3D_TOON != 0), .FEAT_FOG(G3D_FOG != 0), .FEAT_ATEST(G3D_ATEST != 0),
-            .FEAT_EDGE(G3D_EDGE != 0), .FEAT_SHADOW(G3D_SHADOW != 0), .FEAT_REAR(G3D_REAR != 0), .FEAT_LOWER(G3D_LOWER != 0), .GX_BEGF(GX_BEGF != 0), .GX_FBS(GX_FBS != 0), .GX_LPIPE(GX_LPIPE != 0), .GX_LSTATE(GX_LSTATE != 0), .GX_MXF(GX_MXF != 0), .GX_BEGS(GX_BEGS != 0), .GX_VMM(GX_VMM != 0), .GX_CLU(GX_CLU != 0), .GX_DSCNT(GX_DSCNT != 0), .GX_DSCOST(GX_DSCOST != 0), .GX_CULU(GX_CULU != 0), .GX_TGN(GX_TGN != 0), .GX_TG3(GX_TG3 != 0), .GX_LFU(GX_LFU != 0), .GX_MXH(GX_MXH != 0), .GX_MPC(GX_MPC != 0), .GX_BSYE(GX_BSYE != 0), .GX_FWT(GX_FWT != 0), .GX_RFA2(GX_RFA2 != 0), .GX_LFP(GX_LFP != 0), .GX_C0R(GX_C0R != 0), .GX_HC0R(GX_HC0R != 0), .GX_VPE(GX_VPE != 0), .GX_LTM(GX_LTM != 0), .GX_CWN(GX_CWN != 0), .GX_CWR(GX_CWR != 0), .GX_PWS(GX_PWS != 0), .GX_APA(GX_APA != 0), .GX_PFM(GX_PFM != 0), .TSP((G3D_TSP & 1) != 0), .TSP2((G3D_TSP & 2) != 0), .TSP3((G3D_TSP & 4) != 0), .GX_EPV(GX_EPV != 0), .GX_USORT(GX_USORT != 0), .GX_LUNIT(GX_LUNIT != 0), .GX_VFIN(GX_VFIN), .GX_FF(GX_FF != 0), .GX_FFVTX(GX_FFVTX != 0), .GX_TC1(GX_TC1 != 0), .GX_EAW(GX_EAW), .GX_FUSD(GX_FUSD != 0), .GX_FUZS(GX_FUZS != 0), .GX_FUBG(GX_FUBG != 0), .GX_MS(GX_MS != 0), .GX_SPLIT(GX_SPLIT != 0), .GX_PAR(GX_PAR), .GX_SPILL(GX_SPILL != 0), .GX_SPLEAN(GX_SPLEAN != 0), .STORE_SD(0 != 0), .GX_GATH16(GX_GATH16 != 0), .GX_ENGM10K(GX_ENGM10K != 0), .GX_RF_PUMP(GX_RF_PUMP != 0), .GX_RF_W2(GX_RF_W2 != 0), .GX_SPAW(GX_SPAW), .DX_SKID(0 != 0),
-            .TC_FAST(0 != 0), .VYS_M10K(G3D_VYSM10K != 0), .EDEPTH(G3D_EDEPTH != 0), .TC_MIF2(0 != 0), .TC_V2(G3D_TCV2 != 0), .TC_WAYS(1), .TC_V2W(G3D_TCV2W), .TC_NF(G3D_TCNF), .TC_CWF(G3D_TCWF != 0), .TC_HB((G3D_TCHB & 1) != 0), .PC_HB((G3D_TCHB & 2) != 0), .TC_NRU(G3D_TCNRU != 0), .SFLINK(G3D_FLINK != 0), .SORDX((MEM_CUT & 2) != 0), .RAHD(G3D_RAHD != 0), .RFGI(G3D_RFGI != 0), .TC_SK(G3D_TCSK != 0), .RFENCE(G3D_RFENCE != 0), .SPO(G3D_SPO != 0), .SPO_SL(3), .SPOG(G3D_SPO != 0 && 1 != 0), .SPOG_N(2), .TXD(G3D_TXD), .PXD(G3D_PXD), .EQT(G3D_EQT), .NP5(G3D_NP5 != 0), .TSR(G3D_TSR), .EQP(G3D_EQP), .EQW(G3D_EQW), .EQWP(G3D_EQWP), .TCP(G3D_TCP != 0), .TCPF(G3D_TCPF != 0), .TCP2(G3D_TCP2 != 0), .FPSKIP(G3D_FPSKIP != 0), .TRU(G3D_TRU != 0), .TRUL(1 != 0), .FPCLR(G3D_FPCLR != 0), .YLIM2(G3D_YLIM2 != 0), .LLR(G3D_LLR != 0), .RPRI(G3D_RPRI != 0), .NDQ((TSP_2D & 4) != 0), .WYLD(G3D_WYLD != 0), .NX2(0 != 0), .RH_AT(G3D_RH_AT), .NXB(G3D_NXB != 0), .VREG(G3D_VREG != 0), .DSHARE(G3D_DSHARE != 0), .LB2(G3D_LB2 != 0), .LB1(G3D_LB1), .LOV(G3D_LOV != 0), .EDIV4(G3D_EDIV4 != 0), .EDGE2(G3D_EDGE2 != 0), .EP2(G3D_EP2 != 0), .FDB(G3D_FDB != 0), .RING(G3D_RING != 0), .TL(G3D_TL), .PL(G3D_PL), .RESTART(G3D_RESTART != 0), .PUMP(G3D_PUMP != 0), .SWHOLD(G3D_SWHOLD != 0), .SWPC(G3D_SWPC != 0), .LMARK(G3D_LMARK != 0), .RLEAD(G3D_LEAD), .SSL(G3D_SL), .SCL(G3D_CL), .SDROP(G3D_DROP != 0), .SWQAW(G3D_WQAW), .SURG(G3D_URG != 0), .SBW(G3D_BW & 3)) u_gpu3d (.clk, .clk_2x, .rst(rst_3d), .tick, .geom_en(powcnt1[3]), .rend_en(powcnt1[2]),
-            .vblank(line_start && vcount == 9'd192), .line215(line_start && vcount == 9'd215), .sw_close(line_start && vcount == 9'(215 + G3D_SWL)), .sw_lim(line_start && vcount == 9'(222 + G3D_SWL)),
+        nds_gpu3d #(.TXH((GL_CUT2 & 512) != 0), .GX_F230(GX_F230 != 0), .GX_F230R((GX_F230 & 2) != 0), .GX_F230S((GX_F230 & 4) != 0), .GX_MRS(GX_MRS != 0), .GX_BOXT(GX_BOXT != 0), .GX_FILL(GX_FILL != 0), .CR_RAM((GL_CUT & 8192) != 0), .IO_CR((FAB_TM & 16) != 0), .GX_M32(GX_M32 != 0), .GX_CUL1(GX_CUL1 != 0), .GX_CLU1(GX_CLU1 != 0), .GX_LVO(GX_LVO != 0), .GX_TXW(GX_TXW != 0), .GX_TX1(GX_TX1 != 0), .GX_STG(GX_STG), .GX_CUF(GX_CUF != 0), .GX_CM2(GX_CM2 != 0), .GX_OCM(GX_OCM != 0), .GX_PSW(GX_PSW != 0), .GX_PTM(GX_PTM != 0), .GX_CM3(GX_CM3 != 0), .GX_SRCH1(GX_SRCH1 != 0), .GX_MTF(GX_MTF != 0), .GX_NALU(GX_NALU != 0), .GX_DSA(GX_DSA != 0), .GX_GLD((FAB_TM & 2) != 0 && GX_SKID2 != 0), .GX_SKID2(GX_SKID2 != 0), .GX_EFLOOR(GX_EFLOOR != 0), .GX_NOGAP(GX_NOGAP != 0), .RAM_MOVE(RAM_MOVE), .RING3(G3D_RING3 != 0), .FEAT_AA(G3D_AA != 0), .FEAT_TOON(G3D_TOON != 0), .FEAT_FOG(G3D_FOG != 0), .FEAT_ATEST(G3D_ATEST != 0),
+            .FEAT_EDGE(G3D_EDGE != 0), .FEAT_SHADOW(G3D_SHADOW != 0), .FEAT_REAR(G3D_REAR != 0), .FEAT_LOWER(G3D_LOWER != 0), .GX_BEGF(GX_BEGF != 0), .GX_FBS(GX_FBS != 0), .GX_LPIPE(GX_LPIPE != 0), .GX_LSTATE(GX_LSTATE != 0), .GX_MXF(GX_MXF != 0), .GX_BEGS(GX_BEGS != 0), .GX_VMM(GX_VMM != 0), .GX_CLU(GX_CLU != 0), .GX_DSCNT(GX_DSCNT != 0), .GX_DSCOST(GX_DSCOST != 0), .GX_CULU(GX_CULU != 0), .GX_TGN(GX_TGN != 0), .GX_TG3(GX_TG3 != 0), .GX_LFU(GX_LFU != 0), .GX_MXH(GX_MXH != 0), .GX_MPC(GX_MPC != 0), .GX_BSYE(GX_BSYE != 0), .GX_FWT(GX_FWT != 0), .GX_RFA2(GX_RFA2 != 0), .GX_LFP(GX_LFP != 0), .GX_C0R(GX_C0R != 0), .GX_HC0R(GX_HC0R != 0), .GX_VPE(GX_VPE != 0), .GX_LTM(GX_LTM != 0), .GX_CWN(GX_CWN != 0), .GX_CWR(GX_CWR != 0), .GX_PWS(GX_PWS != 0), .GX_APA(GX_APA != 0), .GX_PFM(GX_PFM != 0), .TSP((G3D_TSP & 1) != 0), .TSP2((G3D_TSP & 2) != 0), .TSP3((G3D_TSP & 4) != 0), .RULES(G3D_RULES), .GX_EPV(GX_EPV != 0), .GX_USORT(GX_USORT != 0), .GX_LUNIT(GX_LUNIT != 0), .GX_VFIN(GX_VFIN), .GX_FF(GX_FF != 0), .GX_FFVTX(GX_FFVTX != 0), .GX_TC1(GX_TC1 != 0), .GX_EAW(GX_EAW), .GX_FUSD(GX_FUSD != 0), .GX_FUZS(GX_FUZS != 0), .GX_FUBG(GX_FUBG != 0), .GX_MS(GX_MS != 0), .GX_SPLIT(GX_SPLIT != 0), .GX_PAR(GX_PAR), .GX_SPILL(GX_SPILL != 0), .GX_SPLEAN(GX_SPLEAN != 0), .STORE_SD(0 != 0), .GX_GATH16(GX_GATH16 != 0), .GX_ENGM10K(GX_ENGM10K != 0), .GX_RF_PUMP(GX_RF_PUMP != 0), .GX_RF_W2(GX_RF_W2 != 0), .GX_SPAW(GX_SPAW), .DX_SKID(0 != 0),
+            .TC_FAST(0 != 0), .VYS_M10K(G3D_VYSM10K != 0), .EDEPTH(G3D_EDEPTH != 0), .TC_MIF2(0 != 0), .TC_V2(G3D_TCV2 != 0), .TC_WAYS(1), .TC_V2W(G3D_TCV2W), .TC_NF(G3D_TCNF), .TC_CWF(G3D_TCWF != 0), .TC_HB((G3D_TCHB & 1) != 0), .PC_HB((G3D_TCHB & 2) != 0), .TC_NRU(G3D_TCNRU != 0), .SFLINK(G3D_FLINK != 0), .SORDX((MEM_CUT & 2) != 0), .RAHD(G3D_RAHD != 0), .RFGI(G3D_RFGI != 0), .TC_SK(G3D_TCSK != 0), .RFENCE(G3D_RFENCE != 0), .SPO(G3D_SPO != 0), .SPO_SL(3), .SPOG(G3D_SPO != 0 && 1 != 0), .SPOG_N(2), .TXD(G3D_TXD), .PXD(G3D_PXD), .EQT(G3D_EQT), .NP5(G3D_NP5 != 0), .TSR(G3D_TSR), .EQP(G3D_EQP), .EQW(G3D_EQW), .EQWP(G3D_EQWP), .TCP(G3D_TCP != 0), .TCHX(G3D_TCHX != 0), .TCPF(G3D_TCPF != 0), .TCP2(G3D_TCP2 != 0), .FPSKIP(G3D_FPSKIP != 0), .TRU(G3D_TRU != 0), .TRUL(1 != 0), .FPCLR(G3D_FPCLR != 0), .YLIM2(G3D_YLIM2 != 0), .LLR(G3D_LLR != 0), .RPRI(G3D_RPRI != 0), .NDQ((TSP_2D & 4) != 0), .WYLD(G3D_WYLD != 0), .NX2(0 != 0), .RH_AT(G3D_RH_AT), .NXB(G3D_NXB != 0), .VREG(G3D_VREG != 0), .DSHARE(G3D_DSHARE != 0), .LB2(G3D_LB2 != 0), .LB1(G3D_LB1), .LOV(G3D_LOV != 0), .EDIV4(G3D_EDIV4 != 0), .EDGE2(G3D_EDGE2 != 0), .EP2(G3D_EP2 != 0), .FDB(G3D_FDB != 0), .RING(G3D_RING != 0), .TL(G3D_TL), .PL(G3D_PL), .RESTART(G3D_RESTART != 0), .PUMP(G3D_PUMP != 0), .SWHOLD(G3D_SWHOLD != 0), .SWPC(G3D_SWPC != 0), .LMARK(G3D_LMARK != 0), .RLEAD(G3D_LEAD), .SSL(G3D_SL), .SCL(G3D_CL), .SDROP(G3D_DROP != 0), .SWQAW(G3D_WQAW), .SURG(G3D_URG != 0), .SBW(G3D_BW & 3)) u_gpu3d (.clk, .clk_2x, .rst(rst_3d), .tick, .geom_en(powcnt1[3]), .rend_en(powcnt1[2]),
+            .vblank(line_start && vcount == 9'd192), .line215(line_start && vcount == 9'd215 && ff_go3d), .sw_close(line_start && vcount == 9'(215 + G3D_SWL)), .sw_lim(line_start && vcount == 9'(222 + G3D_SWL)),
             .disp3dcnt,
             .io_req(gx_req), .io_cr, .io_we, .io_be, .io_addr(io_addr[11:2]), .io_wdata, .io_ack(gx_ack), .io_rdata(gx_rdata), .dx_valid, .dx_ready, .dx_idle,
             .irq_gxfifo(gx_irq), .dma_gx_low(gx_dma_low), .ovf_set(gx_ovf), .udf_set(gx_udf),
             .p_req(g3_req), .p_we(g3_we), .p_urg(g3_urg), .p_addr(g3_addr), .p_wdata(g3_wdata), .p_n8(g3_n8), .p_w4(g3_w4), .p_wnext(g3_wnext), .p_ack(g3_ack),
             .p_rvalid(g3_rvalid), .p_rdata(mr_rdata),
-            .ss_gxpage, .vram_wr(g3d_flush), .t_req, .t_blk, .t_half, .t_word, .t_ack, .t_rvalid, .t_rdata(g_rdata),
+            .ss_gxpage, .fill(fill3d), .fill_s(fill3d_s), .f230, .vram_wr(g3d_flush), .t_hold(lq_bh), .t_req, .t_blk, .t_half, .t_word, .t_ack, .t_rvalid, .t_rdata(g_rdata),
             .l3d_go, .l3d_line, .l3d_raddr(g3_ra), .l3d_rdata(g3_rd),
             .rg_wlast, .rg_wreq, .rg_waddr, .rg_wdata, .rg_wack, .rg_rreq, .rg_hurry, .rg_raddr, .rg_rack, .rg_rvalid, .rg_rdata, .rg_wdrained, .rg_wfill, .rg_wpcnt,
             .diag_g_ev, .diag_g_val, .diag_g_used, .diag_s_start(), .diag_s_stop(),
             .ev_swtake(g3_swtake), .ev_swdone(g3_swdone), .ev_frgo(g3_frgo),
-            .diag_r_ev, .diag_r_val, .diag_t_start, .diag_t_stop, .diag_l3d_v, .diag_l3d_line);
+            .diag_r_ev, .diag_r_val, .diag_t_start, .diag_t_stop, .diag_l3d_v, .diag_l3d_line, .l3d_next);
         // engine A's BG0HOFS scrolls the 3D layer (as nds_g3d_plane does without 3D)
-        nds_l3d_xscroll #(.LN(G2D_L3X != 0)) u_xscroll (.clk, .rst, .go(l3d_go), .rend_en(powcnt1[2]),
+        nds_l3d_xscroll #(.LN(G2D_L3X != 0), .LQ(LQ)) u_xscroll (.xo(x3d_live), .xi(x3d_line), .clk, .rst, .go(l3d_go), .rend_en(powcnt1[2]),
             .io_req, .io_cpu, .io_we, .io_be, .io_addr, .io_wdata,
             .raddr(l3d_raddr), .rdata(l3d_rdata), .l3d_raddr(g3_ra), .l3d_rdata(g3_rd));
     end else if (G3D_PLANE != 0) begin : g_plane
@@ -1220,7 +1368,7 @@ module nds_top #(
         assign diag_g_ev = 8'd0; assign diag_g_val = 32'd0; assign diag_g_used = 16'd0;
         assign g3_swtake = 1'b0; assign g3_swdone = 1'b0; assign g3_frgo = 1'b0;
         assign diag_r_ev = 11'd0; assign diag_r_val = 32'd0; assign diag_t_start = 1'b0; assign diag_t_stop = 1'b0;
-        assign diag_l3d_v = 1'b0; assign diag_l3d_line = 9'd0;
+        assign diag_l3d_v = 1'b0; assign diag_l3d_line = 9'd0; assign l3d_next = 1'b0; assign f230 = 1'b0; assign x3d_live = 9'd0;
     end else begin : g_no3d
         assign g_bsel = 1'b0; assign g_req = d_req; assign g_blk = d_blk; assign g_word = d_word; assign g_half = 1'b0; assign t_half = 1'b0; assign d_ack = g_ack; assign d_rvalid = g_rvalid;
         assign t_req = 1'b0; assign t_blk = '0; assign t_ack = 1'b0; assign t_rvalid = 1'b0;
@@ -1231,7 +1379,7 @@ module nds_top #(
         assign diag_g_ev = 8'd0; assign diag_g_val = 32'd0; assign diag_g_used = 16'd0;
         assign g3_swtake = 1'b0; assign g3_swdone = 1'b0; assign g3_frgo = 1'b0;
         assign diag_r_ev = 11'd0; assign diag_r_val = 32'd0; assign diag_t_start = 1'b0; assign diag_t_stop = 1'b0;
-        assign diag_l3d_v = 1'b0; assign diag_l3d_line = 9'd0;
+        assign diag_l3d_v = 1'b0; assign diag_l3d_line = 9'd0; assign l3d_next = 1'b0; assign f230 = 1'b0; assign x3d_live = 9'd0;
     end endgenerate
 
     nds_vram #(.VR_CBLK((BLK_ST & 2) != 0), .VR_RUP(VR_RUP != 0), .VR_GSPL(1'b1), .VR_PFR(VR_PFR != 0), .VR_EP(VR_EP), .WQ_FE((RAM_MOVE & 256) != 0), .CAP_CHAIN(CAP_CHAIN != 0), .VR_POST(VR_POST != 0), .VR_RDB(VR_RDB != 0), .VR_PASS(VR_PASS != 0), .VR_WB(VR_WB != 0), .VR_WBQ(VR_WBQ), .VR_HITB(VR_HITB != 0), .VR_HPAIR(VR_HPAIR != 0), .VR_CWF(VR_CWF != 0), .VR_HIT(0 != 0), .VR_YIELD(VR_YIELD != 0), .VR_PDRAIN(VR_PDRAIN != 0), .PDW(VR_PDRAIN != 0 ? 9 : 7), .VR_PF(VR_PF != 0), .VR_PFS(VR_PFS != 0), .VR_PH(VR_PH != 0), .RB_M10K(RB_M10K != 0), .CAP_DB(CAP_DB != 0), .G2D_CWF(G3D_TCWF != 0), .VR_RFIX(VR_RFIX), .VR_BF(VR_BF), .VR_HB(G3D_TCHB != 0 || G3D_TCP != 0)) u_vram (.clk, .rst, .vramcnt,
@@ -1241,8 +1389,8 @@ module nds_top #(
         .cap_we, .cap_addr, .cap_data, .cap_ready, .cw_valid, .cw_addr, .cw_data, .cw_he, .cw_ack, .cw_drained(rg_wdrained), .cw_fill(rg_wfill[(VR_PDRAIN != 0 ? 9 : 7)-1:0]), .cw_pcnt(rg_wpcnt[(VR_PDRAIN != 0 ? 9 : 7)-1:0]),
         .sv_req(vs_req), .sv_we(vs_we), .sv_addr(vs_addr), .sv_be(vs_be), .sv_wdata(vs_wdata),
         .sv_ack(vs_ack), .sv_rdata(vs_rdata),
-        .vm_req, .vm_we, .vm_blk, .vm_half, .vm_tex, .vm_addr, .vm_be, .vm_wdata, .vm_ack, .vm_rvalid, .vm_rdata,
-        .vramstat, .wb_busy(vr_wb_busy));
+        .vm_req, .vm_we, .vm_blk, .vm_half, .vm_tex, .vm_addr, .vm_be, .vm_wdata, .vm_ack, .vm_rvalid, .vm_rdata, .ld_we(LDS && ld_busy && sr_ack), .ld_d(sr_rdata),
+        .vramstat, .wb_busy(vr_wb_busy), .vis_v(vr_vis_v), .vis_cpu(vr_vis_cpu), .vis_addr(vr_vis_addr));
 
     // card
     logic cart_irq, cart_drq;
@@ -1289,16 +1437,18 @@ module nds_top #(
         .cr_req(k_cr_req), .cr_addr(k_cr_addr), .cr_ack(k_cr_ack), .cr_rvalid(k_cr_rvalid), .cr_rdata,
         .sv_req(k_sv_req), .sv_we(k_sv_we), .sv_addr(k_sv_addr), .sv_be(k_sv_be), .sv_wdata(k_sv_wdata), .sv_ack(k_sv_ack), .sv_rdata);
     generate if (GBA_SLOT != 0) begin : g_gba
-        nds_gbaslot #(.CART(GBA_CART)) u_gba (.clk, .rst, .tick, .tm(exmem_tm), .ext(GBA_CART != 0 && gba_ext), .x_req(gbx_req), .x_ack(gbx_ack),
+        wire gbx_hi;
+        nds_gbaslot #(.CART(GBA_CART), .DEV(SLOT_DEV)) u_gba (.clk, .rst, .tick, .tm(exmem_tm[4:0]), .ext(GBA_CART != 0 && gba_ext), .quiet(gba_quiet), .x_req(gbx_req), .x_hi(gbx_hi), .x_ack(gbx_ack),
             .req(gb_req), .we(vc_we), .addr(gb_addr), .be(vc_be), .wd(vc_wdata[7:0]), .ack(gb_ack), .dv(gb_dv), .rom(gb_rom),
             .c_req(k_cr_req), .c_addr(k_cr_addr), .c_ack(k_cr_ack), .c_rvalid(k_cr_rvalid),
             .p_req(cr_req), .p_addr(cr_addr), .p_ack(cr_ack), .p_rvalid(cr_rvalid),
             .cs_req(k_sv_req), .cs_we(k_sv_we), .cs_addr(k_sv_addr), .cs_be(k_sv_be), .cs_wdata(k_sv_wdata), .cs_ack(k_sv_ack),
             .s_req(sv_req), .s_we(sv_we), .s_gba(sv_gba), .s_addr(sv_addr), .s_be(sv_be), .s_wdata(sv_wdata), .s_ack(sv_ack));
-        assign gbx_we = vc_we, gbx_addr = gb_addr[15:0], gbx_wd = vc_wdata[7:0];
+        assign gbx_we = vc_we, gbx_addr = {gb_addr[25:2], gb_addr[1] || gbx_hi, gb_addr[0]}, gbx_wd = gbx_hi ? vc_wdata[31:16] : vc_wdata[15:0], gbx_phs = exmem_tm[6:5];
     end else begin : g_nogba
+        assign gba_quiet = 1'b1;
         assign gb_ack = 1'b0, gb_dv = 1'b0, gb_rom = 1'b0;
-        assign gbx_req = 1'b0, gbx_we = 1'b0, gbx_addr = 16'd0, gbx_wd = 8'd0;
+        assign gbx_req = 1'b0, gbx_we = 1'b0, gbx_addr = 26'd0, gbx_wd = 16'd0, gbx_phs = 2'd0;
         assign cr_req = k_cr_req, cr_addr = k_cr_addr, k_cr_ack = cr_ack, k_cr_rvalid = cr_rvalid;
         assign sv_req = k_sv_req, sv_we = k_sv_we, sv_gba = 1'b0, sv_addr = k_sv_addr, sv_be = k_sv_be, sv_wdata = k_sv_wdata,
                k_sv_ack = sv_ack;
@@ -1306,10 +1456,10 @@ module nds_top #(
 
     // SPI (firmware, touchscreen, power management) and RTC
     logic spi_irq;
-    nds_spi #(.RDZ(RDZ), .FWR(FWR), .TCQ((FAB_TM & 64) != 0)) u_spi (.clk, .rst, .tick,
-        .io_req(spi_req), .io_we, .io_be, .io_wdata, .io_rdata(spi_rdata), .irq(spi_irq), .pwr_off, .bl_off(bl_off),
-        .fw_req, .fw_addr, .fw_half, .fw_ack, .fw_rdata(sr_rdata), .fw_we, .fw_wd(sr_wd), .fw_be(sr_be),
-        .pen, .tx(pen_x), .ty(pen_y), .kx(tsc_kx), .ky(tsc_ky), .ox(tsc_ox), .oy(tsc_oy), .pen_down);
+    nds_spi #(.TE((A7_CL & 32) == 0 ? 0 : (A7_QR & 2) != 0 ? -2 : 3), .BLOW(BLOW != 0), .RDZ(RDZ), .FWR(FWR), .TCQ((FAB_TM & 64) != 0)) u_spi (.clk, .rst, .tick,
+        .io_req(spi_req), .io_we, .io_be, .io_wdata, .io_rdata(spi_rdata), .now(q7_spi), .irq(spi_irq), .pwr_off, .bl_off(bl_off),
+        .boot(bootctl[0]), .fw_req, .fw_addr, .fw_half, .fw_ack, .fw_rdata(sr_rdata), .fw_we, .fw_wd(sr_wd), .fw_be(sr_be),
+        .line(line_start), .blow, .pen, .tx(pen_x), .ty(pen_y), .kx(tsc_kx), .ky(tsc_ky), .ox(tsc_ox), .oy(tsc_oy), .pen_down);
     generate if (RTC_FW != 0) begin : g_rtcfw           // the calendar in SERV's firmware (sw/scpu/rtc.h)
         nds_rtc_fw u_rtc (.clk, .rst, .io_req(rtc_req), .io_we, .io_be, .io_wdata, .io_rdata(rtc_rdata),
             .fw_we(rtc_fw_we), .fw_d(rtc_fw_d), .fw_r(rtc_fw_r));
@@ -1361,13 +1511,25 @@ module nds_top #(
         always_ff @(posedge clk) begin
             if (rst) m_pend <= 1'b0;
             else if (mem_ack) m_pend <= 1'b0;
-            else if (mem_req && !m_pend) begin m_pend <= 1'b1; sn_addr <= {5'd0, mem_addr, 2'b00}; end
+            else if (mem_req && !m_pend) begin m_pend <= 1'b1; sn_ar <= {5'd0, mem_addr, 2'b00}; end
         end
+        // GL_CUT 16384: the engine's address itself. It is a register (sound a_cnt) that only the answer moves, and the fabric reads
+        // sn_addr only for a request that is up (a grant, the side path's states, the answer's clock)
+        logic [31:0] sn_ar;
+        localparam bit SNA = (GL_CUT & 16384) != 0;
+`ifdef SND_SNA_MUT
+        assign sn_addr = SNA ? {5'd0, mem_addr + {24'd0, m_pend && sn_ack}, 2'b00} : sn_ar;   // (mutant: moves in the answer's clock)
+`else
+        assign sn_addr = SNA ? {5'd0, mem_addr, 2'b00} : sn_ar;
+`endif
+`ifndef ALTERA_RESERVED_QIS
+        always_ff @(posedge clk) if (SNA && !rst && m_pend && sn_addr !== sn_ar) $error("nds_top: the sound engine's address moved under its request, %h to %h", sn_ar, sn_addr);
+`endif
         assign sn_req = m_pend;
         assign sn_we  = mem_we;
         assign sn_wdata = mem_wdata;
         logic        late_p;
-        sound #(.TM(SND_TM), .BUSY_RAM((GL_CUT & 8) != 0), .CAPTURE(SND_CAPTURE), .CAP_DS(SND_CAP_DS), .HOLD_DS(SND_HOLD_DS), .PAN_W0(SND_PAN_W0)) u_snd (.clk, .ce(1'b1), .rst, .tick(step), .power(powcnt2[0]),
+        sound #(.RUN1((GL_CUT2 & 32) != 0), .NM((NO_MIR & 8) != 0), .TM(SND_TM), .BUSY_RAM((GL_CUT & 8) != 0), .CAPTURE(SND_CAPTURE), .CAP_DS(SND_CAP_DS), .HOLD_DS(SND_HOLD_DS), .SHORT_DS(SND_SHORT_DS), .LAST_DS(SND_LAST_DS), .PAN_W0(SND_PAN_W0)) u_snd (.clk, .ce(1'b1), .rst, .tick(step), .power(powcnt2[0]),
             .reg_req(r_busy), .reg_we(io_we), .reg_size(r_size), .reg_addr(r_addr), .reg_wdata(io_wdata),
             .reg_ack, .reg_rdata,
             .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_ack, .mem_rvalid, .mem_rdata(sn_rdata),
@@ -1393,7 +1555,7 @@ module nds_top #(
 
     // ---------------------------------------------------------------- system blocks
     wire [31:0] ext9 = {10'd0, gx_irq, 1'b0, cart_irq && !exmem_o7, 6'd0, irq_key9, 9'd0,
-                        irq_vct[0], irq_hbl[0], irq_vbl[0]};
+                        irq_vct[0] && !dsp_slp, irq_hbl[0] && !dsp_slp, irq_vbl[0] && !dsp_slp};
     // the WiFi block
     assign wx_req = wf_req;
     assign wx_we = io_we, wx_be = io_be, wx_addr = io_addr, wx_wdata = io_wdata, wx_power = powcnt2[1];
@@ -1430,7 +1592,6 @@ module nds_top #(
         // the RAM's data ports: 0x070 writes and 0x060 reads the halfword at W_TXBufWriteAddr (0x068) / W_RXBufReadAddr (0x058),
         // which then steps on. One counter for both: the last address written counts, and reading the address back gives the
         // value written, not the step; the DS's end, gap and count registers (0x050-0x05C, 0x06C-0x076) do nothing here.
-        logic [12:1] wl_pa;
         logic        wl_prt, wl_hi;
         wire  wl_port = WIFI_PORT != 0 && !wl_ram && io_be[0] && (io_we ? io_addr[11:2] == 10'h01C : io_addr[11:2] == 10'h018);  // (io_be[0]: not 0x062, 0x072)
         wire  wl_pal  = WIFI_PORT != 0 && !wl_ram && io_we && io_be[0] && (io_addr[11:2] == 10'h016 || io_addr[11:2] == 10'h01A);
@@ -1441,8 +1602,13 @@ module nds_top #(
             else if (wf_req && !wl_rf) wl_busy <= 1'b1;
             if (wf_req) begin wl_zl <= wl_rf || wl_ps || wl_st; wl_zh <= wl_rf || wl_rd; wl_on <= wl_ps; wl_rfs <= wl_st; end
             if (wf_req) begin wl_prt <= wl_port; wl_hi <= wl_port && wl_pa[1]; end
-            if (wf_req && wl_pal) wl_pa <= io_wdata[12:1];
-            else if (wm_ack && wl_prt) wl_pa <= wl_pa + 12'd1;
+`ifdef LDS_R_MUT
+            if (LDS && ld_st && ld_z) wl_pa <= 12'd0;                // (mutant: a reset in the middle of a load leaves the count)
+`else
+            if (LDS && (rst || ld_st && ld_z)) wl_pa <= 12'd0;       // (the boot loader's count too)
+`endif
+            else if (wf_req && wl_pal) wl_pa <= io_wdata[12:1];
+            else if (wm_ack && wl_prt || LDS && ld_st) wl_pa <= wl_pa + 12'd1;
             if (wf_req && wl_w15 && io_be[2]) wl_bbv <= io_wdata[23:16];
             if (wf_req && wl_w15 && io_be[0]) wl_bbi <= io_wdata[7:0];
         end
@@ -1463,28 +1629,60 @@ module nds_top #(
         assign wf_rdata = 32'd0, wf_irq = 1'b0, wf_vr = 2'd0;
         assign wm_req = 1'b0, wm_we = 1'b0, wm_addr = '0, wm_be = 4'd0, wm_wdata = 32'd0;
     end endgenerate
+    // SLEEP_DS: from the ARM7's write of C0h to HALTCNT for as long as that halts it (arm7_ds halted): until IE & IF (the lid, a key, the
+    // card, SPI, WiFi, the IPC) or a FIQ, the save states' trap, whose program needs both CPUs. Never past it: not from nds_ss's slp, which
+    // a load leaves set with the ARM7 awake
+    generate if (SLEEP_DS) begin : g_slp
+        logic q = 1'b0;
+        wire  c0 = io_req && io_we && io_cpu && io_addr[23:2] == 22'h0000C0 && io_be[1] && io_wdata[15:8] == 8'hC0;
+        always_ff @(posedge clk) q <= !rst && !wake7 && (!ss_trap && !ss_ctrap || slp_mut[4]) && (c0 || q) && !slp_mut[0];
+        assign ds_slp = q;
+    end else begin : g_slp0
+        assign ds_slp = 1'b0;
+    end endgenerate
+    assign dsp_slp = ds_slp && !slp_mut[2];
     logic lid_q = 1'b0, lid_irq = 1'b0;
     always_ff @(posedge clk) begin lid_q <= lid || ss_lid; lid_irq <= lid_q && !(lid || ss_lid); end
     wire [31:0] ext7 = {7'd0, wf_irq, spi_irq, lid_irq, 2'd0, cart_irq && exmem_o7, 6'd0, irq_key7, 9'd0,
-                        irq_vct[1], irq_hbl[1], irq_vbl[1]};
+                        irq_vct[1] && !dsp_slp, irq_hbl[1] && !dsp_slp, irq_vbl[1] && !dsp_slp};
     // (the IRQs with a source, by CPU: VBlank, HBlank, VCount, timers, DMA, keys, IPC, card; the ARM9's GX FIFO, the ARM7's
     // lid, SPI and WiFi)
     localparam logic [31:0] IF_SRC9 = 32'h002F_1F7F, IF_SRC7 = WIFI == 1 || WIFI == 2 ? 32'h01CF_1F7F : 32'h00CF_1F7F;
-    nds_sys #(.RDZ(RDZ), .DMA_RDL(DMA_RDL != 0), .DMA_HBA(G2D_HBA != 0), .IF_PUT9(SS_IF != 0 ? IF_SRC9 : 32'd0), .IF_PUT7(SS_IF != 0 ? IF_SRC7 : 32'd0), .DMA_FAST(DMA_UNIT != 0), .DMA_FILL1(DMA_FILL1 != 0), .DMA_UALL(DMA_UNIT != 0 && DMA_UALL != 0), .DMA_PAIR(DMA_UNIT != 0 && DMA_UALL != 0 && DMA_PAIR != 0), .PUMP(SYS_PUMP != 0), .RG1((GL_CUT & 256) != 0), .MA1((GL_CUT & 512) != 0)) u_sys (.clk, .clk2(clk_2x), .rst, .tick, .f1024(sys_f1024),
+    nds_sys #(.DMA_LQ(LQ), .DMA_HBM(LQ), .DMA_OPN((DMA_DS & 1024) != 0 ? 12 : 0), .DMA_RUN((DMA_DS & 512) != 0), .DMA_HBN((DMA_DS & 256) != 0), .DMA_P7F((DMA_DS & 128) != 0), .DMA_NXT((DMA_DS & 64) != 0), .DMA_RST((DMA_DS & 4) != 0), .DMA_CLR((DMA_DS & 32) != 0), .RGL((GL_CUT & 33554432) != 0), .RDZ(RDZ), .SQD((GL_CUT & 2048) != 0), .DVD((GL_CUT & 4096) != 0 && (A9_RDP >> 25 & 3) != 0), .RM1((GL_CUT & 65536) != 0 && (GL_CUT & 4096) != 0 && (A9_RDP >> 25 & 3) != 0), .NP1((GL_CUT & 131072) != 0 && (GL_CUT & 6144) == 6144 && (A9_RDP >> 25 & 3) != 0), .DN1((GL_CUT2 & 2) != 0 && (GL_CUT & 65536) != 0 && (GL_CUT & 4096) != 0 && (A9_RDP >> 25 & 3) != 0), .DMA_RDL(DMA_RDL != 0), .DMA_HBA(G2D_HBA != 0), .IF_PUT9(SS_IF != 0 ? IF_SRC9 : 32'd0), .IF_PUT7(SS_IF != 0 ? IF_SRC7 : 32'd0), .DMA_FAST(DMA_UNIT != 0), .DMA_FILL1(DMA_FILL1 != 0), .DMA_UALL(DMA_UNIT != 0 && DMA_UALL != 0), .DMA_PAIR(DMA_UNIT != 0 && DMA_UALL != 0 && DMA_PAIR != 0), .PUMP(SYS_PUMP != 0), .RG1((GL_CUT & 256) != 0), .IPC_DS(IPC_DS), .MA1((GL_CUT & 512) != 0)) u_sys (.clk, .clk2(clk_2x), .rst, .ph(v9_ph), .tick, .f1024(sys_f1024),
         .mx_sel(mrx_sel), .mx_req(mrx_req), .mx_i(mrx_i), .mx_be(mrx_be), .mx_mk(mrx_mk), .mx_or(mrx_or),
-        .io_req(sys_req), .io_pre, .sys_rd, .io_tmr, .tmr_oh(io_tmr_oh), .io_cpu, .io_we, .io_be, .io_addr(io_addr[20:2]), .io_wdata,
+        .slp(ds_slp && !slp_mut[3]), .io_req(sys_req), .io_pre, .sys_rd, .io_tmr, .tmr_oh(io_tmr_oh), .io_cpu, .io_we, .io_be, .io_addr(io_addr[20:2]), .io_wdata,
         .io_rdata(sys_rdata), .io_hit(),
-        .dma_trig9({1'b0, 1'b0, cart_drq && !exmem_o7, 1'b0, dma_dst, dma_hbl, dma_vbl}),
-        .dma_hb_wait(dma_hbw), .dma_gx_low(gx_dma_low),
+        .dma_trig9({1'b0, 1'b0, cart_drq && !exmem_o7, 1'b0, dma_dst && !dsp_slp, dma_hbl && !dsp_slp, dma_vbl && !dsp_slp}),
+        .dma_hb_wait(dma_hbw), .dma_trig9_now(dma_hbn && !dsp_slp), .dma_trig9_hbm(dma_hbl_m && !dsp_slp), .dma_m_run, .dma_m_pend, .dma_prio7(exmem_m7), .dma_gx_low(gx_dma_low),
         .dma_stop9({3'b000, dma_mmstop, dma_dstop, 2'b00}),
-        .dma_trig7({1'b0, cart_drq && exmem_o7, dma_vbl}),
-        .m_req(dm_req), .m_we(dm_we), .m_cpu(dm_cpu), .m_size32(dm_size32), .m_addr(dm_addr), .m_src(dm_src), .m_pair(dm_pair), .m_unit(dm_unit), .m_ln(dm_ln), .m_more(dm_more), .m_dst(dm_dst),
+        .dma_trig7({1'b0, cart_drq && exmem_o7, dma_vbl && !dsp_slp}),
+        .m_req(dm_req), .m_we(dm_we), .m_cpu(dm_cpu), .m_size32(dm_size32), .m_addr(dm_addr), .m_src(dm_src), .m_pair(dm_pair), .m_sfix(dm_sfix), .m_dfix(dm_dfix), .m_unit(dm_unit), .m_ln(dm_ln), .m_more(dm_more), .m_dst(dm_dst),
         .m_wdata(dm_wdata), .m_ack(dm_ack), .m_rdata(dm_rdata), .dma_busy,
-        .irq_ext9(ext9), .irq_ext7(ext7), .if_put(SS_IF != 0 && ss_mode), .irq9, .irq7, .wake7,
+        .irq_ext9(ext9), .irq_ext7(ext7), .if_put(SS_IF != 0 && ss_mode), .irq9, .irq7, .i7_ime(q7_ime), .i7_ie(q7_ie), .i7_if(q7_if), .wake7,
         .math_late(), .dbg_dma_run(), .dma_lat_lost());
 `ifndef ALTERA_RESERVED_QIS
   // simulation: the 3D engine's reset copy is rst on every clock (same release cycle)
   always @(posedge clk)
     if (rst_3d !== rst) $display("nds_top: ERROR: rst_3d %b, rst %b at %0t", rst_3d, rst, $time);
+`endif
+
+`ifndef ALTERA_RESERVED_QIS
+    generate if (LDS) begin : g_ldck                                // the count and the word as they were, at every write to the SRAM
+        logic [11:0] k_a = 12'd0;
+        logic [31:0] k_d = 32'd0;
+        int          k_n = 0;
+        always_ff @(posedge clk) begin
+            if (rst) begin k_a <= 12'd0; k_n <= 0; end
+            else if (ld_busy && !sr_ack && lw_done) begin
+                k_n <= k_n + 1;
+                k_a <= !ld_sel && k_a == 12'd1023 || BOOT_SRAM != 0 && ld_sel && !ld_bt && k_a == 12'd4095 || BOOT_SRAM != 0 && ld_bt && !ld_ss && k_a == 12'd2047 ? 12'd0 : k_a + 12'd1;
+            end
+            if (ld_busy && sr_ack) k_d <= sr_rdata;
+            if (!rst && lw_v && (k_a !== ld_a || k_d !== ld_d)) $error("nds_top LDS: word %0d at %h is %h, not %h at %h", k_n, ld_a, ld_d, k_d, k_a);
+            if (!rst && ld_busy && (wf_req || wm_req || g_rvalid || sr_ack && lw_done)) $error("nds_top LDS: the WiFi port, a VRAM block or a second word while the loader runs");
+        end
+        logic k_f = 1'b0;
+        always_ff @(posedge clk) begin k_f <= ld_fin; if (ld_fin && !k_f) $display("nds_top LDS: %0d words loaded, the pointer at %h", k_n, wl_pa); end
+    end endgenerate
 `endif
 endmodule

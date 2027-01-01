@@ -36,7 +36,18 @@ The ROMs expect a melonDS-style direct boot:
    offsets to their RAM addresses.
 2. It jumps to the entry points with the real BIOSes mapped.
 
-It needs no firmware, and it needs no KEY1 secure area: the ARM9 binary
+To start them from the DS menu as well, build them with your own BIOS dump:
+
+```sh
+make ds-tests DT=build/ds-tests-menu DT_BIOS9=<your bios9.bin>
+```
+
+The menu shows any card whose logo field has the right checksum, but starts only
+one whose 156 logo bytes equal those in the ARM9 BIOS (at 0x20). `mknds.py` copies
+them from your dump, as they aren't kept in this repository. (devkitPro's `ndstool`,
+which builds the `sw/hwref` ROMs, puts the same bytes into every ROM.)
+
+Neither way needs a KEY1 secure area: the ARM9 binary
 sits at ROM offset 0x8000 and the ARM7 binary follows it, aligned to 0x200.
 
 | | ARM9 | ARM7 (`<rom>.nds`) | ARM7 (`<rom>_m7.nds`) |
@@ -49,7 +60,8 @@ Header (`mknds.py`, GBATEK "DS Cartridge Header"):
 - Capacity is 128 KiB << n (cart is 256 KiB, the others 128 KiB).
 - FNT, FAT and overlays are empty. Port 0x60 is 0x00586000 and 0x64 is
   0x001808F8.
-- The Nintendo logo is zeroes. The logo CRC and the header CRC16 at 0x15E
+- The logo field holds zeroes and two bytes that give the right checksum, or with
+  `--bios9` the BIOS's logo. The logo CRC and the header CRC16 at 0x15E
   are computed by mknds.py.
 
 crt0 assumes nothing about CP15 or the stacks:

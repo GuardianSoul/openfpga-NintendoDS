@@ -5,18 +5,19 @@
 // other), and at the end the whole image. HALF: a 128 KiB image, mirrored.
 module tb_spi_fw #(parameter int SEED = 1, parameter int OPS = 40000, parameter int HALF = 0);
     logic clk = 0; always #5 clk = !clk;
+    logic boot = 0;             // the boot program: every address can be written (changed between commands)
     logic rst = 1, tick = 0; always_ff @(posedge clk) tick <= !tick;
     logic io_req = 0, io_we = 0; logic [3:0] io_be = 0; logic [31:0] io_wdata = 0, rd;
     logic req, ack, we; logic [17:2] fa; logic [31:0] fd; logic [7:0] wd; logic [3:0] be;
     nds_spi #(.FWR(1'b1)) dut (.clk, .rst, .tick, .io_req, .io_we, .io_be, .io_wdata, .io_rdata(rd), .irq(), .pwr_off(), .bl_off(),
-        .fw_req(req), .fw_addr(fa), .fw_half(HALF != 0), .fw_ack(ack), .fw_rdata(fd), .fw_we(we), .fw_wd(wd), .fw_be(be),
+        .fw_req(req), .fw_addr(fa), .boot, .fw_half(HALF != 0), .fw_ack(ack), .fw_rdata(fd), .fw_we(we), .fw_wd(wd), .fw_be(be),
         .pen(1'b0), .tx(8'd0), .ty(8'd0), .kx(14'h1000), .ky(14'h1000), .ox(14'd8), .oy(14'd8), .pen_down());
     logic s_req, s_ack = 0, s_rvalid = 0; logic [23:0] s_addr; logic [31:0] s_rdata = 0;
     nds_sr_port port (.clk, .reset(rst), .sr_req(req), .sr_we(we), .sr_sel(2'd2), .sr_addr({2'd0, fa}), .sr_ack(ack), .sr_rdata(fd),
         .s_req, .s_addr, .s_ack, .s_rvalid, .s_rdata);
     localparam int N = HALF != 0 ? 131072 : 262144;
     logic [7:0] mem [N], ref_m [N];
-    int errs = 0, nw = 0, xw = 0, lat = 0, cmds = 0, bytes = 0, wset = 0, wrap = 0, refused = 0, wips = 0, st = 0;
+    int errs = 0, nw = 0, xw = 0, lat = 0, cmds = 0, bytes = 0, wset = 0, wrap = 0, refused = 0, wips = 0, st = 0, wbt = 0;
     int unsigned rng = 32'(SEED) * 2654435761 + 1;
     function automatic int unsigned rnd(); rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; endfunction
     function automatic void bad(string s); errs++; if (errs < 12) $display("FAIL %s at command %0d", s, cmds); endfunction
@@ -63,6 +64,8 @@ module tb_spi_fw #(parameter int SEED = 1, parameter int OPS = 40000, parameter 
         if (rnd() % 6 == 0) ad = (ad & ~255) | 32'hF8 + int'(rnd() % 8);
         n = c == 8'h06 || c == 8'h04 ? 0 : 3 + int'(rnd() % 20);
         if (rnd() % 10 == 0) n = int'(rnd() % 5);
+        if (rnd() % 16 == 0) boot = !boot;
+        if (boot && rnd() % 4 == 0) ad = int'(rnd() % 64);
         cmds++; p = 18'(ad);
         xfer(c, cut || n != 0, a); if (a != 0) bad("the command byte's answer");
         if (c == 8'h06) wel = 1;
@@ -79,8 +82,8 @@ module tb_spi_fw #(parameter int SEED = 1, parameter int OPS = 40000, parameter 
                 8'h0A: begin
                     exp = i <= 3 ? 8'h00 : x;
                     if (i > 3) begin
-                        if (wel && (HALF != 0 ? p[16:9] == 8'hFF : p[17:9] == 9'h1FF)) begin
-                            ref_m[int'(p) % N] = x; xw++; if (p[7:0] == 8'hFF) wrap++;
+                        if (wel && (boot || (HALF != 0 ? p[16:9] == 8'hFF : p[17:9] == 9'h1FF))) begin
+                            ref_m[int'(p) % N] = x; xw++; if (boot && p[17:8] == 0) wbt++; if (p[7:0] == 8'hFF) wrap++;
                         end else refused++;
                         p[7:0]++;
                     end
@@ -99,7 +102,7 @@ module tb_spi_fw #(parameter int SEED = 1, parameter int OPS = 40000, parameter 
         while (cmds < OPS && errs < 12) command();
         repeat (60) @(posedge clk);
         for (int i = 0; i < N; i++) if (mem[i] !== ref_m[i]) begin bad($sformatf("the image at %h: %h, not %h", i, mem[i], ref_m[i])); if (errs > 12) break; end
-        if (xw < 1000 || wrap < 20 || refused < 1000 || wips < 50) bad("too little was tried");
+        if (xw < 1000 || wrap < 20 || refused < 1000 || wips < 50 || wbt < 200) bad("too little was tried");
         $display("%s: %0d commands, %0d bytes, %0d written (%0d page wraps), %0d refused, busy seen %0d times, %0d errors", errs == 0 ? "PASS" : "FAIL", cmds, bytes, xw, wrap, refused, wips, errs);
         $finish;
     end

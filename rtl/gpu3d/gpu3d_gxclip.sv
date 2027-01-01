@@ -364,7 +364,22 @@ module gpu3d_gxclip1 #(
     parameter bit CWN = 1'b0,
     // CWR (#4444 the finish unit's dvb -> pw_d -0.829, -> dv_v 0.130, pw_w 0.107 to spare): CWN's division end in one cell of its own, off the wires
     // of dt and ds to the divider; the same clocks
-    parameter bit CWR = 1'b0
+    parameter bit CWR = 1'b0,
+    // CLTU: a new vertex's texture coordinates are rounded up, as the DS's (ds-rules R400), not toward the outside vertex. A product with in > out is
+    // at most 2^-15 over the exact one (G is), so its fraction counts from bit 16 of the 31 on; the same clocks
+    parameter bit CLTU = 1'b0,
+    // CLRF: red goes in as (c << 12) | 0FFh, in place of c << 12, from both ends and at every plane: the DS counts it in sixteenths and rounds up
+    // (ds-rules R215)
+    parameter bit CLRF = 1'b0,
+    // LFR (needs CLRF): a toon or highlight polygon's red keeps the four bits below its five, the light's, through every plane
+    parameter bit LFR = 1'b0,
+    // CLXY: a new vertex's position as the DS rounds it (docs/results/geo-clip-rounding-20261230), not toward the outside vertex: W to the nearest
+    // and Z with it (so that |Z| stays within W, Z = W at the far plane too: a step more is a depth from the front), Y down, X up at the near and far plane; at the top and bottom one X goes up where it falls and to the nearest where it rises. The fraction
+    // is at most 2^-31 over the exact one, so up and down count from bit 16 of the 31 on (as CLTU); the same clocks
+    parameter bit CLXY = 1'b0,
+    // BOXT: a BOX_TEST's face leaves the DS's cycles in LN, not its length (ds-rules R208; the rule as NDS_MiSTer 1604cd0651, gpu3d_gxclip.sv, has
+    // it): 22, 3 for each corner that comes to an axis, 10 for each new one, 9 for each left; cut by the far plane without the attribute 15
+    parameter bit BOXT = 1'b0
 ) (
     input  logic         clk, rst,
     input  logic         we,
@@ -394,10 +409,10 @@ module gpu3d_gxclip1 #(
     typedef enum logic [2:0] {IDLE, PLANE, WALK, PRIME, BUILD, DRAIN, TAIL, DONE} st_t;
     st_t         st;
     logic [5:0]  ocm;
-    logic        fara;
+    logic        fara, toon;
     always_ff @(posedge clk) if (we) begin
         if (wa == A_OCM) ocm <= wd[5:0];
-        if (wa == A_CATTR) fara <= wd[12];
+        if (wa == A_CATTR) begin fara <= wd[12]; toon <= LFR && wd[5:4] == 2'd2; end
     end
     // ---- the halves to go, in order: z+, z-, y+, y-, x+, x-
     logic [5:0]  hl;
@@ -495,8 +510,18 @@ module gpu3d_gxclip1 #(
     wire         rlo  = red && CLIPRED;
 `endif
     // (in WALK the memory's words are Position[3] and Position[comp]: i2k is Position[3]'s, no fill)
-    wire  [31:0] vi   = {qa[31:24] & {8{!wa24}}, qa[23:12], qa[11:0] & {12{!rlo}} | {12{fli}}};
-    wire  [31:0] vo   = {qb[31:24] & {8{!wb24}}, qb[23:12], qb[11:0] & {12{!rlo}} | {12{flo}}};
+`ifdef GXCLIP1_RF_MUT
+    wire  [11:0] rfl  = {4'd0, {8{rlo && CLRF && !ii[3]}}};            // (mutant: not from a vertex this clip made)
+`else
+    wire  [11:0] rfl  = {4'd0, {8{rlo && CLRF}}};
+`endif
+`ifdef GXCLIP1_LFR_MUT
+    wire  [11:0] rkp  = {12{!rlo}};                                    // (mutant: the light's bits lost at a plane)
+`else
+    wire  [11:0] rkp  = {{4{!rlo || toon}}, {8{!rlo}}};
+`endif
+    wire  [31:0] vi   = {qa[31:24] & {8{!wa24}}, qa[23:12], qa[11:0] & rkp | {12{fli}} | rfl};
+    wire  [31:0] vo   = {qb[31:24] & {8{!wb24}}, qb[23:12], qb[11:0] & rkp | {12{flo}} | rfl};
     // ---- the adder: w - s comp; 0 + a word's base; 0 - e(out)
     wire         ub   = w2v || i2v, us = w2v && psg;
     wire  [32:0] ua   = {vi[31], vi} & {33{w2v}};
@@ -533,10 +558,38 @@ module gpu3d_gxclip1 #(
     wire         i6c  = mq[35:32] == 4'(G_P) + {2'd0, pcomp};
     wire  [31:0] ra_  = i6c ? cwd ^ {32{!psg}} : mq[31:0];
     wire  [31:0] rb_  = i6c ? 32'd0 : acc[62:31];
-    wire         rc_  = i6c ? !psg : acc[63] && acc[30:0] != 31'd0;
+    wire         ftex = CLTU && mq[35];                                // (a texture coordinate: G_T, G_T + 1)
+    // CLXY: a position's round up from acc's whole part (toward minus infinity)
+    wire         fx   = mq[35:32] == 4'(G_P), fy = mq[35:32] == 4'(G_P + 1), fz = mq[35:32] == 4'(G_P + 2), fw = mq[35:32] == 4'(G_P + 3);
+    wire         fpos = fx || fy || fz || fw;
+`ifdef GXCLIP1_XYW_MUT
+    wire         rpos = fz || fw ? acc[30] : fy ? acc[63] && &acc[30:16] : acc[63] ? acc[30:0] != 31'd0 : acc[30:16] != 15'd0;    // (mutant: X up at every plane)
+`elsif GXCLIP1_XYZ_MUT
+    wire         rpos = fw ? acc[30] : fz ? acc[63] && acc[30:0] != 31'd0 : fy ? acc[63] && &acc[30:16] : acc[63] ? acc[30:0] != 31'd0 : pcomp == 2'd2 ? acc[30:16] != 15'd0 : acc[30];    // (mutant: Z toward the outside vertex)
+`else
+    wire         rpos = fz || fw ? acc[30] : fy ? acc[63] && &acc[30:16] : acc[63] ? acc[30:0] != 31'd0 : pcomp == 2'd2 ? acc[30:16] != 15'd0 : acc[30];
+`endif
+`ifdef GXCLIP1_TUX_MUT
+    wire         rc_  = i6c ? !psg : (acc[63] || ftex) && acc[30:0] != 31'd0;                   // (mutant: a whole number goes up as well)
+`elsif GXCLIP1_TUP_MUT
+    wire         rc_  = i6c ? !psg : acc[63] ? acc[30:0] != 31'd0 : CLTU && acc[30:16] != 15'd0; // (mutant: every word up)
+`else
+    wire         rc_  = i6c ? !psg : CLXY && fpos ? rpos : acc[63] ? acc[30:0] != 31'd0 : ftex && acc[30:16] != 15'd0;
+`endif
     wire         idle_j = !rv && !ion;                                 // no job still reads (PLANE, DONE: none begins)
     logic        fh;                        // the far plane ended the clip
     logic        tk;
+    // BOXT: the face's cycles; the axes its corners were counted for (3 each), then the 9 of each one left as three more
+    logic        bx;
+    logic [8:0]  bc;
+    logic [2:0]  ba;
+    wire  [2:0]  bn   = st == DRAIN ? 3'd6 : comp == 2'd2 ? 3'd1 : comp == 2'd1 ? 3'd2 : 3'd3;
+    wire         bgo  = BOXT && bx && ba != bn && (st == PLANE || st == DRAIN && hl == 6'd0) && n != 4'd0;
+`ifdef GXCLIP1_BOXT_MUT
+    wire  [8:0]  bk   = st == BUILD ? 9'd10 : {5'd0, n} << 1;          // (mutant: 2 for each corner)
+`else
+    wire  [8:0]  bk   = st == BUILD ? 9'd10 : {4'd0, n, 1'b0} + {5'd0, n};
+`endif
     assign none = n == 4'd0 || fh;
     assign fin  = st == DONE && idle_j && !(i1v || i2v || i3v || i4v || i5v || i6v || cw);
 `ifdef GXCLIP1_CWR_MUT
@@ -581,7 +634,7 @@ module gpu3d_gxclip1 #(
             cwd <= ra_ + rb_ + 32'(rc_);
         end else if (st == TAIL) begin
             cwa <= tk ? A_POOL : A_LN;
-            cwd <= tk ? {21'd0, 2'b01, gn, 4'd0} : {28'd0, n};
+            cwd <= tk ? {21'd0, 2'b01, gn, 4'd0} : BOXT && bx ? {23'd0, bc} : {28'd0, n};
         end else begin
             cwa <= A_LA + {7'd0, m};
             cwd <= {21'd0, 2'b01, keep ? gc[4:0] : gn, 4'd0};
@@ -605,14 +658,17 @@ module gpu3d_gxclip1 #(
             if (ik == 4'd8) begin ion <= 1'b0; ik <= 4'd0; end
         end
         // the list
+        if (bgo) ba <= ba + 3'd1;
+        if (bgo || BOXT && st == BUILD && act && mk) bc <= bc + bk;
         case (st)
             IDLE: if (run && can) begin
+                bx <= BOXT && box; bc <= 9'd22; ba <= 3'd0;
                 st <= PLANE; ld <= 3'd1; cs2 <= l_cs[1] && !box; n <= l_ln; bank <= 1'b0;
                 hl <= {ocm[3], ocm[0], ocm[4], ocm[1], ocm[5], ocm[2]};
                 pool <= box ? 5'd16 : 5'd8; pfull <= 1'b0; pcomp <= 2'd3; ovf <= 1'b0; fh <= 1'b0;
                 lw <= 1'b1; lwb <= 1'b0; lwi <= 4'd0; lwd <= l_la[4:0];
             end
-            PLANE: if (idle_j) begin                                   // (the last job's words are read; its position is written
+            PLANE: if (idle_j && !bgo) begin                                   // (the last job's words are read; its position is written
                 st <= WALK; ix <= nm1; pcomp <= comp; psg <= sg;       //  before the walk reads it: slots 0-3 come first)
 `ifdef GXCLIP1_BASE_MUT
                 jbase <= pool;                                         // (mutant: a half's own new vertices filled in the other half)
@@ -625,7 +681,7 @@ module gpu3d_gxclip1 #(
                 pk <= pk + 2'd1;
                 if (pk == 2'd2) begin st <= BUILD; sub <= 1'b0; m <= cs; end
             end
-            BUILD: if (far) begin n <= cs; fh <= 1'b1; hl <= 6'd0; st <= TAIL; tk <= 1'b0; end
+            BUILD: if (far) begin bc <= &om[3:0] ? 9'd34 : 9'd15; n <= cs; fh <= 1'b1; hl <= 6'd0; st <= TAIL; tk <= 1'b0; end
             else if (act) begin
                 if (keep || mk) begin
                     lw <= 1'b1; lwb <= !bank; lwi <= m; lwd <= keep ? gc[4:0] : gn; m <= m + 4'd1;
@@ -640,7 +696,8 @@ module gpu3d_gxclip1 #(
                     n <= m + 4'(keep || mk); hl <= hl & ~hl_oh; bank <= !bank;
                 end
             end
-            DRAIN: if (hl == 6'd0 || n == cs) begin st <= TAIL; tk <= 1'b0; end else st <= PLANE;
+            DRAIN: if (bgo) st <= DRAIN;
+            else if (hl == 6'd0 || n == cs) begin st <= TAIL; tk <= 1'b0; end else st <= PLANE;
             TAIL: if (!i6v) begin tk <= 1'b1; if (tk) st <= DONE; end
             DONE: if (fin && run) st <= IDLE;
             default: st <= IDLE;
@@ -657,6 +714,7 @@ module gpu3d_gxclip1 #(
     end
 `ifndef SYNTHESIS
     // synthesis translate_off
+    initial if (CLTU && G_T != 8) $error("gpu3d_gxclip1 CLTU: a texture coordinate is a word with bit 3");
     logic [4:0] c_in [1:6];
     always_ff @(posedge clk) begin
         c_in[1] <= in_; for (int k = 2; k <= 6; k++) c_in[k] <= c_in[k - 1];

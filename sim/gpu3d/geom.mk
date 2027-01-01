@@ -6,7 +6,7 @@
 GEOM_BUILD ?= build/geom
 GEOM_G     ?=                        # extra -G parameters (e.g. -GDIV_R4=1; use with GEOM_BUILD=...)
 GEOM_RTL   := rtl/gpu3d/gpu3d_gxu_pkg.sv rtl/gpu3d/gpu3d_ram.sv rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv \
-              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mfn.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
+              rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mfn.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxrom_up3mz2.sv rtl/gpu3d/gpu3d_gxrom_up3mz3.sv rtl/gpu3d/gpu3d_gxrom_up3mz4.sv rtl/gpu3d/gpu3d_gxrom_up3mz5.sv rtl/gpu3d/gpu3d_gxrom_up3mz6.sv rtl/gpu3d/gpu3d_gxrom_up3mz7.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxlight.sv rtl/gpu3d/gpu3d_gxvfin.sv rtl/gpu3d/gpu3d_gxfin.sv rtl/gpu3d/gpu3d_gxdiv.sv rtl/gpu3d/gpu3d_gxfront.sv rtl/gpu3d/gpu3d_gxeng.sv \
               rtl/gpu3d/gpu3d_gxsort.sv rtl/gpu3d/gpu3d_geom.sv
 # GEOM_DSCLIP 1: gpu3d_gxeng's clipper rules are the DS's (DS_STRIPCLIP, DS_FARREJ, DS_CLIPRED 1, the default again
 # since geo9; 0 from the plan-next section 18 relax to geo8), against the census build; 0: melonDS's clipping (-G...=0)
@@ -30,7 +30,7 @@ GEOM_TRACE ?= build/census/kh358/gx.bin
 
 .PHONY: geom-ucode test-geom geom-trace
 
-rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
+rtl/gpu3d/gpu3d_gxrom.sv rtl/gpu3d/gpu3d_gxrom_us.sv rtl/gpu3d/gpu3d_gxrom_ul.sv rtl/gpu3d/gpu3d_gxrom_uv.sv rtl/gpu3d/gpu3d_gxrom_uw.sv rtl/gpu3d/gpu3d_gxrom_uf.sv rtl/gpu3d/gpu3d_gxrom_up1.sv rtl/gpu3d/gpu3d_gxrom_up2.sv rtl/gpu3d/gpu3d_gxrom_up3.sv rtl/gpu3d/gpu3d_gxrom_up3m.sv rtl/gpu3d/gpu3d_gxrom_up3mc.sv rtl/gpu3d/gpu3d_gxrom_up3mf.sv rtl/gpu3d/gpu3d_gxrom_up3mv.sv rtl/gpu3d/gpu3d_gxrom_up3ml.sv rtl/gpu3d/gpu3d_gxrom_up3mu.sv rtl/gpu3d/gpu3d_gxrom_up3mt.sv rtl/gpu3d/gpu3d_gxrom_up3mtn.sv rtl/gpu3d/gpu3d_gxrom_up3mx.sv rtl/gpu3d/gpu3d_gxrom_up3my.sv rtl/gpu3d/gpu3d_gxrom_up3mz.sv rtl/gpu3d/gpu3d_gxrom_up3mz2.sv rtl/gpu3d/gpu3d_gxrom_up3mz3.sv rtl/gpu3d/gpu3d_gxrom_up3mz4.sv rtl/gpu3d/gpu3d_gxrom_up3mz5.sv rtl/gpu3d/gpu3d_gxrom_up3mz6.sv rtl/gpu3d/gpu3d_gxrom_up3mz7.sv rtl/gpu3d/gpu3d_gxclip.sv rtl/gpu3d/gpu3d_gxcull.sv rtl/gpu3d/gpu3d_gxu_pkg.sv: tools/gxasm/ucode.py tools/gxasm/asm.py tools/gxasm/isa.py
 	$(PYTHON) tools/gxasm/ucode.py
 
 # register-file addresses for the test bench (written with the control store)
@@ -42,6 +42,12 @@ geom-ucode: rtl/gpu3d/gpu3d_gxrom.sv
 $(GEOM_MELON)/build/melonDS/src/libcore.a:
 	@echo "missing $@: run tools/melonds-census/build.sh" >&2; exit 1
 
+# the save states' program's own text, for tb_geom --ssload
+SS9 ?= sw/savestate/ss9.c
+$(GEOM_BUILD)/ss9_gx.h: $(SS9) sim/gpu3d/geom.mk
+	@mkdir -p $(GEOM_BUILD)
+	sed -n '/^\/\/ ---- the geometry engine/,/^\/\/ the last step\./p' $< | sed 's/, target("thumb")//' >$@
+$(GEOM_TB): $(GEOM_BUILD)/ss9_gx.h
 $(GEOM_TB): $(GEOM_RTL) $(GEOM_BUILD)/ucode.h sim/gpu3d/tb_geom.cpp tools/melonds-census/platform.cpp sim/gpu3d/geom.mk $(GEOM_MELON)/build/melonDS/src/libcore.a
 	@mkdir -p $(GEOM_BUILD)/$(GEOM_OBJ)
 	$(VERILATOR) --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \

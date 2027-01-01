@@ -29,11 +29,36 @@ package gpu3d_pkg;
         logic               toon, talt;
         logic [8:0]         tbase;
         logic [9:0]         tad;
+        logic [5:0]         own;          // RULES 4: {RULES 256: its first line, the polygon's last line, the left edge's {X-major, leaning left}, the right edge's}
+        logic [1:0]         trnd;         // RULES 16: s and t round
+        logic [1:0]         thin;         // RULES 524288: {right, left} edge left out by the fill rules: only its pixels of alpha below 31
         logic               lp;           // its line's parity (gpu3d_raster LOV)
         // CVM (gpu3d_front): the four coverage fields above are 0 and the span's coverage start and step per side
         // are in gpu3d_front's u_cv MLAB at {ci, side}, read at P22 (cv_ra / cv_q)
         logic [3:0]         ci;       // (three bits without gpu3d_raster's EQT)
     } span_t;
+
+    // gpu3d_raster RULES 16: linear texture coordinates a to b over n pixels or lines round only where the ends are about 8 units (half a
+    // texel) a pixel or more apart (NDS_MiSTer, Jamie Blanks and contributors, GPL-3.0, rtl/video3d/gpu3d_pkg.sv)
+    function automatic logic tex_round(input logic [16:0] a, b, input logic [9:0] n);
+        logic [11:0] d;
+        d = a[16:5] - b[16:5];
+`ifdef G3D_TRND_MUT
+        tex_round = d[10:0] >= 11'(n >> 2);                              // (mutant: no sign)
+`else
+        tex_round = (d[10:0] ^ {11{d[11]}}) >= 11'(n >> 2);
+`endif
+    endfunction
+
+    // RULES 256 in its place: a linear coordinate from a to b goes up to a whole texel (1/16) from just below it only where it rises from one. Along
+    // an edge an even a is enough (m = 1; along a span m = 15)
+    function automatic logic tex_up(input logic [16:0] a, b, input logic [3:0] m);
+`ifdef G3D_TXU_MUT
+        tex_up = $signed(b) > $signed(a);                                // (mutant: from anywhere)
+`else
+        tex_up = $signed(b) > $signed(a) && (a[3:0] & m) == 4'd0;
+`endif
+    endfunction
 
     // A fog density of 127 counts as 128. The density is T0 + floor((T1 - T0) * f / 2^17), T0 and T1 table entries
     // (0-127), f the fraction (17 bits, so below 1), or T0 itself off the table (spec). It lies between T0 and T1, and

@@ -133,17 +133,18 @@ endmodule
 // Run-time rows (sound.sv u_run): row {0, e} holds entry e's run-time words, row {1, e} its ADPCM loop state
 // in w7's bit positions. Whole rows are written (the loop row's other bits are never read), so no byte lanes.
 module sound_run_ram #(
-    parameter int DW = 136
+    parameter int DW = 136,
+    parameter int AW = 6
 ) (
     input  logic          clk,
     input  logic          ce,
     input  logic          we,
-    input  logic [5:0]    wa,
+    input  logic [AW-1:0] wa,
     input  logic [DW-1:0] wd,
-    input  logic [5:0]    ra,
+    input  logic [AW-1:0] ra,
     output logic [DW-1:0] q
 );
-    (* ramstyle = "M10K" *) logic [DW-1:0] mem [0:63] /*verilator public_flat_rw*/;
+    (* ramstyle = "M10K" *) logic [DW-1:0] mem [0:(1 << AW)-1] /*verilator public_flat_rw*/;
     always_ff @(posedge clk) if (ce) begin
         if (we) mem[wa] <= wd;
         q <= mem[ra];

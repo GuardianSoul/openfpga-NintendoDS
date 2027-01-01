@@ -66,7 +66,9 @@ From [GuardianSoul/openfpga-PlayStation](https://github.com/GuardianSoul/openfpg
 by the same author, MIT:
 
 - `rtl/mem/psx_sdram_ctrl.sv`: the SDRAM controller.
-- `rtl/pocket/psx_pocket_pad_combo.sv`: the SELECT button combos, unmodified.
+- `rtl/pocket/psx_pocket_pad_combo.sv`: the SELECT button combos, changed
+  here so that a button already held when SELECT is pressed stays with the game
+  (ollisulopuisto, pull request 25).
 - `rtl/pocket/nds_save_read.sv`: the save write-back, adapted from that
   core's `psx_memcard_os_read.sv`.
 
@@ -87,13 +89,47 @@ by the same author, MIT:
 ### NDS Plus
 
 - **Code:** parts of `rtl/pocket/core_top_ds.sv`, `nds_apf_host.sv` and
-  their neighbors: the screen gap (NDS Plus 57ccbb015), writing the save to
+  their neighbours: the screen gap (NDS Plus 57ccbb015), writing the save to
   the SD card during play (2f3caf89d) and the SRAM timing within the chip's
   rating (d72b2cb90), adapted to this core.
 - **Origin:** [NDS Plus](https://github.com/florianalber/nds-plus), a fork of
   this core.
 - **Copyright:** 2026 florianalber.
 - **License:** GPL-3.0.
+
+### NDS_MiSTer
+
+- **Origin:** [NDS_MiSTer](https://github.com/MiSTer-devel/NDS_MiSTer), the
+  version of this core for MiSTer.
+- **Authors:** [Kitrinx](https://github.com/Kitrinx), SplashDev88 and contributors.
+- **License:** GPL-3.0.
+- **What was taken over:** rules of how the DS behaves, written again for this
+  core's blocks. The comments at each place name the source.
+  - 3D drawing: which polygon owns an edge, edge coverage, texture rounding and
+    the steps of W and depth (`rtl/gpu3d/gpu3d_raster.sv`, `gpu3d_edge.sv`,
+    `gpu3d_front.sv`, `gpu3d_gxfin.sv`, `gpu3d_pkg.sv`).
+  - Geometry: the rounding of a clipped vertex and the time of `BOX_TEST`
+    (`rtl/gpu3d/gpu3d_gxclip.sv`, `tools/gxasm/narrow.py`).
+  - Processors: the pace of ARM7 code in main memory (`rtl/arm/arm7_ds.sv`) and
+    holding a store to a register (`rtl/arm/arm9_mem.sv`).
+  - Memory and DMA: addresses where nothing is (`rtl/ds/nds_arm7_port.sv`,
+    `rtl/ds/nds_fabric.sv`), the order and pace of DMA (`rtl/sys/sys_dma.sv`)
+    and reads of an empty IPC FIFO (`rtl/sys/sys_ipc.sv`).
+  - Sound: short loops, the last sample and the hold bit (`rtl/sound/sound.sv`).
+- SplashDev88 found two faults of the 2D graphics cache
+  (`rtl/gpu2d/gpu2d_cache.sv`). The fix here was written for this core.
+
+### ollisulopuisto
+
+- **Code:** parts of `rtl/pocket/psx_pocket_pad_combo.sv` and
+  `rtl/pocket/nds_video.sv` (pull requests 25 and 26 to this core).
+
+### melonDS's list of save types
+
+- **File:** `sw/boot/savelist.s`, part of the boot file, generated from
+  `ROMList.cpp` of [melonDS](https://github.com/melonDS-emu/melonDS).
+- **Copyright:** 2016-2026 melonDS team.
+- **License:** GPL-3.0-or-later.
 
 ### This project's own files
 
@@ -107,13 +143,14 @@ header says MIT (most of `rtl/pocket`, `rtl/mem` and `rtl/probe`) are MIT.
 `sw/boot/key1.s` was written from GBATEK's description. It reads the KEY1
 table from the user's own ARM7 BIOS at run time; no BIOS data is included.
 
-## Behavior reference
+## Behaviour reference
 
 The core was designed to behave as the DS does, and was checked against
 [melonDS](https://github.com/melonDS-emu/melonDS) (copyright the melonDS
 team, GPL-3.0-or-later). Many blocks were written to match melonDS's
-behavior closely. No melonDS source is compiled into the bitstream, but
-because of that closeness the core is GPL-3.0-or-later, the same license.
+behaviour closely. No melonDS source is compiled into the bitstream. The boot
+file holds its list of save types (above). Because of both, the core is
+GPL-3.0-or-later, the same license.
 
 ## Development tools (not in the bitstream)
 
@@ -128,16 +165,16 @@ because of that closeness the core is GPL-3.0-or-later, the same license.
 
 Used to design and check the core. None of their code is in it.
 
-| Project | Authors | License | Used for |
+| Project | Authors | Licence | Used for |
 |---|---|---|---|
-| A real Nintendo DS and DS Lite | — | — | The ground truth: the [test programs](https://github.com/GuardianSoul/nds-hardware-tests) measured timing and behavior on real hardware, run from a SuperCard DSTWO |
+| A real Nintendo DS and DS Lite | — | — | The ground truth: the [test programs](https://github.com/GuardianSoul/nds-hardware-tests) measured timing and behaviour on real hardware, run from a SuperCard DSTWO |
 | [GBATEK](https://problemkaputt.de/gbatek.htm) | Martin Korth | Documentation | DS hardware reference, including KEY1 |
 | [GBA_MiSTer](https://github.com/MiSTer-devel/GBA_MiSTer) | Robert Peip (FPGAzumSpass) and contributors | GPL-2.0 | Its ARM7, 2D, DMA, timer and sound blocks were synthesized for the Pocket's chip to estimate what the DS's blocks of the same kind would cost: the first area budget |
 | [Nitro_DarkSide](https://github.com/MiSTfits-devel/Nitro_DarkSide) | MiSTfits-devel contributors | GPL-3.0 | A MiSTer DS core without 3D. Its published fits (about 41,500 ALMs) showed how much denser a Pocket DS had to be, and shaped the sound engine and memory layout. The OBJ line-buffer idea came from the MiSTer cores |
-| [NDS4MiSTer](https://github.com/SplashDev88/NDS4MiSTer) | SplashDev88 | GPL-3.0 | Nitro_DarkSide with 2D and 3D in software on the MiSTer's ARM processor, which the Pocket lacks; reference only |
-| [openFPGA-GBA](https://github.com/spiritualized1997/openFPGA-GBA) | spiritualized1997 | No license file | README only: which Pocket features a handheld core supports |
+| [NDS4MiSTer](https://github.com/SplashDev88/NDS4MiSTer) | SplashDev88 | GPL-3.0 | Nitro_DarkSide with 2D and 3D in software on the MiSTer's ARM processor, which the Pocket lacks. Its version 2.0.1 showed one of the two 2D cache faults named under NDS_MiSTer |
+| [openFPGA-GBA](https://github.com/spiritualized1997/openFPGA-GBA) | spiritualized1997 | No licence file | README only: which Pocket features a handheld core supports |
 | [gba-core](https://github.com/kewalker/gba-core) | kewalker | GPL-3.0 | The timing it uses to read real GBA cartridges on the Pocket, compared with for `nds_gba_cart.sv` |
-| [pokeplatinum](https://github.com/pret/pokeplatinum), [pokeheartgold](https://github.com/pret/pokeheartgold) | pret | No license file | Which hardware features those games use |
+| [pokeplatinum](https://github.com/pret/pokeplatinum), [pokeheartgold](https://github.com/pret/pokeheartgold) | pret | No licence file | Which hardware features those games use |
 
 ## Not included
 

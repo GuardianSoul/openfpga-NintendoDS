@@ -33,6 +33,11 @@ module nds_fabric #(
     // ARM9 DMA is. Without this a long ARM9 DMA held the ARM7 off its registers
     // and main RAM for up to 300K clocks (gsdd-title). ARM7 DMA still goes
     // first, as it owns the ARM7's bus
+    parameter integer A7_BH = 0,    // (with A7_CL) 1: the ARM9 is not granted between the words of an ARM7 block store, at most 5 clocks after each: its access
+                                    // sent the words gathered so far off by themselves (STM4 main beside an ARM9 that reads a timer: 21.2 cycles on the Pocket, the DS 15)
+    parameter integer A7_CL = 0,    // (with MR_BLOCK, A9_CWF, BLK_ST, A9_WG; docs/results/arm7-main-20261229) an ARM7 read with a7_line is a block read as the ARM9's,
+                                    // from a7_addr's word on: main RAM wraps in the 32 bytes, everything else ends with them; a word with each a7_rvalid, a7_ack with
+                                    // the last. A store with a7_line is a block transfer's and gathers as the ARM9's (A9_WG bit 0), its VRAM access goes out in S_GO as theirs (DMA_VRP)
     parameter integer A7_IO = 0,
     // 1: a DMA unit (dm_unit) reads main RAM and writes dm_dst in one grant,
     // one ack (docs/phase2-integration.md "DMA_UNIT")
@@ -45,12 +50,14 @@ module nds_fabric #(
     // (0: no floor). In eighths of a clk_sys: the GX FIFO 80 (5.00 system
     // cycles a word, hwref run 35), other I/O and the GX command ports 34
     // (2.07-2.08, run 35), VRAM 51 (3.15, run 4), palette and OAM 52 (3.2,
-    // run 4). Any nonzero value turns the table on
+    // run 4). Any nonzero value turns the table on; bit 1: VRAM -> VRAM 32-bit 4.00 between two banks (vv_two)
     parameter integer DMA_B8 = 0,       // 1 (with DMA_RA, MR_BLOCK): DMA lines of 32 bytes read as one PSRAM burst (~38 clk, not 2 x ~33)
     // DMA_B16 (with DMA_RA and DMA_B8; the main-RAM port's mr_n16): four DMA lines of 32 bytes, slot 2 + address bits 6:5,
     // and a read-ahead of two lines on one request when the run needs both. The next pair is asked for as soon as the last
     // read-ahead ends and the DMA has left the pair it replaces (the unit's line is its pair's first)
     parameter integer DMA_B16 = 0,
+    // DMA_PACE bit 4 (and A9_RDP bit 27 for the ARM9, by sn_h): a sound fetch holds main RAM for the DS's time (R417, dsunits cpu_snd*): 23
+    // system cycles for 16 bytes against a line fill or a DMA to VRAM, 17 against a DMA from main RAM to main RAM. The paces stand still for it
     parameter integer DMA_PACE = 0,
     // DMA_PCR: a unit that starts late (its line had to be read) gives up to this many clocks of its lateness to the units
     // after it, so a run's average is the DS's. 0: the floor counts from the late start, and each line's wait stays in the total
@@ -58,6 +65,9 @@ module nds_fabric #(
     // the GX FIFO route's floor in eighths of a clk_sys. The DS's cost is per FIFO entry (run 37, ds-rules
     // row 52): 2.08 system cycles a word with 0-1 entries, 5.00 with 4 packed; 80 (10 clk) is the 4-entry
     // case; 34 (4.25 clk, as the I/O route) the 0-1-entry case, 98% of MKDS's GX DMA words (2% have 2)
+    // DMA_RUN (with DMA_PACE bit 3; sys_dma RUN): a unit out of main RAM whose source counts down takes the time of a fixed one, and a unit into main RAM
+    // whose target counts down or stands still 10.00 system cycles from VRAM, palette or OAM, 9.00 from elsewhere, 8.00 a halfword (dstrip2, 2026-12-31)
+    parameter bit DMA_RUN = 0,
     parameter integer DMA_PACE_GX = 80,
     // 1 (with DMA_FAST): a unit's word to the GX FIFO or a command port
     // (0x04000400-0x040005FF) is posted straight to the geometry engine
@@ -79,6 +89,7 @@ module nds_fabric #(
     // BLK_ST: an ARM9 block read (a9_n8) outside main RAM without a request a word. Bit 0, palette and OAM: the next word's
     // address goes out as this one is taken, 2 clocks a word instead of 3 (LDM8 from OAM 14.2 system cycles, the DS's 11.1).
     // Bit 1, VRAM: one request (vr_n8, nds_vram VR_CBLK), a word with each vr_rv (LDM8 31.8, the DS's 19.1)
+    // Bit 3: e9_go below. Bit 4: an ARM9 single read of main RAM is answered with its word, not with its line's last one (ea below)
     parameter integer BLK_ST = 0,
     parameter integer DMA_WG = 0,
     // A9_WG (with DMA_PW and the port's block writes): the same buffer takes the ARM9's word stores into main RAM: its write
@@ -126,6 +137,7 @@ module nds_fabric #(
     // port to the queue with copies waiting: that access's end counted as the queue's (the copy never written), and a write
     // of a low half went on with the copy's high half beside it (sim/ds/ss_frown)
     parameter integer SS_FRO = 0,
+    parameter integer SWPL = 1,         // a CPU's SWP on main RAM keeps the other CPU out between its load and its store (below)
     // RDZ (nds_io RDZ): io_rdata and io_rdlo are 0 but in io_ack's clock, so they need no gate here; the 3D engine's word (gxp_rdata) comes
     // with gx_on, a WiFi read's halves that are nds_vram's word with wf_vr, both in io_ack's clock. The read word is then an OR of
     // six cells a bit, seven in the lower half, each of up to six signals: that grouping is fixed (keep), as Quartus by itself takes
@@ -150,13 +162,21 @@ module nds_fabric #(
     // from LCDC VRAM to main RAM (0x0686xxxx -> 0x0218xxxx) kept one sound read waiting > 65K clk, 30+ steps of
     // 2,048, so steps went late and the output buzzed (CAP50). Sound asks one word at a time, a few hundred
     // thousand words a second at most, so the others lose little. 0: DMA first (as before)
-    parameter integer SN_FIRST = 1,
+    // Bit 1: the side path below serves the sound engine's words outside main RAM too (SD_FR). Without it a sound in the ARM7's WRAM or
+    // the shared WRAM stops both CPUs as soon as one of them touches a sound register while the engine waits for its word: the register
+    // waits for the engine, the engine for the machine (wramarb.nds on NDSPlay108, sw/tests/a7wsnd)
+    parameter integer SN_FIRST = 3,
     // DMA_PMM (clk_sys, 0 off, <= 63): a DMA's main->main read is granted no sooner than DMA_PMM clocks after the
     // last one (the DS's 18 system cycles a word, unitmem DMAMM: 36; the core took 7.62). Only that read waits;
     // its write and the other masters are not held, and the DMA's own CPU stays out as in DMA_PACE's gap
     parameter integer DMA_PMM = 0,
     // DMA_PMM16: the same floor for a 16-bit unit (the DS's 16 system cycles a halfword, R132: 32 with DMA_PMM 36)
     parameter integer DMA_PMM16 = DMA_PMM * 8 / 9,
+    // DMA_A7, the ARM7's own DMA (dstrip `rate`, R432). Its request stays up from unit to unit and goes before the ARM9's, so the ARM9 got
+    // nothing, not even an I/O register, until the run ended (1,306 system cycles for 256 words, 3,019 into WRAM; none on the DS).
+    // Bit 0: after each unit's write an ARM9 request that waits goes first, once. Bit 1: main RAM to main RAM at DMA_PMM's pace, the
+    // DS's 18 system cycles a word, as the ARM9's DMA; not while a DMA of the ARM9 waits for the engine (dm_b9)
+    parameter integer DMA_A7 = 0,
     // DMA_RAW (with DMA_RA): the read-ahead also starts in the clock after a DMA unit's write to a target other than
     // main RAM (palette, OAM, I/O, the GX port: they end in S_DONE without S_WAIT, where it started before), so the next
     // source line comes while units hit the current one (16-bit main->palette: 6.4 -> ~4 clk a unit; the DS 4.2)
@@ -177,6 +197,11 @@ module nds_fabric #(
     // reads 0 and its writes do nothing (melonDS). Without gb_on the slot reads all ones, as with 0 (ds-rules R127)
     // 1: the ARM7's 0x00018000-0x0001BFFF is the SRAM's 0x28000 (the cheats' program and codes, sw/cheats)
     parameter integer CHEATS = 0,
+    // where a CPU has nothing, no mirror of its BIOS or the boot ROM: the read's word is 0, a store is lost. Bit 0: the ARM9's 0x80000000 up but for
+    // 0xFFFF0000-0xFFFFFFFF. Bit 1: the ARM7's 0x00004000-0x00FFFFFF but for 0x8000-0xFFFF (boot ROM, save states) and CHEATS' 0x18000-0x1BFFF.
+    // After NDS_MiSTer da5101d (Jamie Blanks), which takes them out of tgt; here the SRAM access runs as before and its word is dropped, so
+    // tgt's paths and the times stay
+    parameter integer NM = 0,
     parameter integer GBA_SLOT = 0,
     // 1 (with DMA_B16): the read-ahead holds the unit's own line and makes the next line and the next pair with one adder,
     // not two, and two line compares fewer (docs/results/room-cuts-20261223)
@@ -189,7 +214,11 @@ module nds_fabric #(
     // PWL: timing only (#4505: addr -> pw_a, -2.84 ns; #4518: pw_a[2], pw_a[3] -0.067). Nobody reads pw_a, pw_g, pw_be and pw_own while no word waits (pw_v 0), so they load
     // in every such clock, not on the gather's address compares; and gt is the address of whatever leaves the buffer (g_full: g_nx has
     // compared it with addr), so gn alone chooses between gt and addr. With DMA_WG: a DMA's word with gn != 0 waits (wg_wait)
-    parameter bit PWL = 0
+    parameter bit PWL = 0,
+    // RDC (needs RDZ, PWSD, BOOT_SRAM and OAM_SHARE): of three words that meet in one cell a bit, two select bits say which one it is, in place of a select for each: the
+    // read word's (main RAM's three, palette and OAM's halves, VRAM / GBA slot / 3D engine) and the posted word's. Five inputs a cell and not six, so two fit in an ALM.
+    // The same word in every load (sim/ds/dma_engine/rdc.sh, a proof; docs/results/room-rdc-20261231)
+    parameter bit RDC = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -199,9 +228,12 @@ module nds_fabric #(
     input  logic        dm_req,
     input  logic        dm_we,
     input  logic        dm_cpu,
+    input  logic        dm_b9,              // DMA_A7 bit 1: a DMA of the ARM9 runs or waits (sys_dma busy[0])
     input  logic        dm_size32,
     input  logic [31:0] dm_addr,
     input  logic [31:0] dm_src,             // sys_dma's source register: dm_addr whenever !dm_we (the hit test's address)
+    input  logic        dm_sfix,            // the run's source address is fixed (sys_dma; DMA_RUN: or counts down)
+    input  logic        dm_dfix,            // DMA_RUN: its destination does not count up
     input  logic        dm_pair,            // DMA_PAIR (sys_dma): a word that is two 16-bit units: the pace charges two
     input  logic        dm_unit,            // DMA_FAST: dm_addr (main RAM) is read and the word written to dm_dst
     input  logic [1:0]  dm_ln,              // DMA_B16: the lines the run reaches after this unit's (sys_dma m_ln)
@@ -233,6 +265,9 @@ module nds_fabric #(
     input  logic        a9_n8,
     output logic        a9_rvalid,
     output logic        a9_wnext,
+    // SWPL: a SWP's load is waiting for its word in the ARM9 / the ARM7 (levels)
+    input  logic        a9_swp,
+    input  logic        a7_swp,
     // ARM7 slow path (nds_arm7_port)
     input  logic        a7_req,
     input  logic        a7_we,
@@ -241,11 +276,14 @@ module nds_fabric #(
     input  logic [31:0] a7_wdata,
     output logic        a7_ack,
     output logic [31:0] a7_rdata,
+    input  logic        a7_line,
+    output logic        a7_rvalid,
     // sound sample fetches and capture writes (ARM7 map, words)
     input  logic        sn_req,
     input  logic        sn_we,
     input  logic [31:0] sn_addr,
     input  logic [31:0] sn_wdata,
+    output logic        sn_h,               // the clocks a fetch of 16 bytes takes on the DS, from its first word on
     output logic        sn_ack,
     output logic [31:0] sn_rdata,
     // main RAM (external): request held until ack; reads return the four
@@ -330,12 +368,15 @@ module nds_fabric #(
     output logic        oam_cre,            // OAM_SHARE: the read of word po_waddr, held until oam_cgnt
     input  logic        oam_cgnt,
     input  logic [31:0] oam_cq,
+    input  logic [63:0] oam_cw,         // RDC: OAM's whole word and which half of it oam_cq is
+    input  logic        oam_chs,
     output logic        pal_we,
     output logic        oam_we,
     output logic [8:0]  po_waddr,
     output logic [31:0] po_wdata,
     output logic [3:0]  po_be,
     // write monitor (simulation traces): one pulse per completed write
+    output logic        mon_two,            // a VRAM or I/O write ended beside a sound write: mon_* shows only the sound's
     output logic        mon_we,
     output logic [1:0]  mon_master,     // 0 DMA, 1 ARM9, 2 ARM7, 3 sound
     output logic        mon_cpu,
@@ -431,7 +472,7 @@ module nds_fabric #(
     logic [21:4]  lb_tag [NS];
     // each line's tag against the latched address: the hit and the write
     // invalidations share these compares
-    typedef enum logic [1:0] { SD_IDLE, SD_MAIN, SD_FILL, SD_ACK } sd_t;
+    typedef enum logic [2:0] { SD_IDLE, SD_MAIN, SD_FILL, SD_ACK, SD_FR } sd_t;
     sd_t         sd_st;
     // SD owns the memory port and excludes foreground MAIN lookups
     // until its response has retired.
@@ -501,10 +542,27 @@ module nds_fabric #(
     assign boot_addr  = addr[12:2];
     assign ram_wdata  = wdata;
     // SRAM: the target and address as S_GO found them (BIOS7 is read-only)
-    assign fx_req   = SS_Q != 0 ? sq_on || fr_own : st == S_FR;
+    logic sd_fr;                // the sound side path's word is on the SRAM (below)
+    // the sound engine's WRAM address as the ARM7 sees it
+    wire  [17:2] sn_xa = sn_addr[23] || wramcnt == 2'd0 ? {2'b00, sn_addr[15:2]} :
+                         {3'b010, wramcnt == 2'd1 ? 1'b0 : wramcnt == 2'd2 ? 1'b1 : sn_addr[14], sn_addr[13:2]};
+    assign fx_req   = (SS_Q != 0 ? sq_on || fr_own : st == S_FR) || sd_fr;
     wire  ch_a = CHEATS != 0 && cpu && addr[16];                       // (with tgt_q T_BOOT)
+    // NM: a register beside tgt_q, looked at in S_FR and S_RAM alone, whose targets are BIOS, boot ROM (0x00, bit 31), WRAM (0x03) and I/O (0x04)
+    logic nm_q;
+`ifdef FAB_NMC_MUT
+    wire  nm_7 = addr[23:16] != 8'd0 || addr[15:14] == 2'b01;                                              // (mutant: the cheats' program gone too)
+`else
+    wire  nm_7 = addr[23:17] != 7'd0 || (addr[16] ? CHEATS == 0 || addr[15:14] != 2'b10 : addr[15:14] == 2'b01);
+`endif
+`ifdef FAB_NM9_MUT
+    wire  nm_9 = addr[30:28] != 3'd7;                                                                      // (mutant: the top 256 MiB still mirror)
+`else
+    wire  nm_9 = addr[30:16] != 15'h7FFF;
+`endif
+    always_ff @(posedge clk) nm_q <= cpu ? (NM & 2) != 0 && addr[31:24] == 8'h00 && nm_7 : (NM & 1) != 0 && addr[31] && nm_9;
     wire  bt_w = ch_a ? ch_win : ss_win && addr[14];
-    assign fx_we    = sq_on || we && tgt_q != T_BIOS7 && tgt_q != T_BIOS9 && (tgt_q != T_BOOT || bt_w);
+    assign fx_we    = sq_on || sd_fr ? sq_on || sn_we : we && !nm_q && tgt_q != T_BIOS7 && tgt_q != T_BIOS9 && (tgt_q != T_BOOT || bt_w);
     // save states (nds_ss): a write to a register that can't be read back goes into the SRAM too, after its answer, from the
     // same held address and data (S_FR with tgt_q T_IO): 0x000-0x3FF, 0xC00-0xFFF (BOOTCTL), 0x1000-0x13FF, the ARM7's sound
     // (0x400-0x5FF); of the 3D port only DISP_1DOT_DEPTH (0x610); not while the save program runs
@@ -512,12 +570,12 @@ module nds_fabric #(
                (addr[11:10] == 2'd0 || addr[11:10] == 2'd3 || cpu && addr[11:9] == 3'd2 || !cpu && addr[11:2] == 10'h184);
     logic ka_q, qa_q;                                                  // SQ_T: ka and sq_eq's compare, registered
     wire  ss_keep = tgt_q == T_IO && we && !ss_mode && (SQ_T != 0 ? ka_q : ka);
-    assign fx_addr  = sq_on ? {4'b1000, sq_q[47:36]} : tgt_q == T_IO ? {4'b1000, cpu, addr[12:2]} :
+    assign fx_addr  = sq_on ? {4'b1000, sq_q[47:36]} : sd_fr ? sn_xa : tgt_q == T_IO ? {4'b1000, cpu, addr[12:2]} :
                       tgt_q == T_WRAM7 ? {cpu ? 2'b00 : addr[17:16], addr[15:2]} : tgt_q == T_SWRAM ? {3'b010, sw_a} :
                       tgt_q == T_BIOS9 ? {6'b011100, addr[11:2]} :
                       BOOT_SRAM != 0 && tgt_q == T_BOOT ? (ch_a ? {4'b1010, addr[13:2]} : addr[14] ? {4'b1001, addr[13:2]} : {5'b01111, addr[12:2]}) : {4'b0110, addr[13:2]};
-    assign fx_be    = sq_on ? sq_q[35:32] : be;
-    assign fx_wdata = sq_on ? sq_q[31:0] : wdata;
+    assign fx_be    = sq_on ? sq_q[35:32] : sd_fr ? 4'hF : be;
+    assign fx_wdata = sq_on ? sq_q[31:0] : sd_fr ? sn_wdata : wdata;
     // SS_Q: the last write (sq_t*, where one to the same register merges), then the queue; its head is on the SRAM while sq_on
     logic        sq_tv, sq_on;
     logic [11:0] sq_ta;
@@ -596,7 +654,7 @@ module nds_fabric #(
                 for (int b = 0; b < 4; b++) if (be[b]) sq_td[b*8 +: 8] <= wdata[b*8 +: 8];
             end else if (sq_mv) sq_tv <= 1'b0;
             if (sq_on) begin if (fx_done) begin sq_on <= 1'b0; sq_r <= sq_r + 6'd1; end end
-            else if (!sq_e && !fr_own) sq_on <= 1'b1;
+            else if (!sq_e && !fr_own && !sd_fr) sq_on <= 1'b1;
         end
     end
 
@@ -655,11 +713,34 @@ module nds_fabric #(
     // eighths carried over (52: 6, 7, 6, 7 ...)
     localparam int PGW = DMA_PCR != 0 ? 6 : 4;
     logic [PGW-1:0] pg;
-    logic [3:0] plim;
+    logic [4:0] plim;
     logic [2:0] pfr;
-    wire  pc_hold0 = DMA_PACE != 0 && pg < PGW'(plim);
+    // DMA_PACE bit 2: a unit read from the empty GBA slot (a read and a write of their own: the time counts from read to read)
+    wire  pc_gba = (DMA_PACE & 4) != 0 && !(GBA_SLOT != 0 && gb_on) && dm_src[31:26] == 6'h02 && dm_src[25:24] != 2'd3 && !dm_unit && !dm_pair;
+    wire  pc_hold0 = DMA_PACE != 0 && pg < PGW'(plim) && !(pc_gba && dm_we);
+    // snc: clocks left of the sound fetches so far, 46 each, begun with a fetch's word 0 (16 bytes in a row have one, wherever they start).
+    // 16 channels that start together fetch right after each other, faster here than on the DS: what is left adds up. It wraps at 512, and must:
+    // 16 channels above 730 kHz fetch faster than 46 clocks for good, and a counter that stood at its end would hold a DMA and its CPU for good
+    logic [8:0] snc;
+    logic       sn_hm;
+`ifdef FAB_SNH_MUT
+    wire        sn_w0 = sn_ack && !sn_we && sn_addr[31:24] == 8'h02;                                            // (mutant: every word costs a fetch)
+`else
+    wire        sn_w0 = sn_ack && !sn_we && sn_addr[31:24] == 8'h02 && sn_addr[3:2] == 2'd0;
+`endif
+    always_ff @(posedge clk) begin
+        snc   <= rst ? 9'd0 : snc + (sn_w0 ? 9'd46 : 9'd0) - 9'(snc != 9'd0);
+        sn_h  <= snc != 9'd0;
+        sn_hm <= snc[5:4] != 2'd0;                                                                              // (main RAM to main RAM: 31 of the 46)
+    end
+    wire  pg_s = (DMA_PACE & 16) != 0 && (dm_src[31:24] == 8'h02 ? (dm_dst[31:24] == 8'h02 ? sn_hm : sn_h) : dm_dst[31:24] == 8'h02 && sn_h);
     logic [5:0] mg;                 // DMA_PMM: clocks since the last main->main read was granted (saturating)
-    wire  mm_rd = !dm_cpu && !dm_we && dm_addr[31:24] == 8'h02 && dm_dst[31:24] == 8'h02;   // (ARM9 DMA: run 35)
+`ifdef FAB_P7_MUT
+    wire  mm_cpu = !dm_cpu || (DMA_A7 & 2) != 0;                                            // (mutant: an ARM9 DMA behind it waits out the floor)
+`else
+    wire  mm_cpu = !dm_cpu || (DMA_A7 & 2) != 0 && !dm_b9;                                  // (the ARM7's: dstrip)
+`endif
+    wire  mm_rd = mm_cpu && !dm_we && dm_addr[31:24] == 8'h02 && dm_dst[31:24] == 8'h02;    // (ARM9 DMA: run 35)
 `ifdef FAB_PMM16_MUT
     wire  pc_hold = pc_hold0 || (DMA_PMM != 0 && mm_rd && mg < 6'(DMA_PMM));                 // (mutant: one floor)
 `else
@@ -669,9 +750,51 @@ module nds_fabric #(
     // DMA_PACE gap (dm_req held off by the pace): the DMA's own CPU stays out
     wire pc_gap = dm_req && pc_hold;
     logic h9;                   // A9_WG bit 2 (below)
-    wire a9_g = a9_req && !(pc_gap && !dm_cpu) && !pk && !h9;
-    wire a7_g = a7_req && !(pc_gap && dm_cpu);
-    wire a7_first = A7_FIRST != 0 && a7_req && a9_req && a7_addr[31:24] == 8'h02 && a9_addr[31:24] == 8'h02;
+    // SWPL: SWP holds the bus from its load to its store (ARM's lock, which the DS's system library relies on for the locks the
+    // two CPUs share: card, shared memory). From the grant of a SWP's main-RAM load until that CPU's next store is granted the
+    // other CPU is not (at most 127 clocks, for a load that aborts: no store comes)
+    logic       lk9, lk7;
+    logic [6:0] lk_n;
+    wire a7_r = a7_req && !lk9;
+    logic h7;                   // A7_BH (below)
+    wire a9_g = a9_req && !(pc_gap && !dm_cpu) && !pk && !h9 && !lk7 && !h7;
+    wire a7_g = a7_r && !(pc_gap && dm_cpu);
+    // DMA_A7 bit 0: d7: a unit of the ARM7's DMA is over and the ARM9 has not been granted since; y9: a request it could be granted waits.
+    // y9 is a clock old: if the ARM9 is held off after all (h9, a SWP), it falls a clock later and the DMA goes on
+    logic       d7, y9;
+    generate if ((DMA_A7 & 1) != 0) begin : g_d7
+        always_ff @(posedge clk) begin
+            if (rst) d7 <= 1'b0;
+`ifdef FAB_D7_MUT
+            else if (st == S_IDLE && grant[0] && dm_cpu && dm_we) d7 <= 1'b1;                // (mutant: the ARM9 keeps the turn)
+`else
+            else if (st == S_IDLE && (grant[1] || grant[0] && dm_cpu && dm_we)) d7 <= !grant[1];
+`endif
+`ifdef FAB_Y9_MUT
+            y9 <= !rst && d7 && dm_cpu && a9_req;                                           // (mutant: the turn kept for an ARM9 that is held off)
+`else
+            y9 <= !rst && d7 && dm_cpu && a9_req && !pk && !h9 && !lk7 && !h7;
+`endif
+        end
+    end else begin : g_d70
+        assign d7 = 1'b0, y9 = 1'b0;
+    end endgenerate
+    wire dm_go = dm_req && !pc_hold && !y9;
+`ifdef FAB_D7_PROOF
+    // sim/ds/dma_engine/holds.sh, by induction: a unit of the ARM7's DMA that is due waits for the turn at most one clock in which the bus
+    // stands still (d7_n), and for one access of the ARM9's (d7_c: grants of the ARM9 since the last unit, with one due)
+    logic [1:0] d7_n, d7_c;
+    wire d7_due = dm_req && dm_cpu && !pc_hold && !ra_busy && !sd_busy && st == S_IDLE;
+    always_ff @(posedge clk) begin
+        d7_n <= rst || !(d7_due && grant == 4'd0) ? 2'd0 : d7_n + 2'd1;
+        d7_c <= rst || !(dm_req && dm_cpu && !pc_hold) || st == S_IDLE && grant[0] ? 2'd0 : d7_due && grant[1] && d7_c != 2'd3 ? d7_c + 2'd1 : d7_c;
+    end
+    always_comb begin
+        assert (d7_n < 2'd2); assert (d7_c < 2'd2);
+        assert (!d7 || d7_c == 2'd0); assert (!y9 || d7 || st != S_IDLE);       // (what the induction needs: true in every state it can reach)
+    end
+`endif
+    wire a7_first = A7_FIRST != 0 && a7_r && a9_req && a7_addr[31:24] == 8'h02 && a9_addr[31:24] == 8'h02;
     always_comb begin
         grant = 4'd0;
         if (sd_busy) ;
@@ -684,11 +807,11 @@ module nds_fabric #(
 `else
         else if (SN_FIRST != 0 && sn_req) grant[3] = 1'b1;
 `endif
-        else if (A7_IO != 0 && a7_req && !(dm_req && dm_cpu)) grant[2] = 1'b1;
+        else if (A7_IO != 0 && a7_r && !(dm_req && dm_cpu)) grant[2] = 1'b1;
         // DMA_PACE: the gap between units delays only the DMA and its own CPU
         // (which waits for the whole DMA on the DS, ds-rules); sound and the
         // other CPU are granted in it (#867's freezes: sound waits of 7K clk)
-        else if (dm_req && !pc_hold) grant[0] = 1'b1;
+        else if (dm_go) grant[0] = 1'b1;
         // on the DS the ARM7 has main RAM first: its back-to-back loads keep the
         // ARM9's line fills out for as long as they last (run 30: 2,887 against
         // 44.9 cycles a fill), and the ARM7 hardly slows (1 %)
@@ -709,11 +832,11 @@ module nds_fabric #(
     // GSEL: with nobody granted gs is any value; the ARM9 is the one left when no other is chosen
     localparam bit GS = GSEL != 0 && A9_TURN;
     wire  gs3 = !ra_busy && sn_req;
-    wire  gs2 = !ra_busy && !gs3 && a7_req && !(dm_req && dm_cpu);
+    wire  gs2 = !ra_busy && !gs3 && a7_r && !(dm_req && dm_cpu);
 `ifdef FAB_GSEL_MUT
-    wire  gs0 = !gs3 && !gs2 && dm_req && !pc_hold && !ra_busy;                      // (mutant: a hit during the read-ahead loads the ARM9's request)
+    wire  gs0 = !gs3 && !gs2 && dm_go && !ra_busy;                      // (mutant: a hit during the read-ahead loads the ARM9's request)
 `else
-    wire  gs0 = ra_busy || (!gs3 && !gs2 && dm_req && !pc_hold);           // (pc_hold: in the gap of the ARM7's DMA the ARM9 goes)
+    wire  gs0 = ra_busy || (!gs3 && !gs2 && dm_go);           // (pc_hold: in the gap of the ARM7's DMA the ARM9 goes)
 `endif
     wire [3:0] gs = GS ? {gs3, gs2, !gs0 && !gs2 && !gs3, gs0} : grant;
 `ifndef ALTERA_RESERVED_QIS
@@ -741,7 +864,11 @@ module nds_fabric #(
     // DMA_GX bit 1: an ARM9 write to the GX FIFO or a command port (0x04000400-5FF) is posted the same way: S_GO hands
     // it to the engine's port (dx_valid) and the ARM9 is answered in S_DONE, without the I/O request and its io_ack
     // (#1591's kh-heavy: about 10 clocks a write before). Later ARM9 accesses to the 3D registers wait for it (gx_hold)
-    wire         a9gx_a = a9_we && a9_addr[27:24] == 4'h4 && a9_addr[23:12] == 12'h000 && a9_addr[11:9] == 3'b010;
+`ifdef FAB_GXA_MUT
+    wire         a9gx_a = a9_we && a9_addr[27:24] == 4'h4 && a9_addr[23:12] == 12'h000 && a9_addr[11:9] == 3'b010;   // (mutant: 0x14000400 too, posted to the engine though tgt is none)
+`else
+    wire         a9gx_a = a9_we && a9_addr[31:24] == 8'h04 && a9_addr[23:12] == 12'h000 && a9_addr[11:9] == 3'b010;
+`endif
     wire         a9gx = (DMA_GX & 2) != 0 && (FQ3 != 0 ? a9_gx : a9gx_a);
 `ifndef ALTERA_RESERVED_QIS
     always_ff @(posedge clk) if (!rst && FQ3 != 0 && a9_req && a9_gx !== a9gx_a) $error("nds_fabric FQ3: a9_gx %b, address %h, we %b", a9_gx, a9_addr, a9_we);
@@ -863,9 +990,54 @@ module nds_fabric #(
     wire  gx_rel = GX_REL != 0 && gx_wait && rel_other;
     wire  pk_hold = pk && !cpu && g3_blk;       // another access to the 3D block waits while a read is parked
     assign gx_park = pk || pk_go;
+`ifdef FAB_PKS_MUT
+    always_ff @(posedge clk) pk <= !rst && (pk || pk_go);               // (mutant: parked for good)
+`else
     always_ff @(posedge clk) pk <= !rst && (pk ? !gxp_done : pk_go);   // GX_REL: the parked read
+`endif
     // DMA_VRP: a DMA unit's (bit 1: the ARM9's) write offered in S_GO (tgt there; tgt_q from S_WAIT on)
-    wire  vrp_go = st == S_GO && ((DMA_VRP & 1) != 0 && mst == 2'd0 || (DMA_VRP & 2) != 0 && mst == 2'd1) && we && tgt == T_VRAM && !drop_w9;
+    // BLK_ST bit 3: an ARM9 store to OAM ends in S_GO, where it is written, and is answered there: 2 clocks a word instead of 3 (the DS's STM: 2)
+    logic  ea, ea_q;                    // BLK_ST bit 4 (a9_ack, below)
+    // BLK_ST bit 5: an ARM9 single read of main RAM that is not in its line (slot 0) asks for it in S_GO already. Known at the grant: nothing is
+    // gathered or posted then, and nobody else can post before S_GO
+    // (three registers and not one: the grant and the ARM9's address both come late, and their AND is what one register had no time for, 0.06 to 0.28 ns
+    // in four of six fits)
+    logic  em_g, em_a, em_7;            // the ARM9's: granted, its address; the ARM7's line
+    wire   em = em_g && em_a || em_7;
+    wire   em_go = st == S_GO && em && !gx_rel;
+`ifdef FAB_EMA_MUT
+    wire   em_a9 = a9_addr[27:24] == 4'h2;                                                                  // (mutant, the source up to 33d3c57fb: asked at 0x12000000 too)
+`else
+    wire   em_a9 = a9_addr[31:24] == 8'h02;                                                                 // (as tgt. Asked at 0x12000000 too, nds_mr_arb kept the grant and took the next access's address, write and size: docs/results/arm7-109-20261230)
+`endif
+`ifdef FAB_EM7_MUT
+    wire   em_a7 = a7_addr[27:24] == 4'h2;                                                                  // (mutant, the source up to 8196f9bd0: nds_arm7_port NM sends 0x12000000 too)
+`else
+    wire   em_a7 = a7_addr[31:24] == 8'h02;
+`endif
+    always_ff @(posedge clk) begin
+        em_g <= (BLK_ST & 32) != 0 && B16 && !rst && st == S_IDLE && grant[1] && !a9_we && !(MR_BLOCK != 0 && a9_n8) && gn == 5'd0 && !pw_v;
+        em_a <= em_a9
+`ifndef FAB_EM_MUT
+                && !(lb_v[0] && lb_tag[0] == a9_addr[21:4])                                               // (mutant: asked for though it is there)
+`endif
+                ;
+        em_7 <= A7_CL != 0 && (BLK_ST & 32) != 0 && !rst && st == S_IDLE && grant[2] && a7_line && !a7_we && em_a7 && gn == 5'd0 && !pw_v;    // (an ARM7 line reads no line buffer)
+    end
+    wire   m_cpu = mst == 2'd1 || A7_CL != 0 && mst == 2'd2;      // the ARM9, or with A7_CL either CPU
+    logic  b7;                          // A7_CL: the ARM7's store is a block transfer's
+    logic e9;
+`ifdef FAB_E9A_MUT
+    always_ff @(posedge clk) if (st == S_IDLE) e9 <= (BLK_ST & 8) != 0 && PO_WD != 0 && a9_we && a9_addr[27:24] == 4'h7;     // (mutant: 0x17000000 too, answered again in S_DONE)
+`else
+    always_ff @(posedge clk) if (st == S_IDLE) e9 <= (BLK_ST & 8) != 0 && PO_WD != 0 && a9_we && a9_addr[31:24] == 8'h07;
+`endif
+`ifdef FAB_E9_MUT
+    wire  e9_go = st == S_GO && e9 && !(mst == 2'd1 && be != 4'hF);            // (mutant: a DMA's store answers the ARM9)
+`else
+    wire  e9_go = st == S_GO && e9 && mst == 2'd1;
+`endif
+    wire  vrp_go = st == S_GO && ((DMA_VRP & 1) != 0 && mst == 2'd0 || (DMA_VRP & 2) != 0 && m_cpu) && we && tgt == T_VRAM && !drop_w9;
     // DMA_VRP bit 2: the ARM9's VRAM read asks in S_GO too, a clock earlier. S_GO is one clock for it, so the answer (nds_vram's
     // ack is a register) still comes in S_WAIT; the block flag (vr_n8, from tgt_q) is read there only
 `ifdef FAB_VRR_MUT
@@ -873,7 +1045,7 @@ module nds_fabric #(
 `elsif FAB_VRR2_MUT
     wire  vrr_go = st == S_GO && (DMA_VRP & 4) != 0 && mst == 2'd1 && !we;                      // (mutant: for any region)
 `else
-    wire  vrr_go = st == S_GO && (DMA_VRP & 4) != 0 && mst == 2'd1 && !we && tgt == T_VRAM;
+    wire  vrr_go = st == S_GO && (DMA_VRP & 4) != 0 && m_cpu && !we && tgt == T_VRAM;
 `endif
     // a block read outside main RAM: its words one by one, through S_DONE
     // (BLK_ST: bs_vr's words come on vr_rv and leave as main RAM's, on rv9; bs_po raises addr as S_RAM takes a word, so in
@@ -906,6 +1078,26 @@ module nds_fabric #(
                      : (g_we && g_addr[31:12] == 20'h04000 && g_addr[11:4] == 8'h10) ? 8'd1 << {g_cpu, g_addr[3:2]} : 8'd0;
 
 
+    generate if (SWPL != 0) begin : g_swpl
+        always_ff @(posedge clk) begin
+            lk_n <= lk9 || lk7 ? lk_n + 7'd1 : 7'd0;
+`ifdef FAB_LKN_MUT
+            if (rst) begin lk9 <= 1'b0; lk7 <= 1'b0; end          // (mutant: a load that aborts holds the bus for good)
+`else
+            if (rst || &lk_n) begin lk9 <= 1'b0; lk7 <= 1'b0; end
+`endif
+            else if (st == S_IDLE) begin
+                if (grant[1]) lk9 <= !a9_we && (lk9 || a9_swp && a9_addr[31:24] == 8'h02);
+`ifdef FAB_SWPL_MUT
+                if (grant[2]) lk7 <= 1'b0;                      // (mutant: only the ARM9's SWP holds the bus)
+`else
+                if (grant[2]) lk7 <= !a7_we && (lk7 || a7_swp && a7_addr[31:24] == 8'h02);
+`endif
+            end
+        end
+    end else begin : g_swpl0
+        assign lk9 = 1'b0, lk7 = 1'b0, lk_n = 7'd0;
+    end endgenerate
     logic [7:0] tmr_p;                 // (the grant's decode, a clock before the I/O request's clock)
     always_ff @(posedge clk) begin
         io_tmr_oh <= tmr_p;
@@ -925,7 +1117,7 @@ module nds_fabric #(
                 st <= S_GO;
                 tmr_p <= g_tmr;
                 if (!grant[0]) last <= grant[1] ? 2'd1 : grant[2] ? 2'd2 : 2'd3;
-                if (!grant[1]) blk <= 1'b0;
+                if (!grant[1]) begin blk <= A7_CL != 0 && grant[2] && a7_line && !a7_we; b7 <= A7_CL != 0 && grant[2] && a7_line; end
                 u <= DMA_FAST != 0 && grant[0] && dm_unit; 
                 if (grant[0]) begin dsl <= d3; ura <= DMA_RA != 0 && dm_unit && dm_more; uln <= B16 && dm_unit ? dm_ln : 2'd0; end
                 if (!GS) ugw <= 1'b0;
@@ -976,7 +1168,7 @@ module nds_fabric #(
                             // both 16-byte halves leave the line buffers
                             if (A9_BW != 0 && we) for (int c = 0; c < NS; c++) if (t_eq5[c]) lb_v[c] <= 1'b0;
                             if (A9_BW != 0) bk <= 3'd0;
-                            st <= S_MAIN;
+                            st <= A7_CL != 0 && em_go && mr_ack ? S_FILL : S_MAIN;
                         end else if (we) begin
                             for (int c = 0; c < NS; c++) if (t_eq[c]) lb_v[c] <= 1'b0;
                             st <= S_MAIN;
@@ -994,7 +1186,7 @@ module nds_fabric #(
                             end
                         end else begin
                             lb_v[ci] <= 1'b0;
-                            st <= S_MAIN;
+                            st <= em_go && mr_ack ? S_FILL : S_MAIN;
                         end
                     end
                     T_SWRAM, T_WRAM7: st <= drop_w9 ? S_DONE : S_FR;
@@ -1002,7 +1194,7 @@ module nds_fabric #(
                     T_BOOT: if (BOOT_SRAM != 0) st <= we && !bt_w ? S_DONE : S_FR;
                             else if (!pb_busy) st <= S_RAM;
                     T_PAL: st <= PO_WD != 0 && we ? S_DONE : S_RAM;
-                    T_OAM: if (OAM_SHARE == 0 || we || oam_cgnt) st <= PO_WD != 0 && we ? S_DONE : S_RAM;
+                    T_OAM: if (OAM_SHARE == 0 || we || oam_cgnt) st <= PO_WD != 0 && we ? (e9_go ? S_IDLE : S_DONE) : S_RAM;
                     T_IO: if (ugw) begin if (dx_ready) st <= iof_gx ? S_IDLE : S_DONE; end     // DMA_GX: posted
                           else if (iof_go) st <= ss_fr ? S_FR : S_IDLE;
                           else if (!gx_hold && !pk_hold && io_go2) st <= S_WAIT;
@@ -1033,7 +1225,7 @@ module nds_fabric #(
             end else if (mr_rvalid) begin
                 if (d_line ? fw == 3'd7 : fw[1:0] == 2'd3) begin
                     lb_v[ci] <= 1'b1; lb_tag[ci] <= {addr[21:5], !d_line && addr[4]};
-                    st <= S_DONE;
+                    st <= ea ? S_IDLE : S_DONE;                         // (ea: answered already)
                     if (u && (DMA_UALL == 0 || dm_size32)) begin   // DMA_FAST: the unit's write (its word may be this beat)
                         uq_r <= uq_n; ul <= addr[21:5]; addr <= dm_dst; we <= 1'b1; be <= 4'hF; ugw <= ugx; u <= 1'b0; st <= S_GO;
                         wdata <= f_this ? mr_rdata : rdata;
@@ -1126,14 +1318,14 @@ module nds_fabric #(
 `else
                      |              {32{st == S_GO && tgt == T_GBA && !(GBA_SLOT != 0 && gb_on)}}
 `endif
-                     | (boot_q    & {32{st == S_RAM && tgt_q == T_BOOT}})
+                     | (boot_q    & {32{st == S_RAM && tgt_q == T_BOOT && !nm_q}})
                      | (pal_q     & {32{st == S_RAM && tgt_q == T_PAL}})
                      | (oam_q     & {32{st == S_RAM && tgt_q != T_BOOT && tgt_q != T_PAL}})
                      | (mr_rdata  & {32{rd_gmr}})
                      | (io_rdata  & {32{st == S_WAIT && tgt_q == T_IO}})
                      | (vr_rdata  & {32{rd_gvr}})
                      | (gb_rdata  & {32{GBA_SLOT != 0 && st == S_WAIT && tgt_q == T_GBA && gb_rom}})
-                     | (fx_rdata  & {32{st == S_FR}});
+                     | (fx_rdata  & {32{st == S_FR && !nm_q}});
     generate if (RDZ) begin : g_rdz
         wire        g_one = st == S_GO && tgt == T_GBA && !(GBA_SLOT != 0 && gb_on);
         wire        g_gb  = GBA_SLOT != 0 && st == S_WAIT && tgt_q == T_GBA && gb_rom;
@@ -1144,10 +1336,48 @@ module nds_fabric #(
 `endif
         (* keep = 1 *) wire [31:0] k_ram, k_mem, k_vr;                           // palette and OAM; line, main RAM, WRAM/BIOS; VRAM, GBA slot, 3D engine
         (* keep = 1 *) wire [15:0] k_lo;
-        assign k_ram = (pal_q & {32{st == S_RAM && tgt_q == T_PAL}}) | (oam_q & {32{st == S_RAM && tgt_q != T_BOOT && tgt_q != T_PAL}})
-                     | (boot_q & {32{BOOT_SRAM == 0 && st == S_RAM && tgt_q == T_BOOT}});
-        assign k_mem = (lb_q & {32{st == S_GO && tgt == T_MAIN}}) | (mr_rdata & {32{rd_gmr}}) | (fx_rdata & {32{st == S_FR}});
-        assign k_vr  = (vr_rdata & {{16{g_vr[1]}}, {16{g_vr[0]}}}) | (gb_rdata & {32{g_gb}}) | (gxp_rdata & {32{gx_on}});
+        wire [31:0] o_ram, o_mem, o_vr;
+        assign o_ram = (pal_q & {32{st == S_RAM && tgt_q == T_PAL}}) | (oam_q & {32{st == S_RAM && tgt_q != T_BOOT && tgt_q != T_PAL}})
+                     | (boot_q & {32{BOOT_SRAM == 0 && st == S_RAM && tgt_q == T_BOOT && !nm_q}});
+        assign o_mem = (lb_q & {32{st == S_GO && tgt == T_MAIN}}) | (mr_rdata & {32{rd_gmr}}) | (fx_rdata & {32{st == S_FR && !nm_q}});
+        assign o_vr  = (vr_rdata & {{16{g_vr[1]}}, {16{g_vr[0]}}}) | (gb_rdata & {32{g_gb}}) | (gxp_rdata & {32{gx_on}});
+        if (RDC) begin : g_rdc
+            // no two of a group's selects are ever on together: S_GO, S_FILL, S_FR; palette, OAM; VRAM or a WiFi half, the GBA slot, the 3D engine
+            wire s_fr  = st == S_FR && !nm_q;
+            wire s_oam = st == S_RAM && tgt_q != T_BOOT && tgt_q != T_PAL;
+            (* keep = 1 *) wire [1:0] c_mem, c_ram, c_vl;                     // 0: none. 1 the line, 2 main RAM, 3 WRAM / BIOS; 1 the palette, 2 and 3 OAM's halves
+            (* keep = 1 *) wire       c_vh;                                   // {c_vh, c_vl[half]}: 1 VRAM, 2 the GBA slot, 3 the 3D engine
+`ifdef FAB_RDC_MEM_MUT
+            assign c_mem = {rd_gmr || s_fr, st == S_GO && tgt == T_MAIN};                                    // (mutant: main RAM's word for the WRAM's)
+`else
+            assign c_mem = {rd_gmr || s_fr, st == S_GO && tgt == T_MAIN || s_fr};
+`endif
+`ifdef FAB_RDC_OAM_MUT
+            assign c_ram = {s_oam, st == S_RAM && tgt_q == T_PAL || s_oam && !oam_chs};                      // (mutant: OAM's other half)
+`else
+            assign c_ram = {s_oam, st == S_RAM && tgt_q == T_PAL || s_oam && oam_chs};
+`endif
+            assign c_vh  = g_gb || gx_on;
+`ifdef FAB_RDC_VR_MUT
+            assign c_vl  = {2{|g_vr || gx_on}};                                                              // (mutant: a WiFi half brings the other)
+`else
+            assign c_vl  = g_vr | {2{gx_on}};
+`endif
+            wire [31:0] m_vl = {{16{c_vl[1]}}, {16{c_vl[0]}}};
+            assign k_mem = (lb_q & {32{c_mem == 2'd1}}) | (mr_rdata & {32{c_mem == 2'd2}}) | (fx_rdata & {32{c_mem == 2'd3}});
+            assign k_ram = (pal_q & {32{c_ram == 2'd1}}) | (oam_cw[31:0] & {32{c_ram == 2'd2}}) | (oam_cw[63:32] & {32{c_ram == 2'd3}});
+            assign k_vr  = (vr_rdata & {32{!c_vh}} & m_vl) | (gb_rdata & {32{c_vh}} & ~m_vl) | (gxp_rdata & {32{c_vh}} & m_vl);
+`ifdef FAB_RDC_PROOF
+            always_comb if (rd_ld && !(gx_on && (g_gb || g_vr != 2'd0)) && !(g_gb && g_vr != 2'd0) && oam_q == (oam_chs ? oam_cw[63:32] : oam_cw[31:0]))
+                assert (k_ram == o_ram && k_mem == o_mem && k_vr == o_vr);
+`endif
+`ifndef ALTERA_RESERVED_QIS
+            always_ff @(posedge clk) if (!rst && rd_ld && (k_ram != o_ram || k_mem != o_mem || k_vr != o_vr))
+                $error("nds_fabric RDC: the read word's parts %08x %08x %08x, not %08x %08x %08x (st %0d, address %08x)", k_ram, k_mem, k_vr, o_ram, o_mem, o_vr, st, addr);
+`endif
+        end else begin : g_rdc0
+            assign k_ram = o_ram, k_mem = o_mem, k_vr = o_vr;
+        end
         assign k_lo  = io_rdlo | {16{g_one}};
         assign rd_n  = io_rdata | k_ram | k_mem | k_vr | {{16{g_one}}, k_lo};
     end else begin : g_nrdz
@@ -1171,16 +1401,28 @@ module nds_fabric #(
     // sound register waits for the engine, and the engine answers registers
     // only between channels, which can need its memory access: without this
     // the two waited for each other (NSMB in the SOUND build, frame 85).
-    // Requests elsewhere (WRAM) still wait for the machine.
+    // SN_FIRST bit 1: a word in WRAM goes to the SRAM (SD_FR), under the same conditions (its word uses sd_rdata's register). The
+    // machine starts no SRAM access of its own meanwhile (grants wait), only the save states' write queue may be on it: that goes
+    // first. Anything else (BIOS, VRAM, nothing) waits for the machine, but not behind a sound register: there it reads 0 and a
+    // write is dropped, where both CPUs would stop.
     // (also while a posted GX word waits for the geometry engine: DMA_GX's
     // backpressure held sound out for up to 6.9K clk in mkds-race)
+    wire sn_wr  = sn_addr[31:24] == 8'h03;
+    wire sn_reg = st == S_WAIT && tgt_q == T_IO && cpu && addr[23:9] == 15'd2;  // 0x04000400-5FF: the machine waits for the engine
+`ifdef FAB_SNFR_MUT
+    wire sn_x   = (SN_FIRST & 2) != 0 && !sn_wr && sn_reg;                      // (mutant: WRAM waits for the machine again)
+`else
+    wire sn_x   = (SN_FIRST & 2) != 0 && (sn_wr || sn_reg);
+`endif
+    assign sd_fr = (SN_FIRST & 2) != 0 && sd_st == SD_FR && sn_wr && !sq_on;
     wire sd_start = sd_st == SD_IDLE && !ra_busy && !(DMA_PW != 0 && pw_v) && !wg_sn && (st == S_WAIT || (st == S_GO && ugw && !dx_ready))
-                  && sn_req && sn_addr[31:24] == 8'h02;
+                  && sn_req && (sn_addr[31:24] == 8'h02 || sn_x);
     assign sd_busy = sd_st != SD_IDLE;
     always_ff @(posedge clk) begin
         if (rst) sd_st <= SD_IDLE;
         else case (sd_st)
-            SD_IDLE: if (sd_start) sd_st <= SD_MAIN;
+            SD_IDLE: if (sd_start) sd_st <= (SN_FIRST & 2) != 0 && sn_addr[31:24] != 8'h02 ? SD_FR : SD_MAIN;
+            SD_FR: if ((SN_FIRST & 2) == 0) sd_st <= SD_IDLE; else if (!sn_wr || sd_fr && fx_done) begin sd_st <= SD_ACK; sd_own <= sn_wr ? fx_rdata : 32'd0; end
             SD_MAIN: if (mr_ack) begin
                 if (sn_we) sd_st <= SD_ACK;
                 else sd_st <= SD_FILL;              // (fw cleared below)
@@ -1206,7 +1448,7 @@ module nds_fabric #(
 `elsif FAB_FWRA_MUT
         if (st == S_MAIN && mr_ack && !we || sd_st == SD_MAIN && mr_ack && !sn_we) fw <= 3'd0;   // (mutant: the read-ahead's fill not cleared)
 `else
-        if (mr_ack && (st == S_MAIN && !we || sd_st == SD_MAIN && !sn_we || ra_st == RA_MAIN)) fw <= 3'd0;
+        if (mr_ack && (st == S_MAIN && !we || em_go || sd_st == SD_MAIN && !sn_we || ra_st == RA_MAIN)) fw <= 3'd0;
 `endif
         else if (mr_rvalid && (st == S_FILL || sd_st == SD_FILL || ra_st == RA_FILL)) fw <= fw + 3'd1;
 
@@ -1259,7 +1501,7 @@ module nds_fabric #(
 `ifdef FAB_A9WG_BE_MUT
     wire  gd9    = A9_WG != 0 && mst == 2'd1;                     // (mutant: byte and halfword stores gathered as words)
 `else
-    wire  gd9    = A9_WG != 0 && mst == 2'd1 && be == 4'hF;
+    wire  gd9    = A9_WG != 0 && (mst == 2'd1 || b7 && mst == 2'd2) && be == 4'hF;
 `endif
     wire  gd     = WGX && st == S_GO && tgt == T_MAIN && we && !blk && !gx_rel && (DMA_WG != 0 && mst == 2'd0 || gd9);
     wire  g_nx   = gn != 5'd0 && addr[21:1] == {gt, gn[3:0]} && !(gn[0] && be == 4'hF);
@@ -1314,21 +1556,96 @@ module nds_fabric #(
         always_ff @(posedge clk) begin
             if (rst) begin h9 <= 1'b0; h9l <= 1'b0; h9c <= '0; end
             else begin
-                if (wg_take && gn == 5'd0) begin h9c <= 6'd0; h9l <= gd9 && !addr[4]; end
+                // (not while h9 is on: another master's line, an ARM7 STM4 every 30 to 38 clocks, would begin the time again and again)
+`ifdef FAB_H9C_MUT
+                if (wg_take && gn == 5'd0) begin h9c <= 6'd0; h9l <= gd9 && mst == 2'd1 && !addr[4]; end        // (mutant: up to NDSPlay109's c3bc4de23)
                 else if (h9c != 6'd63) h9c <= h9c + 6'd1;
+`else
+                if (wg_take && gn == 5'd0) h9l <= gd9 && mst == 2'd1 && !addr[4];
+                if (wg_take && gn == 5'd0 && !h9) h9c <= 6'd0;
+                else if (h9c != 6'd63) h9c <= h9c + 6'd1;
+`endif
 `ifdef FAB_A9H_MUT
                 h9 <= wg_take && g_end && gd9 && h9l || h9;                                              // (mutant: never let go)
 `else
-                h9 <= (wg_take && g_end && gd9 && h9l || h9) && h9c < 6'd43;
+                h9 <= (wg_take && g_end && gd9 && mst == 2'd1 && h9l || h9) && h9c < 6'd43;
 `endif
             end
         end
     end else begin : g_h90
         assign h9 = 1'b0, h9l = 1'b0, h9c = '0;
     end endgenerate
+    // The holds of the grant end by themselves, whatever the CPUs, the DMA and memory do (sim/ds/dma_engine/holds.sh, by induction)
+`ifdef FAB_H9_PROOF
+    logic [7:0] h9n;                                    // clocks h9 has been on
+    always_ff @(posedge clk) h9n <= rst || !h9 ? 8'd0 : h9n + 8'd1;
+    always_comb begin assert (!h9 || h9n <= 8'(h9c)); assert (h9n <= 8'd44); end
+`endif
+`ifdef FAB_LK_PROOF
+    logic [8:0] l7n, l9n;                               // clocks a SWP's lock has been on
+    always_ff @(posedge clk) begin l7n <= rst || !lk7 ? 9'd0 : l7n + 9'd1; l9n <= rst || !lk9 ? 9'd0 : l9n + 9'd1; end
+    always_comb begin assert (!lk7 || l7n <= 9'(lk_n)); assert (!lk9 || l9n <= 9'(lk_n)); assert (l7n <= 9'd128 && l9n <= 9'd128); end
+`endif
+`ifdef FAB_PK_PROOF
+    // a parked read (pk) has its request at nds_io, unanswered, so pk ends with the geometry engine's answer. nds_io as nds_fabric sees it: one
+    // answer to a request to the engine, on gxp_done if the clock before was parked, on io_ack if not
+    logic gr, gpq;
+    always_ff @(posedge clk) begin
+        gpq <= gx_park;
+        gr  <= !rst && (io_req && !io_we && !cpu && g3_blk || gr && !(gpq ? gxp_done : io_ack));
+    end
+    always_comb begin
+        assume (!gxp_done || gr && gpq);
+        assert (!(st == S_WAIT && tgt_q == T_IO && mst == 2'd1 && !we && !cpu && g3_blk) || gr);
+        assert (!pk || gr && gpq);
+        assert (!pk || st == S_IDLE || mst != 2'd1);        // (the ARM9 is not served meanwhile)
+        assert (mst != 2'd1 || !cpu);
+    end
+`endif
+`ifdef FAB_GAP_PROOF
+    // the DMA's gap: its clocks beside those of the sound fetches (pg_s), and those of the fetches since the last one began
+    logic [7:0] pgn; logic [9:0] snn;
+    always_ff @(posedge clk) begin
+        pgn <= rst || !pc_gap ? 8'd0 : pgn + 8'(!pg_s);
+        snn <= rst || sn_w0 || snc == 9'd0 ? 10'd0 : snn + 10'd1;
+    end
+    always_comb begin
+        assert (!pc_gap || pgn <= 8'(pg) && pgn <= 8'(mg)); assert (pgn <= 8'(`FAB_GAP_PROOF));
+        assert (snn + 10'(snc) <= 10'd512);
+    end
+`endif
+    // A9_WG bit 3: an ARM9 store that nothing follows goes out after 4 clocks, not 15. A block's words are 2 apart and single stores 18, which
+    // never gathered: a load behind them waited for a write that had not started (STR + LDR: 26.5 system cycles, the DS 18.05)
+    logic gs9;
+    always_ff @(posedge clk) if (wg_take) gs9 <= (A9_WG & 8) != 0 && m_cpu;
+    // A7_BH: a word of an ARM7 block store is in and its line goes on (mst 2: the ARM7's stores gather only in a block transfer)
+    generate if (A7_BH != 0) begin : g_h7
+`ifdef FAB_H7_MUT
+        always_ff @(posedge clk) h7 <= !rst && (wg_take ? mst[1] && !g_end : h7);                 // (mutant: held for good)
+`else
+        // (gn 0: the line went out before its time, behind an access that waited for it; gi stands still then)
+`ifdef FAB_H7N_MUT
+        always_ff @(posedge clk) h7 <= !rst && (wg_take ? mst[1] && !g_end : h7 && !gi[2]);                    // (mutant: 8aafd9cdb: held until the ARM7's next block store)
+`else
+        always_ff @(posedge clk) h7 <= !rst && (wg_take ? mst[1] && !g_end : h7 && !gi[2] && gn != 5'd0);
+`endif
+`endif
+`ifndef ALTERA_RESERVED_QIS
+        logic [3:0] h7n;
+        always_ff @(posedge clk) begin
+            h7n <= rst || !h7 || wg_take ? 4'd0 : h7n + 4'd1;
+            if (!rst && h7n == 4'd8) $error("nds_fabric A7_BH: the ARM9 is held 8 clocks past a word");
+        end
+`ifdef FAB_H7_PROOF
+        always_comb assert (h7n != 4'd6);                                      // (sim/ds/dma_engine/h7.sh, by induction)
+`endif
+`endif
+    end else begin : g_h70
+        assign h7 = 1'b0;
+    end endgenerate
     wire  g_free = !pw_v && sd_st == SD_IDLE && ra_st == RA_IDLE;
     wire  g_part = g_free && gn != 5'd0 && (wg_wait && !wg_take || (st == S_IDLE || st == S_WAIT || st == S_GO && tgt != T_MAIN) && !ra_start && !sd_start
-                                            && (gi == 4'd15 || st != S_IDLE && sn_req));
+                                            && (gi == 4'd15 || gs9 && gi[2] || st != S_IDLE && sn_req));
     wire  g_full = wg_take && g_end;
     wire  g_lo   = W4 && !ghi && gn[3];                            // a part: its first four words are there
     (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] wg_h [16];
@@ -1352,6 +1669,19 @@ module nds_fabric #(
     wire pw_on = pw_v && sd_st == SD_IDLE && ra_st == RA_IDLE;
     always_ff @(posedge clk) begin
         if (rst) begin pw_v <= 1'b0; pw_g <= 1'b0; pw_b8 <= 1'b0; pw_mo <= 1'b0; end
+        // (a new word comes only while none waits: pw_take, g_full and g_part ask !pw_v. So the one that waits counts without them:
+        // #4621 3asR, lb_v -> the hit -> wg_ra -> ra_start -> g_part -> pw_a[4:2]'s enable, -1.085 ns)
+`ifdef FAB_PWI_MUT
+        else if (PWLX && pw_g) begin                                                           // (mutant: the last line's mark, not the waiting word)
+`else
+        else if (PWLX && pw_v) begin
+`endif
+            if (WGX && pw_g && pw_b8 && pw_on && mr_wnext) pw_a[4:2] <= pw_a[4:2] + 3'd1;
+            else if (pw_on && mr_ack) begin
+                if (WGX && pw_g && !pw_b8 && pw_a[4:2] != pw_n) pw_a[4:2] <= pw_a[4:2] + 3'd1;
+                else pw_v <= 1'b0;
+            end
+        end
         else if (pw_take) begin
             pw_v <= 1'b1; pw_b8 <= 1'b0;
             if (!PWLX) begin pw_a <= addr[21:2]; pw_be <= be; pw_own <= wdata; pw_g <= 1'b0; end
@@ -1408,16 +1738,39 @@ module nds_fabric #(
         $error("nds_fabric: main RAM served another request while a posted word was pending (%m) at %0t", $time);
 `endif
 
+`ifndef ALTERA_RESERVED_QIS
+    initial if (RDC && (!RDZ || PWSD == 0 || BOOT_SRAM == 0 || OAM_SHARE == 0)) $fatal(1, "nds_fabric: RDC is on without the ones it needs (RDZ, PWSD, BOOT_SRAM, OAM_SHARE)");
+`endif
     // PWSD: pw_take needs the side path idle, sd_start needs no posted word (and takes no main-RAM unit's clock), so a word is in
     // use from its load to its last read without a load of the other kind
     generate if (PWSD != 0) begin : g_pwsd
         logic [31:0] w_q;
-        wire         sd_ld = sd_st == SD_FILL && mr_rvalid && fw[1:0] == sn_addr[3:2];
+        wire         sd_fl = (SN_FIRST & 2) != 0 && sd_st == SD_FR;           // (loaded until the word is in)
+        wire         sd_ld = sd_st == SD_FILL && mr_rvalid && fw[1:0] == sn_addr[3:2] || sd_fl;
+        wire  [31:0] sd_w  = (SN_FIRST & 2) == 0 ? mr_rdata : sd_fl ? fx_rdata & {32{sn_wr}} : mr_rdata;
+        wire  [31:0] w_o = pw_take ? wdata : sd_w, w_d;
 `ifdef FAB_PWSD_MUT
-        always_ff @(posedge clk) if (pw_take || sd_ld) w_q <= sd_ld || !pw_take ? mr_rdata : {wdata[31:1], 1'b0};   // (mutant: a posted word's bit lost)
+        always_ff @(posedge clk) if (pw_take || sd_ld) w_q <= sd_ld || !pw_take ? sd_w : {wdata[31:1], 1'b0};   // (mutant: a posted word's bit lost)
 `else
-        always_ff @(posedge clk) if (pw_take || sd_ld) w_q <= pw_take ? wdata : mr_rdata;
+        always_ff @(posedge clk) if (pw_take || sd_ld) w_q <= w_d;
 `endif
+        if (RDC) begin : g_rdc              // (pw_take itself asks for SD_IDLE: in every state that takes no side-path word the posted one is chosen)
+            (* keep = 1 *) wire [1:0] c_w;                                    // 0: none, 1 the posted word, 2 main RAM, 3 WRAM
+`ifdef FAB_RDC_W_MUT
+            assign c_w = {sd_st == SD_FILL || sd_fl && sn_wr, sd_st != SD_FILL};                             // (mutant: a side-path read of nothing gives the machine's word)
+`else
+            assign c_w = {sd_st == SD_FILL || sd_fl && sn_wr, sd_st != SD_FILL && (!sd_fl || sn_wr)};
+`endif
+            assign w_d = (wdata & {32{c_w == 2'd1}}) | (mr_rdata & {32{c_w == 2'd2}}) | (fx_rdata & {32{c_w == 2'd3}});
+`ifdef FAB_RDC_PROOF
+            always_comb if (pw_take || sd_ld) assert (w_d == w_o);
+`endif
+`ifndef ALTERA_RESERVED_QIS
+            always_ff @(posedge clk) if (!rst && (pw_take || sd_ld) && w_d != w_o) $error("nds_fabric RDC: the posted or side-path word %08x, not %08x", w_d, w_o);
+`endif
+        end else begin : g_rdc0
+            assign w_d = w_o;
+        end
         assign sd_rdata = w_q, pw_d = w_q;
 `ifndef ALTERA_RESERVED_QIS
         always_ff @(posedge clk) if (!rst) begin
@@ -1430,6 +1783,14 @@ module nds_fabric #(
         assign sd_rdata = sd_own, pw_d = pw_own;
     end endgenerate
 
+    // DMA_PACE bit 1: VRAM -> VRAM, 32-bit, from one bank to another: 4.00 system cycles a word (R132, dmacpu: A to B), within one bank 5.00
+    // (measured with both in one bank). Two banks when the addresses differ above 128 KiB; the small banks (E to I) beside each other
+    // keep the 5.00
+`ifdef FAB_VVB_MUT
+    wire  vv_two = (DMA_PACE & 2) != 0;                                          // (mutant: one bank too)
+`else
+    wire  vv_two = (DMA_PACE & 2) != 0 && dm_src[23:17] != dm_dst[23:17];
+`endif
     // DMA_PACE: the floor between unit starts
     // (eighths of a clk_sys, from R132's DS rows: every 16-bit route 2.07 system cycles a unit -> 33; 32-bit: I/O and
     // the GX port 2.06-2.08 -> 33, OAM 2.08 -> 33, VRAM 3.15 -> 50, palette 3.20 -> 51, main RAM 52 (DMA_PMM floors
@@ -1447,12 +1808,12 @@ module nds_fabric #(
 `endif
                     : dm_dst[31:24] == 8'h04 ? (dm_dst[23:6] == 18'h00010 ? 7'(DMA_PACE_GX) : 7'd33)   // 0x04000400-43F: the GX FIFO
                     : !dm_size32 ? 7'd33
-                    : dm_dst[31:24] == 8'h06 ? (dm_src[31:24] == 8'h06 ? 7'd80 : 7'd50)       // VRAM -> VRAM 5.00 (R132)
+                    : dm_dst[31:24] == 8'h06 ? (dm_src[31:24] == 8'h06 ? (vv_two ? 7'd64 : 7'd80) : 7'd50)       // VRAM -> VRAM 5.00 (R132)
                     : dm_dst[31:24] == 8'h05 ? 7'd51 : dm_dst[31:24] == 8'h07 ? 7'd33 : 7'd52;
 `endif
     // DMA_PAIR: two 16-bit units: twice 33 (2.07 system cycles each), VRAM -> VRAM twice 48 (3.00 each, R132)
 `ifdef FAB_PAIR_MUT
-    wire [6:0] pace = pace1;                                                       // (mutant: a pair charged as one word)
+    wire [6:0] pace2 = pace1;                                                       // (mutant: a pair charged as one word)
 `else
     // a fill run's writes (sys_dma FILL1: write after write, no unit request) at the DS's 32-bit costs (R132): VRAM 3.00, main RAM
     // 3.07; the 16-bit ones as every route
@@ -1461,7 +1822,32 @@ module nds_fabric #(
 `else
     wire dm_fl = dm_we && !dm_cpu && dm_src[31:4] == 28'h040000E;
 `endif
-    wire [6:0] pace = !dm_pair ? (dm_fl && dm_size32 && dm_dst[31:24] == 8'h06 ? 7'd48 : dm_fl && dm_size32 && dm_dst[31:24] == 8'h02 ? 7'd49 : pace1) : dm_src[31:24] == 8'h06 && dm_dst[31:24] == 8'h06 ? 7'd96 : 7'd66;
+    // DMA_PACE bit 6: a fill's palette words at 3.00 too (dsunits), not the 3.20 of a word from main RAM
+`ifdef FAB_FLPAL_MUT
+    wire fl_pal = (DMA_PACE & 64) != 0 && dm_dst[31:24] == 8'h05 && !dm_pair && dm_size32;     // (mutant: words from main RAM as well)
+`else
+    wire fl_pal = (DMA_PACE & 64) != 0 && dm_dst[31:24] == 8'h05 && dm_fl && dm_size32;
+`endif
+    wire [6:0] pace2 = !dm_pair ? (fl_pal || dm_fl && dm_size32 && dm_dst[31:24] == 8'h06 ? 7'd48 : dm_fl && dm_size32 && dm_dst[31:24] == 8'h02 ? 7'd49 : pace1) : dm_src[31:24] == 8'h06 && dm_dst[31:24] == 8'h06 ? 7'd96 : 7'd66;
+`endif
+    // pc_gba: the DS's bus takes 6 + 1 system cycles a halfword all the same (memtime on the DS, EXMEMCNT
+    // as the firmware leaves it: 7.06 and 14.11): 113 and 226 eighths. A cartridge's or file's own time is nds_gbaslot's
+`ifdef FAB_GBAPACE_MUT
+    wire [7:0] pace = pc_gba ? 8'd113 : {1'b0, pace2};                             // (mutant: a word costs a halfword's)
+`else
+    // DMA_PACE bit 3: from one main RAM address over and over to VRAM, palette or OAM: the DS opens the row for every unit (R132, dsunits):
+    // 11.00 system cycles a word, 10.00 to OAM, 9.00 a halfword (it took 2.1 to 3.2 here, a held word)
+`ifdef FAB_FIXPACE_MUT
+    wire       pc_fix = 1'b0;                                                      // (mutant: as a run through main RAM)
+`else
+    wire       pc_fix = (DMA_PACE & 8) != 0 && dm_sfix && dm_src[31:24] == 8'h02 && dm_dst[31:26] == 6'h01 && dm_dst[25:24] != 2'd0;
+`endif
+`ifdef FAB_RUN_MUT
+    wire       pc_dfx = DMA_RUN && dm_dfix;                                        // (mutant: other targets too)
+`else
+    wire       pc_dfx = DMA_RUN && dm_dfix && dm_dst[31:24] == 8'h02 && dm_src[31:24] != 8'h02;
+`endif
+    wire [7:0] pace = pc_gba ? (dm_size32 ? 8'd226 : 8'd113) : pc_dfx ? (!dm_size32 ? 8'd128 : dm_src[31:26] == 6'h01 && dm_src[25:24] != 2'd0 ? 8'd160 : 8'd144) : pc_fix ? (!dm_size32 ? 8'd144 : &dm_dst[25:24] ? 8'd160 : 8'd176) : {1'b0, pace2};
 `endif
     // DMA_PCR: this unit's lateness, up to DMA_PCR; none after a gap (pg at its end: a new run)
     wire [PGW-1:0] pg_late = pg - PGW'(plim);
@@ -1473,14 +1859,18 @@ module nds_fabric #(
     always_ff @(posedge clk)
         if (rst || DMA_PMM == 0) mg <= 6'd63;     // (DMA_PMM)
         else if (st == S_IDLE && grant[0] && mm_rd) mg <= 6'd1;
-        else if (mg != 6'd63) mg <= mg + 6'd1;
+        else if (mg != 6'd63 && !pg_s) mg <= mg + 6'd1;
     always_ff @(posedge clk)
-        if (rst || DMA_PACE == 0) begin pg <= '1; plim <= 4'd0; pfr <= 3'd0; end
-        else if (st == S_IDLE && grant[0] && (dm_unit || dm_pair || dm_fl)) begin     // (dm_pair without dm_unit: a fill run's paired write)
+        if (rst || DMA_PACE == 0) begin pg <= '1; plim <= 5'd0; pfr <= 3'd0; end
+        else if (st == S_IDLE && grant[0] && (dm_unit || dm_pair || dm_fl || pc_gba && !dm_we)) begin     // (dm_pair without dm_unit: a fill run's paired write)
             pg <= PGW'(1) + pg_cr;
             pfr  <= pfr + 3'(pace & 7);
-            plim <= 4'(pace >> 3) + 4'(({1'b0, pfr} + 4'(pace & 7)) >> 3);
-        end else if (pg != '1) pg <= pg + PGW'(1);
+            plim <= 5'(pace >> 3) + 5'(({1'b0, pfr} + 4'(pace & 7)) >> 3);
+`ifdef FAB_PGS_MUT
+        end else if (pg != '1 && !pg_s && !pc_hold0) pg <= pg + PGW'(1);     // (mutant: the time stands still while it holds)
+`else
+        end else if (pg != '1 && !pg_s) pg <= pg + PGW'(1);
+`endif
 
     // I/O: one-cycle request on entry to S_WAIT
     // (pocket-now: the second clock of S_GO, so addr, be, wdata -> the I/O registers are 2-clock paths in the SDC;
@@ -1570,7 +1960,9 @@ module nds_fabric #(
     assign gb_req   = GBA_SLOT != 0 && st == S_WAIT && tgt_q == T_GBA;
     assign gb_addr  = addr[25:0];
     assign vr_cpu   = cpu;
-    assign vr_dma   = mst == 2'd0;
+    // BLK_ST bit 2: an ARM9 read in the second half of a VRAM line asks for the next line as a DMA's does (VR_PF), so words in a row don't wait
+    // 17 clocks for the external memory every 32 bytes (LDR 11.4 clocks a word on average, the DS 10)
+    assign vr_dma   = mst == 2'd0 || (BLK_ST & 4) != 0 && mst == 2'd1 && !we && addr[4];
     assign vr_we    = we;
     assign vr_n8    = bs_vr;
     assign vr_addr  = addr[23:2];
@@ -1585,7 +1977,7 @@ module nds_fabric #(
     wire pw_hb = W4 && pw_hf;
 `endif
     assign mr_w4    = W4 && pw_m && pw_b8 && pw_w4;
-    assign mr_req   = st == S_MAIN || sd_st == SD_MAIN || ra_st == RA_MAIN || pw_m;
+    assign mr_req   = st == S_MAIN || em_go || sd_st == SD_MAIN || ra_st == RA_MAIN || pw_m;
     assign mr_we    = sd_on ? sn_we : pw_m || !ra_on && we;
     assign mr_addr  = sd_on ? sn_addr[21:2] : ra_on ? {B16 ? {raq, 1'b0} : ra_q, 2'b00} : pw_m ? (WGX && pw_b8 ? {pw_a[21:5], pw_hb, 2'd0} : pw_a) : (A9_CWF != 0 && d_line && !we) ? {addr[21:5], 3'd0} : addr[21:2];
     assign mr_be    = sd_on || ra_on ? 4'hF : pw_m ? pw_bm : be;
@@ -1599,7 +1991,8 @@ module nds_fabric #(
     assign mr_n8    = WGX && pw_m && pw_b8 || !sd_on && !pw_m && (DMA_B8 != 0 && ra_on || !ra_on && (blk || DMA_B8 != 0 && d_line && !we));
     assign a9_wnext = A9_BW != 0 && st == S_MAIN && blk && we && mr_wnext;
     always_ff @(posedge clk) rv9 <= (st == S_FILL && blk && mr_rvalid) || (st == S_WAIT && bs_vr && vr_rv);
-    assign a9_rvalid = rv9 || ((ACKQ != 0 ? st == S_DONE : done) && bl_word);
+    assign a9_rvalid = (A7_CL == 0 || mst == 2'd1) && (rv9 || ((ACKQ != 0 ? st == S_DONE : done) && bl_word));
+    assign a7_rvalid = A7_CL != 0 && mst == 2'd2 && (rv9 || st == S_DONE && bl_word);
 
     // answers
     assign done     = st == S_DONE || iof_io || iof_go || (iof_gx && dx_ready);
@@ -1614,8 +2007,19 @@ module nds_fabric #(
 `else
     wire   wg_pre   = wg_wait;                                             // (the line buffer's 16 bytes can hit in a line whose other half is gathered)
 `endif
+    // BLK_ST bit 4: the word is in rdata one clock after it came (rd_ld); its answer goes out then and the fill ends in S_IDLE, without one.
+    // rdata stands still until the next access is granted
+`ifdef FAB_EA_MUT
+    wire   ea_go = (BLK_ST & 16) != 0 && st == S_FILL && mr_rvalid && !ea && mst == 2'd1 && !blk && fw[1:0] != 2'd3;      // (mutant: with the first word)
+`else
+    wire   ea_go = (BLK_ST & 16) != 0 && st == S_FILL && mr_rvalid && f_this && mst == 2'd1 && !blk && fw[1:0] != 2'd3;
+`endif
+    always_ff @(posedge clk) begin
+        ea_q <= !rst && ea_go;
+        ea   <= !rst && st != S_IDLE && (ea || ea_go);
+    end
     // (the state machine's own steps to S_DONE; a parked GX read's answer is not foretold)
-    assign a9_pre   = mst == 2'd1 && !we && (st == S_RAM || (st == S_FILL && mr_rvalid && (blk || fw[1:0] == 2'd3))
+    assign a9_pre   = mst == 2'd1 && !we && (st == S_RAM || (st == S_FILL && mr_rvalid && (blk || fw[1:0] == 2'd3 && !ea)) || ea_go
                    || (st == S_GO && !gx_rel && (tgt == T_NONE || (tgt == T_MAIN && !blk && lb_hit && !(DMA_PW != 0 && pw_v) && !pw_take && !wg_pre)))
                    || (st == S_WAIT && (tgt_q == T_IO ? io_ack && !pk_go : GBA_SLOT != 0 && tgt_q == T_GBA ? gb_ack : vr_ack || (bs_vr && vr_rv)))
                    || (st == S_FR && fr_done && tgt_q != T_IO));
@@ -1629,12 +2033,28 @@ module nds_fabric #(
 `else
     wire  a9_ackq = st == S_DONE && mst == 2'd1 && !(bl_word && (bs_po ? !bs_l : !bl_l));   // (BLK_ST bit 0 moves addr on: its own register)
 `endif
-    assign a9_ack   = (ACKQ != 0 ? a9_ackq : done && mst == 2'd1 && !bl_more) || (pk && gxp_done);
+    assign a9_ack   = (ACKQ != 0 ? a9_ackq : done && mst == 2'd1 && !bl_more) || ea_q || e9_go || (pk && gxp_done);
 `ifndef SYNTHESIS
     // synthesis translate_off
     always_ff @(posedge clk) if (!rst && ACKQ != 0 && (a9_ackq !== (done && mst == 2'd1 && !bl_more) || ((st == S_DONE) !== done && bl_word)))
         $error("nds_fabric ACKQ: answer %b, not %b (st %0d, addr %h)", a9_ackq, done && mst == 2'd1 && !bl_more, st, addr);
     // synthesis translate_on
+`endif
+`ifndef ALTERA_RESERVED_QIS
+    wire em_ok = ((mst == 2'd1 && !blk && !lb_hit && ci == 3'd0 || A7_CL != 0 && mst == 2'd2 && blk) && tgt == T_MAIN && !we && !(DMA_PW != 0 && pw_v) && !wg_wait && !ua_wait
+                                                    && !wg_take && !pw_take && !sd_on && !ra_on);
+    always_ff @(posedge clk) if (!rst && em_go && !em_ok) $error("nds_fabric: BLK_ST 32: a request from S_GO that is not a miss");
+`ifdef FAB_EM_PROOF
+    always_comb assert (!em_go || em_ok);                                  // (sim/ds/dma_engine/holds.sh, by induction)
+    always_comb assert (!(e9 && mst == 2'd1 && st != S_IDLE) || st == S_GO && tgt == T_OAM && we);                     // (e9_go: S_IDLE next, without S_DONE's answer)
+    always_comb assert (!(ugw && st != S_IDLE) || tgt == T_IO && we);        // (dx_valid)
+    always_comb assert (!u || mst == 2'd0);                                // (what the induction needs)
+    always_comb assume (a9_gx == a9gx_a);                                  // (FQ3: checked in simulation)
+    always_comb assume (dm_dst[31:28] == 4'd0);                            // (sys_dma e_dst = {4'd0, ...})
+`ifdef FAB_EM_A9LOW
+    always_comb assume (!a9_req || a9_addr[31:28] == 4'd0);                // (with the old test: that no other term can break)
+`endif
+`endif
 `endif
 `ifndef ALTERA_RESERVED_QIS
     logic  pre_q;
@@ -1645,7 +2065,7 @@ module nds_fabric #(
     end
 `endif
     assign a9_rdata = pk && gxp_done ? gxp_rdata : rdata;
-    assign a7_ack   = done && mst == 2'd2;
+    assign a7_ack   = done && mst == 2'd2 && !(A7_CL != 0 && bl_more);
     assign a7_rdata = rdata;
     assign sn_ack   = (done && mst == 2'd3) || sd_st == SD_ACK;
     assign sn_rdata = sd_st == SD_ACK ? sd_rdata : rdata;
@@ -1653,6 +2073,10 @@ module nds_fabric #(
     wire   sd_mon     = sd_st == SD_ACK && sn_we;
     wire   bk_mon     = a9_wnext;                 // a block write's words, one by one
     assign mon_we     = (done && we && (A9_BW == 0 || !blk)) || sd_mon || bk_mon;
+    // The side path runs while another access waits for VRAM or I/O, and both can end in one clock. The other write is then not on mon_*:
+    // the ARM7's port drops all its lines (its own store to VRAM came back old from its load line). A later pulse would be too late for the
+    // ARM7's own store: its next load may hit in the clock after the answer
+    assign mon_two    = sd_mon && done && we;
     assign mon_master = sd_mon ? 2'd3 : mst;
     assign mon_cpu    = sd_mon ? 1'b1 : cpu;
     assign mon_addr   = sd_mon ? {sn_addr[31:2], 2'b00} : bk_mon ? {addr[31:5], bk, 2'b00} : addr;

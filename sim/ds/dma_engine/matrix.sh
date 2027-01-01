@@ -139,6 +139,8 @@ r nxw   $N VRP=5 A9WG=7 WGTEST=1 "1 3"
 r nxv0  $C VSTEST=1 "0 3"
 r nxv4  $C VRP=4 VSTEST=1 "0 3"
 r nxv5  $N VRP=5 VSTEST=1 "1 3"
+r nxfix $N VRP=5 PMM=36 PACE=15 "1 3"            # the DS's time from a fixed main RAM address (PACE bit 3); m_nxfix must miss the six fix_to rows
+r m_nxfix $N VRP=5 PMM=36 PACE=15 "1 3 FAB_FIXPACE_MUT"
 r m_nxv $C VRP=4 VSTEST=1 "0 3 FAB_VRR_MUT"
 r m_nxv2 $C VRP=4 VSTEST=1 "0 3 FAB_VRR2_MUT"
 r m_nxu $N VRP=5 A9WG=7 WGTEST=1 "1 3 FAB_UGO_MUT"

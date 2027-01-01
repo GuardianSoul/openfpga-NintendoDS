@@ -23,9 +23,38 @@ static u32 name_sum(void)
     }
     return dot ? cut : s;
 }
+// Files the Pocket did not load (0x04000F18 bits 4:2, core_top_ds fs_miss: bios9.bin, bios7.bin, firmware.bin). Both places for each are
+// optional to the Pocket (Assets/nds/common and its folder bios), so it says nothing itself: the top screen says which, and the DS
+// stays there. VRAM bank A as a bitmap (DISPCNT's VRAM display); nothing of the DS has started yet
+#include "font.h"
+static void line(u32 y, const char* t)
+{
+    for (u32 x = 16; *t; t++, x += 8)
+    {
+        u32 c = (u8)*t - 32;                                   // (the font: space to _)
+        for (u32 r = 0; r < 8; r++) for (u32 b = 0; b < 8; b++)
+            if (font8x8[c][r] << b & 0x80) R16(0x06800000u + 2 * ((y + r) * 256 + x + b)) = 0xFFFF;
+    }
+}
+static void missing(u32 m)
+{
+    R8(0x04000240u) = 0x80;
+    for (u32 i = 0; i < 256 * 192 * 2; i += 4) R32(0x06800000u + i) = 0x80008000;
+    line(40, "FILES MISSING:");
+    u32 y = 56;
+    if (m & 1) { line(y, "- BIOS9.BIN"); y += 12; }
+    if (m & 2) { line(y, "- BIOS7.BIN"); y += 12; }
+    if (m & 4) line(y, "- FIRMWARE.BIN");
+    line(108, "PUT THEM ON THE SD CARD IN"); line(120, "ASSETS/NDS/COMMON/BIOS"); line(132, "AND START THE CORE AGAIN.");
+    R32(0x04000304u) = 0x8203;
+    R32(0x04000000u) = 0x00020000;
+    for (;;) ;
+}
 static void program(void) { for (u32 i = 0; i < 0x800; i += 4) R32(SRAM9 + i) = R32(PROG9 + i); }
 void read9(void)
 {
+    u32 m = R32(CTL - 4) >> 2 & 7;
+    if (m) missing(m);
     struct list* l = LIST9;
     u32 len = F(0x10), tab = F(8), games = F(12);
     u32 start = R32(CTL - 4) & 2 ? 0 : RUNS;                // 0x04000F18 bit 1: the DS's own menu first

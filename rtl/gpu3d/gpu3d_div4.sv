@@ -24,6 +24,7 @@ module gpu3d_div4 #(
     output logic          busy,
     output logic          done,      // one-cycle pulse
     output logic [QB-1:0] q,
+    output logic [QB-1:0] qn,        // q as the step in hand leaves it: while busy, q of the next clock (MQ)
     output logic [DW-1:0] r
 );
     logic [DW-1:0] d_r;
@@ -57,6 +58,21 @@ module gpu3d_div4 #(
         step = t[DW+1] ? {1'b0, sh[DW-1:0]} : {1'b1, t[DW-1:0]};
     endfunction
 
+    logic [DW:0]   s;
+    logic [DW-1:0] rr;
+    logic [QB-1:0] qq;
+    logic [NL-1:0] nn;
+    always_comb begin
+        s = '0; rr = r; qq = q_r; nn = n_lo;
+        for (int i = 0; i < SPC; i++) begin
+            s  = step(rr, NH ? nbit(num, cnt, i) : nn[NL-1], d);
+            rr = s[DW-1:0];
+            qq = {qq[QB-2:0], s[DW]};
+            nn = NL'({nn, MQ ? s[DW] : 1'b0});
+        end
+    end
+    assign qn = MQ ? QB'(nn) : qq;
+
     always_ff @(posedge clk) begin
         done <= 1'b0;
         if (rst) busy <= 1'b0;
@@ -72,17 +88,6 @@ module gpu3d_div4 #(
             if ((num >> QB) >= NW'(den)) $error("gpu3d_div4: quotient overflow num=%h den=%h", num, den);
 `endif
         end else if (busy) begin
-            logic [DW:0] s;
-            logic [DW-1:0] rr;
-            logic [QB-1:0] qq;
-            logic [NL-1:0] nn;
-            rr = r; qq = q_r; nn = n_lo;
-            for (int i = 0; i < SPC; i++) begin
-                s  = step(rr, NH ? nbit(num, cnt, i) : nn[NL-1], d);
-                rr = s[DW-1:0];
-                qq = {qq[QB-2:0], s[DW]};
-                nn = NL'({nn, MQ ? s[DW] : 1'b0});
-            end
             r    <= rr;
             q_r  <= qq;
             n_lo <= nn;

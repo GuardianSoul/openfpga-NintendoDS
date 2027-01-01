@@ -87,6 +87,31 @@ module sys_ram32be #(
     end
 endmodule
 
+// 32-bit words with byte enables, zeros at power-up (nds_sys RGL).
+module sys_ram32bz #(
+    parameter int AW = 7
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [3:0]    be,
+    input  logic [AW-1:0] waddr,
+    input  logic [31:0]   wdata,
+    input  logic [AW-1:0] raddr,
+    output logic [31:0]   rdata
+);
+    (* ramstyle = "M10K" *) logic [3:0][7:0] mem [0:(1<<AW)-1];
+    initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            if (be[0]) mem[waddr][0] <= wdata[7:0];
+            if (be[1]) mem[waddr][1] <= wdata[15:8];
+            if (be[2]) mem[waddr][2] <= wdata[23:16];
+            if (be[3]) mem[waddr][3] <= wdata[31:24];
+        end
+        rdata <= mem[raddr];
+    end
+endmodule
+
 // 64-bit words in two 32-bit lanes with byte enables (the register copy).
 module sys_ram64be #(
     parameter int AW = 5
@@ -353,6 +378,23 @@ module sys_ram_mix #(
 endmodule
 
 // 32-bit words, four of them, with contents from the start (sys_math1's divisor halves and constants)
+// Eight words of which four are there from the start: 0 the 1, 2 zero, 3 ones (sys_math1 DN1; 1 and 5 are written)
+module sys_ram8i (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [2:0]  waddr,
+    input  logic [31:0] wdata,
+    input  logic [2:0]  raddr,
+    output logic [31:0] rdata
+);
+    (* ramstyle = "M10K" *) logic [31:0] mem [0:7];
+    initial begin for (int i = 0; i < 8; i++) mem[i] = 32'd0; mem[0] = 32'd1; mem[3] = 32'hFFFF_FFFF; end
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+        rdata <= mem[raddr];
+    end
+endmodule
+
 module sys_ram4i #(
     parameter logic [31:0] I0 = 32'd0, I1 = 32'd0, I2 = 32'd0, I3 = 32'd0
 ) (

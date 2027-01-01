@@ -33,9 +33,18 @@ module gpu3d_front #(
     // gpu3d_ram's simulation returns garbage then, so a bench that relied on it would differ); 0: M10K
     parameter bit ER_ML = 1,
     parameter bit EPS_ML = 1,
+    // ER1S (RAM_MOVE 131072; ER_ML 0 and SD1): u_er1 keeps w and z, 40 bits in one M10K for two; the other 20 live bits (coverage step, first vertex's x,
+    // texture flag) are in one MLAB, written and read in the same clocks
+    parameter bit ER1S = 0,
+    // EPS9: with RULES 256, u_eps without dx's bits 8:0 (39 bits, one M10K for two). The edge unit cuts its product's low nine bits then, so
+    // dx[8:0] is inc[8:0] where the edge is X-major and its side and direction differ (ep_inv), else 0. ep_inv is also what inverts dx in the
+    // only sum that takes those bits, the X-major length's: inc[8:0] + ~inc[8:0], or inc[8:0] + 0, never a carry. And a step inc is 0 or at
+    // least floor(2^18 / 255) = 1028, so its bits 26:10 tell 0. (Checked below: the bits, the sum and the step)
+    parameter bit EPS9 = 0,
     // VYS_M10K: the vertex y table u_vys (1 MLAB LAB in #886) in an M10K read at the entry and bank the
     // edge unit's walk reads next (gpu3d_edge vys_ra_n, vb_w after a_rel); 0: MLAB
     parameter bit VYS_M10K = 1,
+    parameter integer RULES = 0,      // gpu3d_raster RULES
     parameter bit FEAT_TOON = 1,      // 0: toon/highlight polygons draw as modulate (see gpu3d_raster)
     parameter bit FEAT_REAR = 0,      // the rear-plane bitmap: each line waits in S_REAR while gpu3d_raster writes it
     parameter bit FEAT_SHADOW = 1,    // 0: shadow-mask and shadow polygons are skipped (see gpu3d_raster)
@@ -84,6 +93,7 @@ module gpu3d_front #(
 ) (
     input  logic         clk,
     input  logic         rst,
+    input  logic         l230,          // the frame has 230 lines and not 192 (Fill Screen, docs/results/fill-230-20261231)
     input  logic [15:0]  dispcnt,
     input  logic         fill_all,     // DISP3DCNT bit 4 or 5 as the game wrote them, with the feature off or on: edges filled
     input  logic [4:0]   alpharef,
@@ -157,6 +167,27 @@ module gpu3d_front #(
     // case reads no other (the vertices arrive in order, 1 <= nv <= 10)
     logic [8:0]  vx0, vx1, vxl;
     logic        prev_mask;           // PrevIsShadowMask
+    localparam bit M16 = (RULES & 4096) != 0;
+    logic [1:0]  prev_m;              // M16: the last polygon of the shadow mode was a mask, for even and for odd lines, from frame to frame
+    wire         m_keep = M16 ? prev_m[y[0]] : prev_mask;
+    // RULES 131072 (WZ16): the depth of a W-buffered polygon is its pixels' 16-bit W, which the normalization moved by whole nibbles over all its
+    // vertices: p_wsh is their highest nibble in use, 5 to 0. It travels over the edge's W in z ({wsh, W}), so a span carries it at no cost
+    localparam bit WZ16 = (RULES & 131072) != 0;
+    localparam bit FACE = (RULES & 8192) != 0;       // (below, at ln_face)
+    localparam bit FPUSH = (RULES & 1048576) != 0;   // (with FACE)
+    localparam bit THIN = (RULES & 524288) != 0;     // an edge the fill rules leave out shows its pixels of alpha below 31 (A3I5, A5I3, blending on)
+    localparam bit Z23  = (RULES & 65536) != 0;      // Z-buffer depth at a span's ends without its lowest bit
+    logic [2:0]  p_wsh, q_wsh;
+    function automatic logic [2:0] nib_top(input [23:0] z);
+        nib_top = |z[23:20] ? 3'd5 : |z[19:16] ? 3'd4 : |z[15:12] ? 3'd3 : |z[11:8] ? 3'd2 : |z[7:4] ? 3'd1 : 3'd0;
+    endfunction
+    wire  [2:0]  v_wsh = nib_top(ps_vdata[40:17]);
+    always_ff @(posedge clk) if (WZ16 && vm_we)
+`ifdef G3D_WZS_MUT
+        p_wsh <= v_wsh;                                              // (mutant: the last vertex's alone)
+`else
+        if (vcnt == 4'd0 || v_wsh > p_wsh) p_wsh <= v_wsh;
+`endif
 
     // PP2 (EDGE2 with EP2): two EP2 pipelines, the left slope's (u_edge, u_edgeb)
     // and the right slope's (u_edge2a, u_edge2b), a polygon's two slopes at once;
@@ -236,6 +267,7 @@ module gpu3d_front #(
         if (a_tk) begin
             q_nv <= p_nv; q_vtop <= p_vtop; q_vbot <= p_vbot; q_dvl <= p_dvl; q_dvr <= p_dvr;
             q_dummy <= p_dummy; q_facing <= p_facing; q_wbuf <= p_wbuf; q_toon <= p_toon;
+            if (WZ16) q_wsh <= p_wsh;
         end
     wire [3:0]  k_nv   = (QB && !a_tk) ? q_nv   : p_nv;
     // In the queued single-edge path, vtop and dv are sampled only at start.
@@ -248,6 +280,7 @@ module gpu3d_front #(
     wire        k_dummy = (QB && !a_tk) ? q_dummy : p_dummy;
     wire        k_facing = (QB && !a_tk) ? q_facing : p_facing;
     wire        k_wbuf  = (QB && !a_tk) ? q_wbuf : p_wbuf;
+    wire [2:0]  k_wsh   = !WZ16 ? 3'd0 : (QB && !a_tk) ? q_wsh : p_wsh;
     wire        k_toon  = (QB && !a_tk) ? q_toon : p_toon;
 
     // ---------------- edge units ----------------
@@ -295,12 +328,12 @@ module gpu3d_front #(
     logic        e_dv_busy;
     logic [17:0] e_dv_q;
     logic        e_dv_mode;           // the edge unit asks for a wide quotient (DS_LIN17)
-    gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND),
+    gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND), .RULES(RULES),
                  .EXT_LROM(LROM2), .EXT_ROM(LROM2), .VREG(VREG), .STAGE(EP2 ? 1 : 0), .WL0(EP2 && FDB && !PP2), .HW(EW), .TOONR(TOONR), .YNW(YNW), .YP16(YP16), .BKW(VBW),
                  .EDGE_W_PACK(EDGE_W_PACK && EP2 && !PP2)) u_edge (
         .clk, .rst, .lr_addr(e_lr_addr), .lr_qx(e_lr_q), .rom_ao(e_rom_a), .rom_take(e_rom_take), .rom_n(e_rom_n), .rom_qx(e_rom_q),
         .vm_we, .vm_waddr, .vm_wdata(ps_vdata[115:0]),
-        .start(e_start), .side(e_start_side), .bank(vb_e), .y, .wbuf(k_wbuf), .aa(dispcnt[4]),
+        .start(e_start), .side(e_start_side), .bank(vb_e), .y, .wbuf(k_wbuf), .wsh(k_wsh), .aa(dispcnt[4]),
         .facing(k_facing), .dummy(k_dummy), .toon(DS_TOON && k_toon),
         .nv(k_nv), .vtop(k_vtop), .vbot(k_vbot),
         .dv(e_start_dv),
@@ -329,12 +362,12 @@ module gpu3d_front #(
         logic [EQB1-1:0] d1_q;
         gpu3d_div4 #(.NW(32 + YNW), .DW(25), .QB(EQB1), .SPC(EDIV4 ? 4 : 2)) u_div1 (
             .clk, .rst, .start(d1_start), .num(d1_num), .den(d1_den),
-            .busy(d1_busy), .done(d1_done), .q(d1_q), .r(d1_r));
-        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND),
+            .busy(d1_busy), .done(d1_done), .q(d1_q), .qn(), .r(d1_r));
+        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND), .RULES(RULES),
                      .EXT_LROM(1'b0), .EXT_ROM(1'b0), .VREG(VREG), .TOONR(TOONR), .YNW(YNW), .YP16(YP16)) u_edge1 (
             .clk, .rst, .lr_addr(), .lr_qx('0), .rom_ao(), .rom_take(), .rom_n(), .rom_qx('0),
             .vm_we, .vm_waddr, .vm_wdata(ps_vdata[115:0]),
-            .start(e_go), .side(1'b1), .bank(1'b0), .y, .wbuf(p_wbuf), .aa(dispcnt[4]),
+            .start(e_go), .side(1'b1), .bank(1'b0), .y, .wbuf(p_wbuf), .wsh(p_wsh), .aa(dispcnt[4]),
             .facing(p_facing), .dummy(p_dummy), .toon(DS_TOON && p_toon),
             .nv(p_nv), .vtop(p_vtop), .vbot(p_vbot), .dv(p_dvr),
             .dv_start(d1_start), .dv_num(d1_num), .dv_den(d1_den), .dv_req(d1_req), .dv_hold(d1_hold),
@@ -367,12 +400,12 @@ module gpu3d_front #(
     logic [15:0] ub_w;  logic [23:0] ub_z;  logic [4:0][16:0] ub_av;  logic [8:0] ub_rt;
     logic        b_it_we;  logic [3:0] b_it_k;  logic [16:0] b_it_v;   // stage 2's item writes
     generate if (EP2) begin : g_ep2
-        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND),
+        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND), .RULES(RULES),
                      .EXT_LROM(1'b1), .EXT_ROM(1'b1), .VREG(VREG), .STAGE(2), .PFE(FDB && !PP2), .HW(EW), .TOONR(TOONR), .YNW(YNW), .YP16(YP16), .BKW(VBW),
                      .EDGE_W_PACK(EDGE_W_PACK && !PP2)) u_edgeb (
             .clk, .rst, .lr_addr(), .lr_qx('0), .rom_ao(), .rom_take(), .rom_n(), .rom_qx('0),
             .vm_we, .vm_waddr, .vm_wdata(ps_vdata[115:0]),
-            .start(1'b0), .side(1'b0), .bank(1'b0), .y, .wbuf(1'b0), .aa(1'b0),
+            .start(1'b0), .side(1'b0), .bank(1'b0), .y, .wbuf(1'b0), .wsh(3'd0), .aa(1'b0),
             .facing(1'b0), .dummy(1'b0), .toon(1'b0), .nv('0), .vtop('0), .vbot('0), .dv('0),
             .dv_start(eb_dv_start), .dv_num(eb_dv_num), .dv_den(eb_dv_den), .dv_req(eb_dv_req), .dv_hold(eb_dv_hold),
             .dv_mode(eb_dv_mode), .dv_gnt(e_dv_gnt), .dv_busy(e_dv_busy), .dv_q(e_dv_q), .vys_ra(), .vys_ra_n(), .vys_q('0),
@@ -412,12 +445,12 @@ module gpu3d_front #(
         logic [EQB2-1:0] d2_q;
         gpu3d_div4 #(.NW(32 + YNW), .DW(25), .QB(EQB2), .SPC(EDIV4 ? 4 : 2)) u_div2 (
             .clk, .rst, .start(d2a_start || d2b_start), .num(d2a_start ? d2a_num : d2b_num),
-            .den(d2a_start ? d2a_den : d2b_den), .busy(d2_busy), .done(d2_done), .q(d2_q), .r(d2_r));
-        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND),
+            .den(d2a_start ? d2a_den : d2b_den), .busy(d2_busy), .done(d2_done), .q(d2_q), .qn(), .r(d2_r));
+        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND), .RULES(RULES),
                      .EXT_LROM(1'b0), .EXT_ROM(1'b0), .VREG(VREG), .STAGE(1), .HW(EW), .TOONR(TOONR), .YNW(YNW), .YP16(YP16), .BKW(VBW)) u_edge2a (
             .clk, .rst, .lr_addr(), .lr_qx('0), .rom_ao(), .rom_take(), .rom_n(), .rom_qx('0),
             .vm_we, .vm_waddr, .vm_wdata(ps_vdata[115:0]),
-            .start(a_go), .side(1'b1), .bank(vb_e), .y, .wbuf(k_wbuf), .aa(dispcnt[4]),
+            .start(a_go), .side(1'b1), .bank(vb_e), .y, .wbuf(k_wbuf), .wsh(k_wsh), .aa(dispcnt[4]),
             .facing(k_facing), .dummy(k_dummy), .toon(DS_TOON && k_toon),
             .nv(k_nv), .vtop(k_vtop), .vbot(k_vbot), .dv(k_dvr),
             .dv_start(d2a_start), .dv_num(d2a_num), .dv_den(d2a_den), .dv_req(d2a_req), .dv_hold(d2a_hold),
@@ -425,11 +458,11 @@ module gpu3d_front #(
             .busy(eu_b2), .fin(), .ho_valid(a2_ho_v), .ho_ready(a2_ho_rdy), .ho(a2_ho), .hi_valid(1'b0), .hi('0),
             .pfo_v(a2_pf_v), .pfo_idx(a2_pf_idx), .pfi_v(1'b0), .pfi_idx('0), .ho_res(a2_res), .it_we(), .it_k(), .it_v(),
             .inc(), .neg(), .xmaj(), .dx(), .xval(), .xlen(), .xcovinc(), .ylen(), .vbx(), .w(), .z(), .av(), .rt());
-        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND),
+        gpu3d_edge #(.DS_LIN17(DS_LIN17), .DS_LINZ(DS_LINZ), .DS_YPERSP(DS_YPERSP), .DS_TEXRND(DS_TEXRND), .RULES(RULES),
                      .EXT_LROM(1'b1), .EXT_ROM(1'b1), .VREG(VREG), .STAGE(2), .HW(EW), .TOONR(TOONR), .YNW(YNW), .YP16(YP16), .BKW(VBW)) u_edge2b (
             .clk, .rst, .lr_addr(), .lr_qx('0), .rom_ao(), .rom_take(), .rom_n(), .rom_qx('0),
             .vm_we, .vm_waddr, .vm_wdata(ps_vdata[115:0]),
-            .start(1'b0), .side(1'b0), .bank(1'b0), .y, .wbuf(1'b0), .aa(1'b0),
+            .start(1'b0), .side(1'b0), .bank(1'b0), .y, .wbuf(1'b0), .wsh(3'd0), .aa(1'b0),
             .facing(1'b0), .dummy(1'b0), .toon(1'b0), .nv('0), .vtop('0), .vbot('0), .dv('0),
             .dv_start(d2b_start), .dv_num(d2b_num), .dv_den(d2b_den), .dv_req(d2b_req), .dv_hold(d2b_hold),
             .dv_mode(d2b_mode), .dv_gnt(1'b1), .dv_busy(d2_busy), .dv_q(18'(d2_q[9:0])), .vys_ra(), .vys_ra_n(), .vys_q('0),
@@ -523,7 +556,7 @@ module gpu3d_front #(
     wire [9:0]  r_xlen = EP2 ? ub_xlen : u_xlen; wire [9:0] r_xcovinc = EP2 ? ub_xcovinc : u_xcovinc;
     wire [7:0]  r_ylen = EP2 ? ub_ylen : u_ylen; wire [8:0] r_vbx = EP2 ? ar_q[8:0] : u_vbx;
     wire [15:0] r_w = EP2 ? ub_w : u_w;          wire [23:0] r_z = EP2 ? ub_z : u_z;
-    wire [4:0][16:0] r_av = EP2 ? ub_av : u_av;  wire [8:0] r_rt = TOONR ? 9'd0 : EP2 ? ub_rt : u_rt;
+    wire [4:0][16:0] r_av = EP2 ? ub_av : u_av;  wire [8:0] r_rt = TOONR ? {8'd0, (RULES & 256) != 0 && (EP2 ? ub_rt[0] : u_rt[0])} : EP2 ? ub_rt : u_rt;   // (R_FD: [0] is W's half step)
     generate if (!PP2) begin : g_nar2 assign ar2 = '0; end endgenerate
     // the results the take copies into e1_* (the right slope's): PP2 the right
     // pipeline's, otherwise r_*
@@ -560,7 +593,7 @@ module gpu3d_front #(
     wire        rr_xmaj = QR ? rr_q[RRW-29] : r_xmaj;    wire [9:0] rr_xval = QR ? rr_q[RRW-30 -: 10] : r_xval;
     wire [9:0]  rr_xcovinc = QR ? rr_q[RRW-40 -: 10] : r_xcovinc;  wire [8:0] rr_vbx = QR ? rr_q[RRW-50 -: 9] : r_vbx;
     wire [15:0] rr_w = QR ? rr_q[RRW-59 -: 16] : r_w;   wire [23:0] rr_z = QR ? rr_q[RRW-75 -: 24] : r_z;
-    wire [8:0]  rr_rt = TOONR ? 9'd0 : QR ? rr_q[8:0] : r_rt;
+    wire [8:0]  rr_rt = TOONR ? {8'd0, (RULES & 256) != 0 && (QR ? rr_q[0] : r_rt[0])} : QR ? rr_q[8:0] : r_rt;
     wire [4:0][16:0] rr_av = PP2 ? ub2_av : r_av;  wire [31:0] rr_dx = PP2 ? ar2[50:19] : r_dx;
     wire [9:0]  rr_xlen = PP2 ? ub2_xlen : r_xlen;  wire [7:0] rr_ylen = PP2 ? ub2_ylen : r_ylen;
     // EP2 control: stage 1 takes the left slope when the bank is full, the
@@ -734,7 +767,7 @@ module gpu3d_front #(
 `endif
     wire hdr_dummy = hdr_top == hdr_bot;
     wire [HRW-1:0] hr_wd = {ps_data[31:0], ps_data[63:32], ps_data[76:64],
-                           hdr_first, hdr_last, ps_data[105], ps_data[106]};
+                           hdr_first, hdr_last, ps_data[105] || (FACE && hdr_dummy), ps_data[106]};   // (FACE: a polygon without height is front)
     wire            hr_we = st == S_HDR && ps_valid && ps_ready && ps_type == 2'd0;
     generate
     if (HDR_M10K) begin : g_hdr_m10k
@@ -798,6 +831,29 @@ module gpu3d_front #(
     // every edge writes all five, before it finishes) and read at {polygon,
     // at_k} by SS_ATTR, the only reader (g_avm)
     localparam bit AVM = EP2 && !ER_M10K;
+    // SD1 (the card's configuration): the span stage reads the edge records a side at a time where it uses them, not from copies: u_er0's
+    // output is the side's record in SS_EP to SS_EPW (as u_eps's), the left slope's in SS_FILL, the span's left end in SS_ATTR's first
+    // clock (its W and Z kept: ewl_q, ezl_q), its right end from there to SS_OUT. A polygon's right record is as safe as its left one until
+    // the next take: it is finished after it. And the fields stage 1 forms (inc, neg, xmaj, xval; dx, xlen, ylen) are written from its own
+    // registers the clock after the handover (ho_q), when b_side and the entry pointers stand for that edge already (the edge before
+    // was done in the handover's clock at the latest), not carried through stage 2. Same states, same clocks, same values where used
+    // (checked below)
+    localparam bit SD1 = QR && !PP2 && AVM && AVM_M10K && AVS_M10K != 0 && CV && EPH;
+    localparam bit E9 = EPS9 && (RULES & 256) != 0 && AVM && AVS_M10K != 0 && !PP2;
+    function automatic logic inc0(input [26:0] v);              // a step of 0
+`ifdef G3D_EPS9_Z_MUT
+        return E9 ? v[26:11] == 16'd0 : v == 27'd0;                 // (mutant: a bit too few)
+`else
+        return E9 ? v[26:10] == 17'd0 : v == 27'd0;
+`endif
+    endfunction
+    logic        ho_q;
+`ifdef G3D_HOE_MUT
+    assign ho_q = a_ho_v;                                       // (mutant: in the handover's clock)
+`else
+    always_ff @(posedge clk) ho_q <= a_ho_v && !rst;
+`endif
+    logic        er_sd, er_nx;                                  // u_er0's read: the side, and the next polygon's entry (below, at SS_FILL's)
     logic [16:0] avl_q, avr_q;        // AVM: attribute at_k of the left, right slope
     // AVM: likewise {dx, xlen, ylen} of both slopes, which only SS_EPS reads, one
     // slope at a time (ep_k ^ sw): one MLAB, entry {polygon, side} written as
@@ -850,9 +906,42 @@ module gpu3d_front #(
 `else
             wire [EQW:0] ra = s_take ? {1'b0, e_rn} : pre ? {1'b1, e_rn} : {1'b0, e_rp};
 `endif
-            gpu3d_ram #(.W(ERW - 135), .AW(EQW + 1), .STYLE(ER_ML ? "MLAB" : "M10K")) u_er0 (
-                .clk, .we(b_done), .waddr(b_side ? {1'b1, EQW'(rr_wp)} : {1'b0, e_wp}), .wdata(er_wd),
-                .raddr(ra), .rdata(er_n));
+            if (SD1) begin : g_sd1
+                wire [EQW:0] rd = {er_sd, er_nx ? e_rn : e_rp};
+                wire [EQW:0] wa = b_side ? {1'b1, EQW'(rr_wp)} : {1'b0, e_wp};
+                gpu3d_ram #(.W(39), .AW(EQW + 1), .STYLE(ER_ML ? "MLAB" : "M10K")) u_er0 (
+                    .clk, .we(ho_q), .waddr(wa), .wdata({u_inc, u_neg, u_xmaj, u_xval}), .raddr(rd), .rdata(er_n[106:68]));
+                localparam bit E1S = ER1S && !ER_ML;
+                localparam int E1W = E1S ? 40 : 68;
+                logic [E1W-1:0] er1_w, er1_r;
+                logic [27:0]    er2_r;
+                assign er1_w = E1W'(E1S ? 68'(er_wd[48:9]) : er_wd[67:0]);
+                gpu3d_ram #(.W(E1W), .AW(EQW + 1), .STYLE(ER_ML ? "MLAB" : "M10K")) u_er1 (
+                    .clk, .we(b_done), .waddr(wa), .wdata(er1_w), .raddr(rd), .rdata(er1_r));
+                if (E1S) begin : g_er2
+`ifdef G3D_E1S_MUT
+                    gpu3d_ram #(.W(28), .AW(EQW + 1), .STYLE("MLAB")) u_er2 (                        // (mutant: both sides in the left one's words)
+                        .clk, .we(b_done), .waddr({1'b0, wa[EQW-1:0]}), .wdata({er_wd[67:49], er_wd[8:0]}), .raddr(rd), .rdata(er2_r));
+`else
+                    gpu3d_ram #(.W(28), .AW(EQW + 1), .STYLE("MLAB")) u_er2 (
+                        .clk, .we(b_done), .waddr(wa), .wdata({er_wd[67:49], er_wd[8:0]}), .raddr(rd), .rdata(er2_r));
+`endif
+                end else begin : g_er1
+                    assign er2_r = '0;
+                end
+                assign er_n[67:0] = E1S ? {er2_r[27:9], 40'(er1_r), er2_r[8:0]} : 68'(er1_r);
+                // synthesis translate_off
+                // the record as one word, written as stage 2 finishes
+                logic [ERW-136:0] er_s;
+                gpu3d_ram #(.W(ERW - 135), .AW(EQW + 1), .STYLE("MLAB")) s_er0 (.clk, .we(b_done), .waddr(wa), .wdata(er_wd), .raddr(rd), .rdata(er_s));
+                always_ff @(posedge clk) if (!rst && (s_take || (ss != SS_IDLE && ss != SS_EPS)) && er_n !== er_s)
+                    $error("gpu3d_front SD1: state %0d, the edge record %027x, %027x", ss, er_n, er_s);
+                // synthesis translate_on
+            end else begin : g_one
+                gpu3d_ram #(.W(ERW - 135), .AW(EQW + 1), .STYLE(ER_ML ? "MLAB" : "M10K")) u_er0 (
+                    .clk, .we(b_done), .waddr(b_side ? {1'b1, EQW'(rr_wp)} : {1'b0, e_wp}), .wdata(er_wd),
+                    .raddr(ra), .rdata(er_n));
+            end
             assign er_rr = er_n;
         end else if (AVM_M10K) begin : g_m10k
             gpu3d_ram #(.W(ERW - 135), .AW(EQW), .STYLE("M10K")) u_er0 (
@@ -906,11 +995,31 @@ module gpu3d_front #(
     // pixel pipeline has one datapath (gpu3d_raster P22)
     logic [9:0]  l_cstart, r_cstart;
     logic        l_fill, r_fill;
+    logic [1:0]  s_thin;              // THIN: {right, left}, filled for its translucent pixels alone
     logic        ep_k;                // EdgeParams side being computed
     logic        ep_neg;              // its coverage numerator was negative
     logic        ep_sub;              // DS_AACOV: a Negative edge, numerator - 1
     // per attribute (r g b s t), left/right after the swap: one per cycle
     logic [2:0]  at_k;
+    logic [1:0]  a_rnd;               // RULES 16, 256
+    localparam bit R_FD = (RULES & 256) != 0;       // gpu3d_edge R_FD
+    // RULES 8192 (FACE): the side the line shows in the depth test, by its width: front where the left slope is not right of the right one; a
+    // back-facing polygon's where it is, or without width where the right slope is upright or both sides are one edge. (Without height: hr_wd)
+    logic        ln_face;
+    wire         fc_gt = e_xval[0] > e_xval[1];
+    wire         fc_z  = (e_xval[0] == e_xval[1] && inc0(e_inc[1])) || (e_inc[0] == e_inc[1] && e_neg[0] == e_neg[1] && e_vbx[0] == e_vbx[1]);
+    // FPUSH: the comparison takes an upright right edge a pixel further left, as it is drawn, unless both are upright (the DS's dstrip2 `facing`)
+`ifdef G3D_FPUSH_MUT
+    wire         fc_pu = FPUSH && e_xval[0] == e_xval[1] && inc0(e_inc[1]);                      // (mutant: beside an upright left edge too)
+`else
+    wire         fc_pu = FPUSH && e_xval[0] == e_xval[1] && inc0(e_inc[1]) && !inc0(e_inc[0]);
+`endif
+`ifdef G3D_FACE_MUT
+    always_ff @(posedge clk) if (ss == SS_FILL) ln_face <= s_facing ? !fc_gt : fc_gt;     // (mutant: a column without width is the back)
+`else
+    always_ff @(posedge clk) if (ss == SS_FILL) ln_face <= s_facing ? !fc_gt && !fc_pu : fc_gt || fc_z;
+`endif
+    logic [3:0]  own_q;               // RULES 4: the edges' {X-major, leaning left}, left and right, from SS_FILL (as ew0_q)
     logic [4:0]  a_alt;               // left < right
     logic [4:0][15:0] a_base;         // min(left, right), modulo 2^16
     logic [4:0][16:0] a_ad;           // |right - left|
@@ -929,7 +1038,7 @@ module gpu3d_front #(
         sp_a = $signed({2'b0, e_xval[0]});
         sp_b = $signed({2'b0, e_xval[1]});
         // right vertical edges are pushed 1px to the left
-        if (e_inc[1] == 0 && (e_inc[0] != 0 || sp_a != sp_b) && sp_b != 0) sp_b = sp_b - 12'sd1;
+        if (inc0(e_inc[1]) && (!inc0(e_inc[0]) || sp_a != sp_b) && sp_b != 0) sp_b = sp_b - 12'sd1;
         // sp_a > sp_b, with the -1 as the equal case, beside the compare and not before it (geo9 #4134: u_er0 -> the
         // -1 -> the compare -> u_eps's address, -0.279 ns): an unequal sp_a is above sp_b - 1 only where above sp_b
         // or equal to it
@@ -937,7 +1046,7 @@ module gpu3d_front #(
         sp_sw = e_xval[0] > e_xval[1];                                                   // (mutant: the equal case lost)
 `else
         sp_sw = e_xval[0] > e_xval[1] ||
-                (e_xval[0] == e_xval[1] && e_inc[1] == 0 && e_inc[0] != 0 && e_xval[1] != 0);
+                (e_xval[0] == e_xval[1] && inc0(e_inc[1]) && !inc0(e_inc[0]) && e_xval[1] != 0);
 `endif
 `ifndef SYNTHESIS
         if (sp_sw != (sp_a > sp_b)) sp_bad = 1'b1; else sp_bad = 1'b0;
@@ -1007,7 +1116,7 @@ module gpu3d_front #(
             // the swap SS_SP0 sets, sp_sw; SS_EPW: ep_k 1, the swap set). av_rp holds from the take to
             // the next, and stage 2 writes polygon av_wp's entries, not yet av_rp's (checked below)
             wire [4:0] av_ra2 = {av_rp, ss == SS_FILL ? 3'd1 : ss == SS_ATTR ? 3'(at_k + 3'd2) : 3'd0};
-            wire [2:0] ep_ra1 = {av_rp, ss == SS_SP0 ? sp_sw : !sw};
+            wire [2:0] ep_ra1 = {av_rp, SD1 ? ep_k ^ sw : ss == SS_SP0 ? sp_sw : !sw};     // (SD1: held from SS_EPS to SS_EPW)
             if (AVS_M10K == 2) begin : g_be
                 gpu3d_ram_be2 #(.W(17), .AW(5), .K(2)) u_avlr (.clk, .we0(av_we && !b_side), .we1(av_we && b_side),
                     .waddr(av_wa), .wdata(b_it_v), .raddr(av_ra2), .rdata0(avl_q), .rdata1(avr_q));
@@ -1020,12 +1129,27 @@ module gpu3d_front #(
                 always_ff @(posedge clk) begin avl_q <= avl_m; avr_q <= avr_m; end
             end
             // (two instances: the style strings differ in length, and a parameter from a ?: is the longer one's width)
-            if (EPS_ML) begin : g_epsml
-                gpu3d_ram #(.W(50), .AW(3), .STYLE("MLAB")) u_eps (.clk, .we(b_done), .waddr({av_wp, b_side}),
-                    .wdata({r_dx, r_xlen, r_ylen}), .raddr(ep_ra1), .rdata(eps_q));
+            wire [49:0] ep_w = SD1 ? {u_dx, u_xlen, u_ylen} : {r_dx, r_xlen, r_ylen};
+            if (E9) begin : g_eps9
+                logic [38:0] q;                                     // dx[30:9], xlen[8:0], ylen (dx[31] and xlen[9] are 0)
+                if (EPS_ML) begin : g_ml
+                    gpu3d_ram #(.W(39), .AW(3), .STYLE("MLAB")) u_eps (.clk, .we(SD1 ? ho_q : b_done), .waddr({av_wp, b_side}),
+                        .wdata({ep_w[48:27], ep_w[16:0]}), .raddr(ep_ra1), .rdata(q));
+                end else begin : g_mk
+                    gpu3d_ram #(.W(39), .AW(3), .STYLE("M10K, no_rw_check")) u_eps (.clk, .we(SD1 ? ho_q : b_done), .waddr({av_wp, b_side}),
+                        .wdata({ep_w[48:27], ep_w[16:0]}), .raddr(ep_ra1), .rdata(q));
+                end
+`ifdef G3D_EPS9_CUT_MUT
+                assign eps_q = {1'b0, q[38:18], 10'd0, 1'b0, q[16:0]};   // (mutant: dx's bit 9 lost too)
+`else
+                assign eps_q = {1'b0, q[38:17], 9'd0, 1'b0, q[16:0]};
+`endif
+            end else if (EPS_ML) begin : g_epsml
+                gpu3d_ram #(.W(50), .AW(3), .STYLE("MLAB")) u_eps (.clk, .we(SD1 ? ho_q : b_done), .waddr({av_wp, b_side}),
+                    .wdata(SD1 ? {u_dx, u_xlen, u_ylen} : {r_dx, r_xlen, r_ylen}), .raddr(ep_ra1), .rdata(eps_q));
             end else begin : g_epsm
-                gpu3d_ram #(.W(50), .AW(3), .STYLE("M10K, no_rw_check")) u_eps (.clk, .we(b_done), .waddr({av_wp, b_side}),
-                    .wdata({r_dx, r_xlen, r_ylen}), .raddr(ep_ra1), .rdata(eps_q));
+                gpu3d_ram #(.W(50), .AW(3), .STYLE("M10K, no_rw_check")) u_eps (.clk, .we(SD1 ? ho_q : b_done), .waddr({av_wp, b_side}),
+                    .wdata(SD1 ? {u_dx, u_xlen, u_ylen} : {r_dx, r_xlen, r_ylen}), .raddr(ep_ra1), .rdata(eps_q));
             end
 `ifndef SYNTHESIS
             // synthesis translate_off
@@ -1042,7 +1166,14 @@ module gpu3d_front #(
                 if (ss == SS_ATTR && at_k < 3'd5 && (avl_q != avl_s || avr_q != avr_s))
                     $error("gpu3d_front AVS: attribute %0d of polygon %0d: M10K %05x %05x, MLAB %05x %05x",
                            at_k, av_rp, avl_q, avr_q, avl_s, avr_s);
-                if (ss == SS_EPS && eps_q != eps_s)
+                if (E9 && (SD1 ? ss == SS_EP || ss == SS_EPM || ss == SS_EPW : ss == SS_EPS)) begin
+                    if (eps_s[49] || eps_s[17]) $error("gpu3d_front EPS9: dx %08x, xlen %0d", eps_s[49:18], eps_s[17:8]);
+                    if ({eps_q[48:27], eps_q[16:0]} != {eps_s[48:27], eps_s[16:0]}) $error("gpu3d_front EPS9: u_eps {%0d, %0d}: %013x for %013x", av_rp, ep_k ^ sw, eps_q, eps_s);
+                    if (SD1 && eps_s[26:18] != (ep_inv ? ps_inc[8:0] : 9'd0)) $error("gpu3d_front EPS9: dx's low bits %03x, the step's %03x, taken %b", eps_s[26:18], ps_inc[8:0], ep_inv);
+                    if (SD1 && 10'((28'(ps_inc) + 28'(eps_s[35:18] ^ {18{ep_inv}})) >> 18) != ls9[18:9]) $error("gpu3d_front EPS9: the length's sum");
+                    if (SD1 && ps_inc != 27'd0 && ps_inc[26:10] == 17'd0) $error("gpu3d_front EPS9: a step of %0d", ps_inc);
+                end
+                if (!E9 && (SD1 ? ss == SS_EP || ss == SS_EPM || ss == SS_EPW : ss == SS_EPS) && eps_q != eps_s)
                     $error("gpu3d_front AVS: u_eps {%0d, %0d}: M10K %013x, MLAB %013x", av_rp, ep_k ^ sw, eps_q, eps_s);
             end
             // synthesis translate_on
@@ -1069,8 +1200,27 @@ module gpu3d_front #(
     wire  [23:0] ez0 = (QR && !PP2 && AVM_M10K) ? ez0_q : e_z[0];
     wire  [9:0]  ec0 = (QR && !PP2 && AVM_M10K) ? ec0_q : e_xcovinc[0];
     always_ff @(posedge clk) if (ss == SS_FILL) begin ew0_q <= e_w[0]; ez0_q <= e_z[0]; ec0_q <= e_xcovinc[0]; end
-    wire  [15:0] wl = sw ? e_w[1] : ew0, wr = sw ? ew0 : e_w[1];
-    wire  [23:0] zl = sw ? e_z[1] : ez0, zr = sw ? ez0 : e_z[1];
+    // (RULES 8388608: a steep right edge's second bit says that it is upright; RULES 32768 looks at it for a flat one alone)
+    localparam bit EMP = (RULES & 8388608) != 0;
+    always_ff @(posedge clk) if ((RULES & 4) != 0 && ss == SS_FILL)
+`ifdef G3D_EMPU_MUT
+        own_q <= {e_xmaj[sw], e_neg[sw], e_xmaj[!sw], e_neg[!sw]};                                               // (mutant: leaning left, not upright)
+`else
+        own_q <= {e_xmaj[sw], e_neg[sw], e_xmaj[!sw], EMP && !e_xmaj[!sw] ? inc0(e_inc[!sw]) : e_neg[!sw]};
+`endif
+    logic [15:0] ewl_q;               // SD1: the span's left end, from SS_ATTR's first clock
+    logic [23:0] ezl_q;
+    always_ff @(posedge clk) if (ss == SS_ATTR && at_k == 3'd0) {ewl_q, ezl_q} <= er_rr[48:9];
+    // R_FD: the ends' half steps of W, as their W above
+    logic         eh0_q, ehl_q;
+    always_ff @(posedge clk) begin
+        if (ss == SS_FILL) eh0_q <= e_rt[0][0];
+        if (ss == SS_ATTR && at_k == 3'd0) ehl_q <= er_rr[0];
+    end
+    wire          eh0 = (QR && !PP2 && AVM_M10K) ? eh0_q : e_rt[0][0];
+    wire          hl = SD1 ? ehl_q : sw ? e_rt[1][0] : eh0, hr = SD1 ? er_rr[0] : sw ? eh0 : e_rt[1][0];
+    wire  [15:0] wl = SD1 ? ewl_q : sw ? e_w[1] : ew0, wr = SD1 ? er_rr[48:33] : sw ? ew0 : e_w[1];
+    wire  [23:0] zl = SD1 ? ezl_q : sw ? e_z[1] : ez0, zr = SD1 ? er_rr[32:9] : sw ? ez0 : e_z[1];
     logic [9:0]  xdiffx;
     logic [22:0] xrecipx;
     logic        linx;
@@ -1117,12 +1267,23 @@ module gpu3d_front #(
     logic [7:0]  ep_ylen;
     logic        ep_go;               // coverage division needed
     logic        ep_negn_c;
-    // the slope EdgeParams uses (ep_k ^ sw), registered in SS_EPS
-    logic signed [31:0] ps_dx;
-    logic [26:0] ps_inc;
-    logic        ps_neg, ps_xmaj;
-    logic [9:0]  ps_xlen;
-    logic [7:0]  ps_ylen;
+    // the slope EdgeParams uses (ep_k ^ sw), registered in SS_EPS (SD1: the memories' outputs)
+    logic signed [31:0] pq_dx;
+    logic [26:0] pq_inc;
+    logic        pq_neg, pq_xmaj;
+    logic [9:0]  pq_xlen;
+    logic [7:0]  pq_ylen;
+    wire signed [31:0] ps_dx = SD1 ? $signed(eps_q[49:18]) : pq_dx;
+    wire  [26:0] ps_inc  = SD1 ? er_rr[106:80] : pq_inc;
+    wire         ps_neg  = SD1 ? er_rr[79] : pq_neg, ps_xmaj = SD1 ? er_rr[78] : pq_xmaj;
+    wire  [9:0]  ps_xlen = SD1 ? eps_q[17:8] : pq_xlen;
+    wire  [7:0]  ps_ylen = SD1 ? eps_q[7:0] : pq_ylen;
+`ifdef G3D_EPS9_K_MUT
+    wire         ep_inv  = ps_xmaj && ps_neg;                                      // (mutant: the side left out)
+`else
+    wire         ep_inv  = ps_xmaj && (ep_k ^ sw ^ ps_neg);
+`endif
+    wire  [18:0] ls9     = 19'(ps_inc[26:9]) + 19'(ps_dx[17:9] ^ {9{ep_inv}});     // EPS9: the length's sum from bit 9 up
     always_comb begin
         begin
             logic sel, sd;
@@ -1148,24 +1309,40 @@ module gpu3d_front #(
 `ifdef G3D_EPLEN_MUT
             lsum = 28'(ps_inc) + 28'(dx[17:0]);                                      // (mutant: L never inverted)
 `else
-            lsum = 28'(ps_inc) + 28'(dx[17:0] ^ {18{ps_xmaj && (sd ^ ps_neg)}});
+            lsum = E9 ? {ls9, 9'd0} : 28'(ps_inc) + 28'(dx[17:0] ^ {18{ep_inv}});
 `endif
             if (ps_xmaj) begin
                 if (!sw || sd) len = 13'(lsum[27:18]);
                 startx = 13'(dx >>> 18);
                 if (ps_neg) startx = $signed({3'b0, ps_xlen}) - startx;
                 if (sd)         startx = startx - len + 13'sd1;
+                if (R_COV) begin
+                    startx = 13'(dx >>> 18);
+                    if (sd) startx = ps_neg ? startx + len - 13'sd1 : startx - len + 13'sd1;      // (leaning left one more down: at ma_r)
+                end
                 ep_len_c = sw ? 12'sd1 : 12'(len);
                 cn = $signed({startx, 10'b0}) + (DS_AACOV ? 25'sh200 : 25'sh1FF);
                 ep_negn_c = cn < 0;
                 ep_cn_c = 25'((cn < 0) ? -cn : cn);
-                ep_sx_c = startx[12] ? ~startx[11:0] : startx[11:0];
+                ep_sx_c = startx[12] && !R_COV ? ~startx[11:0] : startx[11:0];
                 ep_covx_c = 1'b1;
             end else begin
-                if (ps_inc == 0) cov = sw ? 6'd0 : 6'd31;
+`ifdef G3D_DOT_MUT
+                if (ps_inc == 0) cov = sw ? 6'd0 : 6'd31;                                // (mutant: a polygon without height is covered)
+`else
+                if (inc0(ps_inc)) cov = sw || (R_FD && ps_ylen == 8'd0) ? 6'd0 : 6'd31;   // (R_FD: a polygon without height is not covered)
+`endif
                 else begin
                     c = ((dx >>> 9) + (inc >>> 10)) >>> 4;
-                    if (DS_AAYCOV ? lsum[27:19] != 9'd0 || (lsum[18] && lsum[17:0] != 18'd0)   // L + inc > 2^18
+                    // R_FD: 45 degrees (inc 2^18) is half covered; else full where the edge reaches the next pixel (dx has its 9 lowest bits
+                    // clear: gpu3d_edge)
+                    if (R_FD) begin
+`ifdef G3D_AAY_MUT
+                        if (lsum[27:18] != 10'd0) c = 32'sd31;           // (mutant: 45 degrees as the others)
+`else
+                        if (lsum[18]) c = ps_inc[18] ? 32'sd15 : 32'sd31;
+`endif
+                    end else if (DS_AAYCOV ? lsum[27:19] != 9'd0 || (lsum[18] && lsum[17:0] != 18'd0)   // L + inc > 2^18
                                   : (c >>> 5) != (dx >>> 18)) c = 32'sd31;
                     cov = {1'b0, c[4:0]};
                     if (sw) begin if (sd ^ ps_neg)    cov = 6'd31 - cov; end
@@ -1188,22 +1365,114 @@ module gpu3d_front #(
     logic        ep_negl;                 // EPF: the left side's numerator was negative
     logic        ep_gol;                  // ... and its coverage divided (ep_go)
     logic [31:0] ed_num, ed_q;
+    logic [19:0] ed_qn;                   // RULES 32: the quotient a clock early (while it is divided, as the step in hand leaves it)
     logic [9:0]  ed_den, ed_r;
     // the coverage numerator, |cn| * ylen -+ 1 (DS_AACOV: on Negative edges, toward zero), formed from the registers
     // SS_EP set, which hold until the divider takes it the clock after SS_EPM; RECIP (no linear divisions) loads it
     // into the divider without the ed_num register
-    wire  [7:0]  ep_ylw = EPH ? ps_ylen : ep_ylen;
-    wire         ep_sbw = EPH ? DS_AACOV && ps_neg : ep_sub;
-    wire  [9:0]  ed_dnw = EPH ? ps_xlen : ed_den;
+    // (SD1: all of them from SS_EP's registers, as ps_* are the memories' outputs there (-0.153 ns through the product into the divider,
+    // #4676). So with SD1 the operands are ep_sx, ep_neg, ep_sub, ep_ylen, ed_den, all loaded in SS_EP: build_ds.sh gives them two clocks)
+    wire  [7:0]  ep_ylw = EPH && !SD1 ? ps_ylen : ep_ylen;
+    wire         ep_sbw = EPH && !SD1 ? DS_AACOV && ps_neg : ep_sub;
+    wire  [9:0]  ed_dnw = EPH && !SD1 ? ps_xlen : ed_den;
+    // RULES 32 (NDS_MiSTer): the X-major coverage start is (2 S + 1) * ceil(2^19 * ylen / xlen) / 2^10, S the edge's first pixel in this
+    // line (leaning left: the one before), inverted on an edge leaning left. A 20-bit quotient (ten clocks, not sixteen), then the product
+    localparam bit R_COV = (RULES & 32) != 0;
+    // RULES 1: Z along the span in whole steps, floor((|zr - zl| / 2) / xdiff) * 2 a pixel, on the coverage's multiplier while the attributes
+    // are read (SS_ATTR). ZK is the clock from which both ends are there: in it the descriptor's own difference gives the sign, in the next one
+    // zr + ~zl + (sign ? 0 : 1), which is |zr - zl| or its complement; then the two halves of the table's reciprocal, floor(|d| R / 2^38).
+    // Their sum leaves the product's 8 lowest bits out and adds one above them, for widths to 512 the same (sim/gpu3d/zstep.cpp). In SS_OUT the
+    // same adder passes the step and its sign to the descriptor, or a W-buffered span's difference
+    // The multiplier's operands have registers, in the DSP block (#4704: from the table through the multiplier and the sum -1.7 ns): they load in
+    // ZK + 2 and 3, the products are there in ZK + 3 and 4, the last one in SS_ATTR or SS_RCP. The coverage's quotient comes from the divider's
+    // last step itself (qn), so its product is there in the clock that reads it, as without the registers
+    localparam bit R_ZX = (RULES & 1) != 0;
     wire  [31:0] ep_adj = !ep_sbw ? 32'd0 : ep_neg ? 32'd1 : 32'hFFFF_FFFF;
     // DS_AACOV: (S' << 10) * ylen + (ylen << 9) = ((2S' + 1) * ylen) << 9, the one product (13 x 8) in a DSP block
     // (its room taken from adders put back in logic: nds_spi, sys_dma, sound, nds_cart)
     logic [20:0] ep_sxy;
+    logic [9:0]  ep_cov;                  // RULES 32: the coverage start
+`ifdef G3D_ZXK_MUT
+    localparam logic [2:0] ZK = 3'd0;                                    // (mutant: with SD1 the left end twice)
+`else
+    localparam logic [2:0] ZK = SD1 ? 3'd1 : 3'd0;
+`endif
+    logic        zs_neg;                  // RULES 1: zr < zl (0 until SS_ATTR's clock ZK is over)
+    logic [23:0] zs_a, zs_s;              // |zr - zl|, or its complement (zs_neg); the step (its first half's product before)
+    wire         zs_o = R_ZX && ss != SS_ATTR && !s_wbuf;
+`ifdef G3D_ZXC_MUT
+    wire         zs_c = 1'b1;                                            // (mutant: a falling step's difference one off)
+`else
+    wire         zs_c = !(R_ZX && ss == SS_ATTR && zs_neg);
+`endif
+    // RULES 65536: a Z-buffered span's ends lose their lowest bit before the step is taken from them
+`ifdef G3D_Z23_MUT
+    wire         z_b0 = !Z23;                                            // (mutant: the W-buffer's too)
+`else
+    wire         z_b0 = !Z23 || s_wbuf;
+`endif
+    wire  [23:0] zl_e = {zl[23:1], zl[0] && z_b0}, zr_e = {zr[23:1], zr[0] && z_b0};
+    wire  [24:0] zs_d = (zs_o ? {zs_neg, zs_s[22:0], 1'b0} : {1'b0, zr_e}) + (zs_o ? 25'd0 : ~{1'b0, zl_e}) + 25'(!zs_o && zs_c);
+    generate if (R_COV || R_ZX) begin : g_epm
+        logic signed [24:0] ma;
+        logic signed [20:0] mb;
+        logic signed [24:0] ma_r;
+        logic signed [20:0] mb_r;
+        always_ff @(posedge clk) begin ma_r <= ma; mb_r <= mb; end
+        (* multstyle = "dsp" *) wire signed [45:0] mp = ma_r * mb_r;
+        wire  zs_on = R_ZX && ss == SS_ATTR;
+`ifdef G3D_ZXP_MUT
+        wire  zs_p1 = ss == SS_ATTR && at_k == ZK + 3'd2, zs_p2 = ss == SS_ATTR && at_k == ZK + 3'd3;      // (mutant: the products a clock early)
+`else
+        wire  zs_p1 = ss == SS_ATTR && at_k == ZK + 3'd3, zs_p2 = (ss == SS_ATTR || ss == SS_RCP) && at_k == ZK + 3'd4;
+`endif
+`ifdef G3D_COVL_MUT
+        wire  [11:0] ep_s1 = ep_sx;                                      // (mutant: leaning left not one down)
+`else
+        wire  [11:0] ep_s1 = ep_sx - 12'(ps_neg);                        // (ps_neg holds in SS_EPW, its last clock too)
+`endif
+        always_comb begin
+            ma = R_COV ? 25'($signed({ep_s1, 1'b1})) : 25'({ep_sx, 1'b1});
+`ifdef G3D_COVQ_MUT
+            mb = R_COV ? {1'b0, ed_q[19:0]} : 21'(ep_ylw);               // (mutant: the divider's register, a step short)
+`else
+            mb = R_COV ? {1'b0, ed_qn} : 21'(ep_ylw);
+`endif
+            if (zs_on) begin
+                ma = 25'(zs_a ^ {24{zs_neg}});
+                mb = 21'(at_k[0] == ZK[0] ? lr_q[18:0] : lr_q[37:19]);
+            end
+        end
+        assign ep_sxy = mp[20:0];
+`ifdef G3D_COV_MUT
+        assign ep_cov = mp[19:10];                                       // (mutant: never inverted)
+`else
+        assign ep_cov = mp[19:10] ^ {10{ps_neg}};
+`endif
+`ifdef G3D_ZXR_MUT
+        wire  [34:0] zs_sum = mp[42:8] + 35'(zs_s[23:8] & {16{zs_p2}});             // (mutant: nothing for the bits left out)
+`elsif G3D_ZX_MUT
+        wire  [34:0] zs_sum = mp[42:8] + 35'd1;                          // (mutant: the first half's product lost)
+`else
+        wire  [34:0] zs_sum = mp[42:8] + 35'(zs_s[23:8] & {16{zs_p2}}) + 35'd1;
+`endif
+        always_ff @(posedge clk) if (R_ZX) begin
+            if (ss == SS_FILL) zs_neg <= 1'b0;
+            else if (ss == SS_ATTR && at_k == ZK) zs_neg <= zs_d[24];
+            if (ss == SS_ATTR && at_k == ZK + 3'd1) zs_a <= zs_d[23:0];
+            if (zs_p1 || zs_p2) zs_s <= zs_sum[34:11];
+        end
+        // synthesis translate_off
+        initial if ((R_COV || R_ZX) && (!RECIP || !DS_AACOV || EPF || AREA) || R_ZX && !(SPAN_ENDPOINTS && DS_LINZ)) $error("gpu3d_front: RULES 1 and 32 need RECIP, DS_AACOV, endpoints");
+        // synthesis translate_on
+    end else begin : g_epm0
+    assign ep_cov = '0; assign zs_a = '0; assign zs_s = '0; assign zs_neg = 1'b0;
 `ifdef G3D_EPN_MUT
     gpu3d_muld #(.AW(13), .BW(8)) u_epmul (.a({ep_sx, 1'b0}), .b(ep_ylw), .p(ep_sxy));   // (mutant: ylen << 9 dropped)
 `else
     gpu3d_muld #(.AW(13), .BW(8)) u_epmul (.a({ep_sx, 1'b1}), .b(ep_ylw), .p(ep_sxy));
 `endif
+    end endgenerate
     wire  [31:0] ep_num = DS_AACOV ? (32'(ep_sxy) << 9) + ep_adj
                                    : 32'(ep_cn) * 32'(ep_ylw) + ep_adj;
     wire  [31:0] ed_numw = RECIP ? ep_num : ed_num;
@@ -1219,6 +1488,7 @@ module gpu3d_front #(
         assign ed_r = sh_r[9:0];
         assign e_dv_busy = ed_busy;
         assign e_dv_q = ed_q[17:0];
+        assign ed_qn = '0;
         assign e_dv_gnt = dv_own == 2'd1 || (dv_own == 2'd0 && e_dv_req);
         assign f_dv_gnt = dv_own == 2'd2 || (dv_own == 2'd0 && !e_dv_req && f_dv_req);
         always_ff @(posedge clk) begin
@@ -1251,20 +1521,24 @@ module gpu3d_front #(
             logic [EQB-1:0] e_q10;
             gpu3d_div4 #(.NW(32 + YNW), .DW(25), .QB(EQB), .SPC(EDIV4 ? 4 : 2)) u_div (
                 .clk, .rst, .start(e_dv_start), .num(e_dv_num), .den(e_dv_den),
-                .busy(e_dv_busy), .done(e_dv_done), .q(e_q10), .r(e_dv_r));
+                .busy(e_dv_busy), .done(e_dv_done), .q(e_q10), .qn(), .r(e_dv_r));
             assign e_dv_q = 18'(e_q10[9:0]);
         end
         // (EPH: the numerator holds too (SS_EP's registers, set again only after SS_EPW sees it done), and only the
         // quotient's low 10 bits are read: the coverage start, cq[9:0])
-        gpu3d_div4 #(.NW(32), .DW(10), .QB(32), .SPC(EPF ? 4 : 2), .MQ(1'b1), .DH(EPH), .NH(EPH), .QL(EPH ? 10 : 32)) u_epdiv (
-            .clk, .rst, .start(ed_start), .num(ed_numw), .den(ed_dnw),
-            .busy(ed_busy), .done(ed_done), .q(ed_q), .r(ed_r));
+        // (one instance outside any inner block: build_ds.sh gives its operands two clocks by its name, g_dsep.u_epdiv)
+        localparam int CNW = R_COV ? 28 : 32, CQB = R_COV ? 20 : 32;
+        logic [CQB-1:0] cq_w, cq_n;
+        gpu3d_div4 #(.NW(CNW), .DW(10), .QB(CQB), .SPC(EPF ? 4 : 2), .MQ(1'b1), .DH(EPH), .NH(EPH && !R_COV), .QL(EPH && !R_COV ? 10 : CQB)) u_epdiv (
+            .clk, .rst, .start(ed_start), .num(CNW'(R_COV ? {5'd0, ep_ylw, 9'd0, 10'(ed_dnw - 10'd1)} : ed_numw)), .den(ed_dnw),
+            .busy(ed_busy), .done(ed_done), .q(cq_w), .qn(cq_n), .r(ed_r));
+        assign ed_q = 32'(cq_w); assign ed_qn = 20'(cq_n);
         if (EPF) begin : g_epd2
             logic ed2_done;
             logic [9:0] ed2_r;
             gpu3d_div4 #(.NW(32), .DW(10), .QB(32), .SPC(4), .MQ(1'b1)) u_epdiv2 (
                 .clk, .rst, .start(ed2_start), .num(ed_numw), .den(ed_dnw),
-                .busy(ed2_busy), .done(ed2_done), .q(ed2_q), .r(ed2_r));
+                .busy(ed2_busy), .done(ed2_done), .q(ed2_q), .qn(), .r(ed2_r));
         end else begin : g_epd1
             assign ed2_busy = 1'b0; assign ed2_q = '0;
         end
@@ -1292,7 +1566,7 @@ module gpu3d_front #(
             $error("gpu3d_front TSP: a coverage start of %0d, registered %0d", ep_k ? ~ep_cov5_c : ep_cov5_c, cy_r);
         // synthesis translate_on
         always_comb begin
-            cq = ep_neg ? -ed_q : ed_q;
+            cq = R_COV ? 32'(ep_cov) : ep_neg ? -ed_q : ed_q;
             if (cq[9:0] == 10'h3FF) cq[9:0] = 10'd0;
 `ifdef G3D_YCOV_MUT
             cs = ep_covx_c ? cq[9:0] : {ep_cov5_c, 5'd0};                          // (mutant: the right side's not inverted)
@@ -1301,7 +1575,7 @@ module gpu3d_front #(
 `endif
         end
         gpu3d_lram #(.W(20), .AW(CIW + 1)) u_cv (.clk, .we(ss == SS_EPW && !ed_start && !ed_busy), .waddr({cv_n, ep_k}),
-            .wdata({cs, (ep_k ^ sw) ? e_xcovinc[1] : e_xcovinc[0]}), .raddr(cv_ra[CIW:0]), .rdata(cv_q));
+            .wdata({cs, SD1 ? er_rr[67:58] : (ep_k ^ sw) ? e_xcovinc[1] : e_xcovinc[0]}), .raddr(cv_ra[CIW:0]), .rdata(cv_q));
         always_ff @(posedge clk) if (rst) cv_n <= '0; else if (fe_wr) cv_n <= cv_n + 1'b1;
     end else begin : g_ncv
         assign cv_q = '0;
@@ -1344,10 +1618,52 @@ module gpu3d_front #(
     // W at the span ends, after the swap (for the linear test in SS_FILL)
     wire [15:0] wl_c = sw ? e_w[1] : e_w[0];
     wire [15:0] wr_c = sw ? e_w[0] : e_w[1];
-    wire  s_drop = s_ismask && (s_wire ? 5'd31 : s_alpha) <= alpharef;   // masks test alpha once per line
+    // masks test alpha once per line (M16: never; and a shadow of alpha 0 shows nothing)
+`ifdef G3D_M16_SA0_MUT
+    wire  s_drop = s_ismask && (s_wire ? 5'd31 : s_alpha) <= alpharef;
+`else
+    wire  s_drop = M16 ? FEAT_SHADOW && s_attr[5:4] == 2'd3 && !s_ismask && s_wire : s_ismask && (s_wire ? 5'd31 : s_alpha) <= alpharef;
+`endif
     // xs + l_len and xe + 1: registered in SS_ATTR's first clock (p_l1, p_xe1), and SS_FILL's
     // fill test compares the same two sums (unswapped there: fx_s0 = xs, fx_e0 = xe)
     wire signed [11:0] xs_l1 = xs + l_len, xe_p1 = xe + 12'sd1;
+
+    // synthesis translate_off
+    logic linx_s;
+    always_ff @(posedge clk) begin
+        if (ss == SS_FILL) linx_s <= (e_w[0] == e_w[1]) && (e_w[0][6:0] == 7'd0);
+        if (SD1 && !rst) begin
+            if ((ss == SS_EP || ss == SS_EPM || ss == SS_EPW) && {ps_inc, ps_neg, ps_xmaj} != {pq_inc, pq_neg, pq_xmaj})
+                $error("gpu3d_front SD1: side %0d's slope %h, %h", ep_k ^ sw, ps_inc, pq_inc);
+            if ((ss == SS_RCP || ss == SS_OUT) && {wl, wr, zl, zr} != (sw ? {e1_w, ew0_q, e1_z, ez0_q} : {ew0_q, e1_w, ez0_q, e1_z}))
+                $error("gpu3d_front SD1: the span's ends w %h %h z %h %h", wl, wr, zl, zr);
+            if ((ss == SS_EPM || ss == SS_EPW) && {ep_sub, ep_ylen, ed_den} != {DS_AACOV && ps_neg, ps_ylen, ps_xlen})
+                $error("gpu3d_front SD1: the coverage's sign, ylen, xlen %b %0d %0d, %b %0d %0d", ep_sub, ep_ylen, ed_den, ps_neg, ps_ylen, ps_xlen);
+            if (ss == SS_OUT && linx != linx_s) $error("gpu3d_front SD1: a linear span %b, %b", linx, linx_s);
+        end
+    end
+    // synthesis translate_on
+    // SD1: what u_er0 gives next clock
+    always_comb begin
+        case (ss)
+            SS_IDLE: er_sd = !s_take;                           // the next polygon's right record; at the take its left one
+            SS_EPS, SS_EP, SS_EPM: er_sd = ep_k ^ sw;
+            SS_EPW:  er_sd = (ed_start || ed_busy) && (ep_k ^ sw);     // (its last clock: the left one)
+`ifdef G3D_SD_MUT
+            SS_FILL: er_sd = !sw;                               // (mutant: the span's other end)
+`else
+            SS_FILL: er_sd = sw;
+`endif
+            SS_ATTR, SS_RCP: er_sd = !sw;
+            SS_OUT:  er_sd = s_drop || fe_wr || !sw;
+            default: er_sd = 1'b0;                              // (SS_SP0)
+        endcase
+`ifdef G3D_RR_MUT
+        er_nx = ss == SS_IDLE && s_take;                        // (mutant: this polygon's right record)
+`else
+        er_nx = ss == SS_IDLE || (ss == SS_OUT && (s_drop || fe_wr));
+`endif
+    end
 
     always_ff @(posedge clk) begin
         ed_start <= 1'b0;
@@ -1378,9 +1694,9 @@ module gpu3d_front #(
             ss <= SS_EPS;
         end
         SS_EPS: begin
-            ps_dx <= AVM ? eps_q[49:18] : e_dx[ep_k ^ sw]; ps_inc <= e_inc[ep_k ^ sw];
-            ps_neg <= e_neg[ep_k ^ sw]; ps_xmaj <= e_xmaj[ep_k ^ sw];
-            ps_xlen <= AVM ? eps_q[17:8] : e_xlen[ep_k ^ sw]; ps_ylen <= AVM ? eps_q[7:0] : e_ylen[ep_k ^ sw];
+            pq_dx <= AVM ? eps_q[49:18] : e_dx[ep_k ^ sw]; pq_inc <= e_inc[ep_k ^ sw];
+            pq_neg <= e_neg[ep_k ^ sw]; pq_xmaj <= e_xmaj[ep_k ^ sw];
+            pq_xlen <= AVM ? eps_q[17:8] : e_xlen[ep_k ^ sw]; pq_ylen <= AVM ? eps_q[7:0] : e_ylen[ep_k ^ sw];
             ss <= SS_EP;
         end
         SS_EP: begin
@@ -1397,7 +1713,12 @@ module gpu3d_front #(
             end
             ep_neg <= ep_negn_c;
             ep_sub <= DS_AACOV && ps_neg;
-            ep_cn <= ep_cn_c; ep_sx <= ep_sx_c; ep_ylen <= ps_ylen; ed_den <= ps_xlen;
+            ep_cn <= ep_cn_c; ep_sx <= ep_sx_c; ed_den <= ps_xlen;
+`ifdef G3D_EPR_MUT
+            ep_ylen <= pq_ylen;                                 // (mutant: with SD1 the side before)
+`else
+            ep_ylen <= ps_ylen;
+`endif
             ep_go <= dispcnt[4] && ep_covx_c;
             ss <= SS_EPM;
         end
@@ -1417,7 +1738,7 @@ module gpu3d_front #(
             ss <= SS_EPS;
         end else if (EPF ? !ed_start && !ed_busy && !ed2_start && !ed2_busy : !ed_start && !ed_busy) begin
             logic [31:0] q, q2;
-            q = (EPF ? ep_negl : ep_neg) ? -ed_q : ed_q;
+            q = R_COV ? 32'(ep_cov) : (EPF ? ep_negl : ep_neg) ? -ed_q : ed_q;
             q2 = ep_neg ? -ed2_q : ed2_q;
             // (an X-major start of 0x3FF is 0: GPU3D_Soft.cpp's xcov)
             if (q[9:0] == 10'h3FF) q[9:0] = 10'd0;
@@ -1429,32 +1750,38 @@ module gpu3d_front #(
         end
         SS_FILL: begin
             // swap, fill rules
-            logic forced, ybm, xne;
+            logic forced, ybm, xne, lf, rf, thin;
             forced = fill_all || (s_alpha < 31 && dispcnt[3]) || s_wire;
             ybm = s_last;
             xne = e_vbx[0] != e_vbx[1];
             xs <= fx_s0; xe <= fx_e0;
-            if (forced) begin l_fill <= 1'b1; r_fill <= 1'b1; end
-            else if (sw) begin
-                l_fill <= (e_neg[1] || !e_xmaj[1]) || (ybm && e_xmaj[1] && xne);
-                r_fill <= (!e_neg[0] && e_xmaj[0]) || (!(e_neg[0] && e_xmaj[0]) && e_inc[1] == 0)
+            if (sw) begin
+                lf = (e_neg[1] || !e_xmaj[1]) || (ybm && e_xmaj[1] && xne);
+                rf = (!e_neg[0] && e_xmaj[0]) || (!(e_neg[0] && e_xmaj[0]) && inc0(e_inc[1]))
                        || (ybm && e_xmaj[0] && xne);
             end else begin
-                l_fill <= ((e_neg[0] || !e_xmaj[0]) || (ybm && e_xmaj[0] && xne))
+                lf = ((e_neg[0] || !e_xmaj[0]) || (ybm && e_xmaj[0] && xne))
 `ifdef G3D_FILLSUM_MUT
                        || (e_inc[0] == e_inc[1] && xs_l1 == xe);   // (mutant: xe for xe + 1)
 `else
                        || (e_inc[0] == e_inc[1] && xs_l1 == xe_p1);
 `endif
-                r_fill <= (!e_neg[1] && e_xmaj[1]) || (e_inc[1] == 0) || (ybm && e_xmaj[1] && xne);
+                rf = (!e_neg[1] && e_xmaj[1]) || inc0(e_inc[1]) || (ybm && e_xmaj[1] && xne);
             end
+`ifdef G3D_THIN_MUT
+            thin = THIN && dispcnt[0] && (s_texparam[28:26] == 3'd1 || s_texparam[28:26] == 3'd6) && !s_ismask;               // (mutant: with blending off too)
+`else
+            thin = THIN && dispcnt[0] && dispcnt[3] && (s_texparam[28:26] == 3'd1 || s_texparam[28:26] == 3'd6) && !s_ismask;
+`endif
+            l_fill <= forced || thin || lf; r_fill <= forced || thin || rf;
+            s_thin <= {2{thin && !forced}} & {!rf, !lf};
             xdiffx <= fx_xd;
 `ifdef G3D_LINX_MUT
-            linx <= (e_w[0] == e_w[1]) && (e_w[1][7:0] == 8'd0);   // (mutant: bit 7 in the test)
+            if (!SD1) linx <= (e_w[0] == e_w[1]) && (e_w[1][7:0] == 8'd0);   // (mutant: bit 7 in the test)
 `else
             // {wl_c, wr_c} is {e_w[0], e_w[1]} in either order, and equal ones share their low bits: no swap muxes
             // (aa-grind 2026-12-19)
-            linx <= (e_w[0] == e_w[1]) && (e_w[0][6:0] == 7'd0);
+            if (!SD1) linx <= (e_w[0] == e_w[1]) && (e_w[0][6:0] == 7'd0);
 `endif
             at_k <= 3'd0;
             ss <= SS_ATTR;
@@ -1483,6 +1810,11 @@ module gpu3d_front #(
                 t_base <= (ta < tb) ? ta : tb;
                 t_ad   <= (ta < tb) ? tb - ta : ta - tb;
             end
+            // RULES 16: s and t (attributes 3 and 4) round or not, left end first
+            if (R_FD) begin
+                for (int j = 0; j < 2; j++) if (at_k == 3'(j + 3)) a_rnd[j] <= gpu3d_pkg::tex_up(sw ? b[16:0] : a[16:0], sw ? a[16:0] : b[16:0], 4'd15);
+            end else if ((RULES & 16) != 0) for (int j = 0; j < 2; j++) if (at_k == 3'(j + 3))
+                a_rnd[j] <= gpu3d_pkg::tex_round(sw ? b[16:0] : a[16:0], sw ? a[16:0] : b[16:0], xdiffx);
             at_k <= at_k + 3'd1;
             if (at_k == 3'd5 || (at_k == 3'd4 && (TOONR || !s_toon))) ss <= SS_RCP;
         end
@@ -1490,6 +1822,12 @@ module gpu3d_front #(
             // (1<<22)/xdiff from the table (sr_addr was presented in SS_FILL)
             if (!s_wbuf) xrecipx <= 23'(sr_q >> 4);
             lin_k <= 3'd0;
+            // SD1: the linear test here, on the span's ends (RECIP: linx is read from SS_OUT on)
+`ifdef G3D_LINX_MUT
+            if (SD1) linx <= (wl == wr) && (wl[7:0] == 8'd0);
+`else
+            if (SD1) linx <= (wl == wr) && (wl[6:0] == 7'd0);
+`endif
             if (RECIP) begin
                 // linear spans: ceil(2^37/xdiff) instead of five divisions (lr_q)
                 ss <= SS_OUT;
@@ -1550,6 +1888,7 @@ module gpu3d_front #(
         if (rst) begin
             st <= S_IDLE;
             ld_pend <= 1'b0;
+            prev_m <= 2'b00;
         end else begin
         // LOV: the waiting line has drained
         if (LOV && ld_pend && !pipe_lp[ld_y[0]]) begin ld_pend <= 1'b0; lines_done <= ld_y + 8'd1; end
@@ -1618,8 +1957,13 @@ module gpu3d_front #(
                 // RenderShadowMaskScanline clears this line's stencil unless the
                 // previously drawn polygon was a mask too
                 prev_mask <= p_mask;
+`ifdef G3D_M16_PRV_MUT
+                if (M16) prev_m <= {2{p_mask}};
+`else
+                if (M16 && p_shd) prev_m[y[0]] <= p_mask;
+`endif
                 clr_x <= 9'd0;
-                if (p_mask && !prev_mask) st <= S_STCLR;
+                if (p_mask && !m_keep) st <= S_STCLR;
                 else begin bk_commit <= 1'b1; st <= S_HDR; end
             end else st <= S_HDR;
         end
@@ -1632,7 +1976,11 @@ module gpu3d_front #(
         S_LDONE: if (LOV ? fe_out : fe_quiet) begin
             if (LOV) begin ld_pend <= 1'b1; ld_y <= y; end
             else lines_done <= y_p1[7:0];
-            if (y == 8'd191) st <= S_IDLE;
+`ifdef G3D_F230F_MUT
+            if (y == (l230 ? 8'd228 : 8'd191)) st <= S_IDLE;                 // (mutant: a line short)
+`else
+            if (y == (l230 ? 8'd229 : 8'd191)) st <= S_IDLE;
+`endif
             else begin
 `ifdef G3D_YP1_MUT
                 y <= y_p1[8:1]; y3 <= (y3 == 2'd2) ? 2'd0 : y3 + 2'd1;          // (mutant: the bits one high)
@@ -1741,15 +2089,16 @@ module gpu3d_front #(
 `endif
         if (ss == SS_RCP) begin
             sg_ye <= YE1 ? {3'd0, g_ye != 4'd0} : g_ye;
-            sg_en <= {r_fill, !(s_wire && g_ye == 0), l_fill};
+            sg_en <= {r_fill, !(s_wire && !(M16 && s_ismask) && g_ye == 0), l_fill};   // (M16: a mask of alpha 0 has its inside)
             sg_sb <= {g_x2, g_x1};
         end
     end
     always_comb begin
         fe_desc = '0;
         fe_desc.attr = s_attr; fe_desc.texparam = s_texparam; fe_desc.texpal = s_texpal;
-        fe_desc.facing = s_facing; fe_desc.wbuf = s_wbuf; fe_desc.lin = linx;
+        fe_desc.facing = FACE ? ln_face : s_facing; fe_desc.wbuf = s_wbuf; fe_desc.lin = linx;
         fe_desc.yedge = sg_ye;
+        fe_desc.thin = THIN ? s_thin : 2'd0;
         fe_desc.xs = xs;
         fe_desc.en = sg_en;
         fe_desc.sb = {sg_sb, xs};
@@ -1757,7 +2106,13 @@ module gpu3d_front #(
         // DS_XPERSP16: the X factor uses w >> 8 when either w is >= 0x8000
         // (the linear test above keeps the full w)
         // (not on W-buffered polygons: hwref run 20, wbuf_* panels)
-        if (DS_XPERSP16 && !s_wbuf && (wl[15] || wr[15])) begin fe_desc.wl = wl >> 8; fe_desc.wr = wr >> 8; end
+        // R_FD: only on a span 256 wide; below 8000h the factor uses W's half step too (twice W, the same quotient)
+`ifdef G3D_XWD_MUT
+        if (DS_XPERSP16 && !s_wbuf && (wl[15] || wr[15])) begin fe_desc.wl = wl >> 8; fe_desc.wr = wr >> 8; end   // (mutant: any width)
+`else
+        if (DS_XPERSP16 && !s_wbuf && (wl[15] || wr[15]) && (!R_FD || xdiffx[8])) begin fe_desc.wl = wl >> 8; fe_desc.wr = wr >> 8; end
+`endif
+        else if (R_FD && !s_wbuf && !wl[15] && !wr[15]) begin fe_desc.wl = {wl[14:0], hl}; fe_desc.wr = {wr[14:0], hr}; end
         else begin fe_desc.wl = wl; fe_desc.wr = wr; end fe_desc.xdiff = xdiffx; fe_desc.xrecip = xrecipx;
         fe_desc.alt = a_alt; fe_desc.abase = a_base; fe_desc.ad = a_ad;
         fe_desc.toon = s_toon; fe_desc.talt = t_alt; fe_desc.tbase = t_base; fe_desc.tad = 10'(t_ad);
@@ -1765,8 +2120,8 @@ module gpu3d_front #(
         fe_desc.aqs = RECIP ? 80'(lr_q) : lq; fe_desc.ars = RECIP ? '0 : lr;
         if (SPAN_ENDPOINTS && DS_LINZ) begin
             logic signed [24:0] delta;
-            delta = $signed({1'b0, zr}) - $signed({1'b0, zl});
-            fe_desc.zbase = zl;
+            delta = zs_d;
+            fe_desc.zbase = zl_e;
             {fe_desc.zlt, fe_desc.dz} = delta;
         end else begin
             fe_desc.zlt = zl < zr;
@@ -1779,6 +2134,8 @@ module gpu3d_front #(
             fe_desc.l_cstart = l_cstart; fe_desc.r_cstart = r_cstart;
         end
         fe_desc.lp = y[0];
+        fe_desc.trnd = (RULES & 272) != 0 ? a_rnd : 2'b11;
+        fe_desc.own = (RULES & 4) == 0 ? 6'd0 : {R_FD && s_first, s_last && !s_first, own_q};
     end
     assign fe_wr = (ss == SS_OUT) && !s_drop && !nx_full;
     // the span stage's divider use: coverage (SS_EPM -> SS_EPW), linear steps

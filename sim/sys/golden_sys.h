@@ -17,12 +17,13 @@ namespace gold {
 using u8 = uint8_t; using u16 = uint16_t; using u32 = uint32_t; using u64 = uint64_t;
 using s32 = int32_t; using s64 = int64_t;
 
+inline bool ipc_ds = false;                          // nds_sys IPC_DS: an empty FIFO gives the entry before the read index, a clear writes no 0 (R422)
 template <typename T, u32 N> struct FIFO {           // FIFO.h
     T e[N] = {}; u32 n = 0, rp = 0, wp = 0;
-    void Clear() { n = rp = wp = 0; e[0] = 0; }
+    void Clear() { n = rp = wp = 0; if (!ipc_ds) e[0] = 0; }
     void Write(T v) { if (IsFull()) return; e[wp] = v; wp = (wp + 1) % N; n++; }
     T Read() { if (IsEmpty()) return e[(rp ? rp : N) - 1]; T r = e[rp]; rp = (rp + 1) % N; n--; return r; }
-    T Peek() const { return e[rp]; }
+    T Peek() const { return e[ipc_ds && !n ? (rp + N - 1) % N : rp]; }
     bool IsEmpty() const { return n == 0; }
     bool IsFull() const { return n >= N; }
 };
@@ -67,7 +68,8 @@ struct Sys {
     // bit: the root commits in the first clk from 10 / 18 on that the divider
     // does not write the results RAM, its last iteration and the one after).
     // melonDS's own (DivEvent/SqrtEvent: 18 / 34 / 13 system cycles) are not used.
-    u64 clk = 0, SqrtBase = 0;
+    u64 clk = 0, SqrtBase = 0; bool sqd = false, dvd = false;       // sqd: nds_sys SQD, the DS's time for a root (R413)
+    // dvd: nds_sys DVD: a unit starts at the second clock with ph (clk's bit 0) after the write, and INT_MIN / -1 leaves the remainder 0
     std::vector<u64> DivWr;                    // the clks the divider writes the results RAM
     // DMA
     DMA DMAs[8]; u32 DMA9Fill[4] = {}; Mem mem; bool gx_low = false;
@@ -137,7 +139,7 @@ struct Sys {
             s32 num = (s32)DivNumerator[0], den = (s32)DivDenominator[0];
             if (den == 0) { DivQuotient[0] = (num < 0) ? 1 : -1; DivQuotient[1] = (num < 0) ? -1 : 0;
                             s64 r = num; memcpy(DivRemainder, &r, 8); }
-            else if (num == INT32_MIN && den == -1) { s64 q = 0x80000000; memcpy(DivQuotient, &q, 8); }
+            else if (num == INT32_MIN && den == -1) { s64 q = 0x80000000; memcpy(DivQuotient, &q, 8); if (dvd) DivRemainder[0] = DivRemainder[1] = 0; }
             else { s64 q = (s64)(num / den), r = (s64)(num % den); memcpy(DivQuotient, &q, 8); memcpy(DivRemainder, &r, 8); }
         } break;
         case 1: case 3: {
@@ -164,8 +166,9 @@ struct Sys {
         u64 l = ((DivCnt & 3) == 0) ? 32 : 64;
         while (!DivWr.empty() && DivWr.back() > clk) DivWr.pop_back();     // a restart: the old unit's later writes go
         while (DivWr.size() > 8) DivWr.erase(DivWr.begin());                 // (only the last few can still meet a root)
-        DivWr.push_back(clk + 1 + l); DivWr.push_back(clk + 2 + l);
-        DivEvent = clk + 3 + l; DivPending = true;
+        u64 h = dvd ? (clk & 1 ? 4 : 3) : 0;
+        DivWr.push_back(clk + 1 + l + h); DivWr.push_back(clk + 2 + l + h);
+        DivEvent = clk + 3 + l + h; DivPending = true;
     }
     void SqrtDone() {
         u64 val; u32 res = 0; u64 rem = 0; u64 prod = 0; u32 nbits, topshift;
@@ -179,10 +182,10 @@ struct Sys {
         }
         SqrtRes = res;
     }
-    void StartSqrt() { SqrtCnt |= 0x8000; SqrtBase = clk + 2 + ((SqrtCnt & 1) ? 16 : 8); SqrtPending = true; }
+    void StartSqrt() { SqrtCnt |= 0x8000; SqrtBase = clk + (dvd ? (clk & 1 ? 28 : 27) : sqd ? 24 : 2 + ((SqrtCnt & 1) ? 16 : 8)); SqrtPending = true; }
     u64 SqrtDoneClk() const {
         u64 c = SqrtBase;
-        for (bool hit = true; hit;) { hit = false; for (u64 w : DivWr) if (w == c) { c++; hit = true; } }
+        for (bool hit = true; hit;) { hit = false; for (u64 w : DivWr) if (w == c) { c += dvd ? 2 : 1; hit = true; } }
         return c + 1;
     }
 

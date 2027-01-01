@@ -51,7 +51,7 @@ module arm9_ram #(
   input  logic [AW-1:0]             b_addr,
   output logic [LANES*LANE_W-1:0]   b_q
 );
-  localparam bit PACK = (LANES == 4 && LANE_W == 8 && AW <= 9) ||
+  localparam bit PACK = (LANES == 4 && (LANE_W == 8 || LANE_W == 10) && AW <= 9) ||
                         (LANES == 2 && LANE_W == 10);
   localparam int CL = LANES - 1;                    // FOLD: the counter lane
   localparam bit WHOLE_FOLD = FOLD && FOLD_CNT_W > 0;
@@ -286,49 +286,52 @@ module arm9_ram #(
   end endgenerate
 endmodule
 
-// Four trimmed 13-bit tags and a two-bit round-robin counter in
-// three 20-bit words. A partial write follows a read of the same row.
-module arm9_itag3 #(parameter int AW = 7, parameter bit ECLK = 1'b0) (
+// Four trimmed tags of 13 bits (16 KiB) or 14 (8 KiB, the DS's) and a two-bit round-robin
+// counter in three 20-bit words. A partial write follows a read of the same row.
+module arm9_itag3 #(parameter int AW = 7, parameter bit ECLK = 1'b0, parameter int TW = 13) (
   input  logic          clk,
   input  logic          clk_b,          // ECLK: port B (the fetch lookup) on this clock (arm9_ram BCLK)
   input  logic [AW-1:0] a_addr,
   input  logic [4:0]    a_we,
-  input  logic [64:0]   a_d,
-  output logic [64:0]   a_q,
+  input  logic [5*TW-1:0] a_d,
+  output logic [5*TW-1:0] a_q,
   input  logic [AW-1:0] b_addr,
-  output logic [64:0]   b_q
+  output logic [5*TW-1:0] b_q
 );
+  localparam int HB = TW - 10, CN = 10 + 2*HB;     // a tag's bits in the upper word, the counter's place there
   logic [19:0] upper_d, upper_a, upper_b;
   wire [1:0] upper_we = {|a_we[4:2], |a_we[1:0]};
-  assign upper_d[9:6] = '0;
-  assign upper_d[19:18] = '0;
-  assign upper_d[17:16] = a_we[4] ? a_d[53:52] : upper_a[17:16];
-  assign a_q[64:52] = {11'b0, upper_a[17:16]};
-  assign b_q[64:52] = {11'b0, upper_b[17:16]};
+  assign upper_d[9:2*HB] = '0;
+  assign upper_d[CN +: 2] = a_we[4] ? a_d[4*TW +: 2] : upper_a[CN +: 2];
+  assign a_q[4*TW +: TW] = TW'(upper_a[CN +: 2]);
+  assign b_q[4*TW +: TW] = TW'(upper_b[CN +: 2]);
+  generate if (TW == 13) begin : g_spare
+    assign upper_d[19:18] = '0;
+  end endgenerate
 
   genvar pair;
   generate for (pair = 0; pair < 2; pair = pair + 1) begin : low
-    wire [19:0] low_d = {a_d[(2*pair+1)*13 +: 10], a_d[2*pair*13 +: 10]};
+    wire [19:0] low_d = {a_d[(2*pair+1)*TW +: 10], a_d[2*pair*TW +: 10]};
     logic [19:0] low_a, low_b;
     arm9_ram #(.AW(AW), .LANES(2), .LANE_W(10), .BCLK(ECLK)) u_ram (
       .clk(clk), .clk_b(clk_b), .a_addr(a_addr), .a_we(a_we[2*pair +: 2]), .a_d(low_d),
       .a_q(low_a), .b_addr(b_addr), .b_q(low_b)
     );
-    assign {a_q[(2*pair+1)*13 +: 10], a_q[2*pair*13 +: 10]} = low_a;
-    assign {b_q[(2*pair+1)*13 +: 10], b_q[2*pair*13 +: 10]} = low_b;
+    assign {a_q[(2*pair+1)*TW +: 10], a_q[2*pair*TW +: 10]} = low_a;
+    assign {b_q[(2*pair+1)*TW +: 10], b_q[2*pair*TW +: 10]} = low_b;
   end endgenerate
 
   genvar way;
   generate for (way = 0; way < 4; way = way + 1) begin : high
-    localparam int U = (way/2)*10 + (way%2)*3;
+    localparam int U = (way/2)*10 + (way%2)*HB;
 `ifdef ARM9_ITAG3_MUT
-    wire [2:0] saved = way == 0 ? 3'b0 : upper_a[U +: 3];
+    wire [HB-1:0] saved = way == 0 ? '0 : upper_a[U +: HB];
 `else
-    wire [2:0] saved = upper_a[U +: 3];
+    wire [HB-1:0] saved = upper_a[U +: HB];
 `endif
-    assign upper_d[U +: 3] = a_we[way] ? a_d[13*way+10 +: 3] : saved;
-    assign a_q[13*way+10 +: 3] = upper_a[U +: 3];
-    assign b_q[13*way+10 +: 3] = upper_b[U +: 3];
+    assign upper_d[U +: HB] = a_we[way] ? a_d[TW*way+10 +: HB] : saved;
+    assign a_q[TW*way+10 +: HB] = upper_a[U +: HB];
+    assign b_q[TW*way+10 +: HB] = upper_b[U +: HB];
   end endgenerate
 
   arm9_ram #(.AW(AW), .LANES(2), .LANE_W(10), .BCLK(ECLK)) u_upper (

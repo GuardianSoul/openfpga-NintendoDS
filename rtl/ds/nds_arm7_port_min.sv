@@ -65,6 +65,7 @@ module nds_arm7_port_min #(
     output logic [31:0] f_wdata,
     input  logic        f_ack,
     input  logic [31:0] f_rdata,
+    input  logic        wr_two,         // one more write in this clock, its address not shown: every line goes
     input  logic        wr_mon,
     input  logic [31:0] wr_addr
 );
@@ -194,7 +195,7 @@ module nds_arm7_port_min #(
                 if (il_a[0] == wr_addr[31:4]) il_v[0] <= 1'b0;
                 if (il_a[1] == wr_addr[31:4]) il_v[1] <= 1'b0;
             end
-            if (inv) il_v <= 2'b00;
+            if (inv || wr_two) il_v <= 2'b00;
             if (done && busy_w && busy_x) begin
                 if (il_a[0] == wb_a[31:4]) il_v[0] <= 1'b0;
                 if (il_a[1] == wb_a[31:4]) il_v[1] <= 1'b0;

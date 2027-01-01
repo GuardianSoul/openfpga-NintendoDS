@@ -37,6 +37,8 @@ loop inside `generate ... endgenerate`. Also flags (nds-fit #350):
   form wrong at the card's settings, with no warning (gpu3d_gxeng `ffk_v`, the C1
   vertex decode: docs/results/ffvtx-hw-fault "Cause"; the RTL simulates right).
   Declare it `logic [2:0] x;` and `assign x = ...;`.
+- a net declared with a type's name, `wire blk_t x = ...;` (Error 10170, "expecting ;"):
+  declare the variable, `blk_t x;`, and `assign x = ...;`.
 Exit 1 if anything is flagged.
 """
 import re
@@ -118,6 +120,13 @@ def generate_case_net_errors(source):
         if depth > 0 and m and m[1] in sel:
             yield n, f'net declaration assignment `wire ... {m[1]} = ...` inside generate selects a case (Quartus mis-synthesised this form: declare logic + assign)'
         depth -= len(re.findall(r'\bendgenerate\b', line))
+
+
+def typed_net_errors(source):
+    """A net declared with a type's name (see the docstring)."""
+    src = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', lambda m: re.sub(r'[^\n]', ' ', m[0]), source, flags=re.S)
+    for m in re.finditer(r'\b(?:wire|tri)\s+(?!(?:signed|unsigned|logic|reg|bit)\b)([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*[=;,)\[]', src):
+        yield src.count('\n', 0, m.start()) + 1, f'`wire {m[1]} {m[2]}`: a net declared with a type\'s name (Quartus Standard Error 10170: declare `{m[1]} {m[2]};` and assign it)'
 
 
 def use_before_decl_errors(source):
@@ -343,6 +352,9 @@ for f in files:
         print(f'{f}:{n}: {message}')
         bad += 1
     for n, message in generate_case_net_errors(source):
+        print(f'{f}:{n}: {message}')
+        bad += 1
+    for n, message in typed_net_errors(source):
         print(f'{f}:{n}: {message}')
         bad += 1
     for n, message in generate_loop_errors(source):

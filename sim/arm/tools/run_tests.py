@@ -19,6 +19,8 @@ def tests(b, assets):
          "IRQs taken on shifted-operand instructions, both contexts (sim/arm/tools/gen_irqsh.py)"),
         ("irqsh9", [f"+img0={b}/irqsh9.hex", "+pc0=0", "+run=1"],
          "ARM9: the same plus MLA, STRD and a load of what it stored (gen_irqsh.py --v5)"),
+        ("blirq9", [f"+img0={b}/blirq9.hex", "+pc0=02000000", "+run=1", "+maxcycles=200000"],
+         "ARM9: IRQs between the halves of a Thumb BL / BLX and in the place of either (gen_blirq.py)"),
         ("hazard_dual", [f"+img0={b}/hazard0.hex", f"+img1={b}/hazard1.hex", "+pc0=02000000",
                          "+pc1=02000000", "+run=3"], "back-to-back dependencies, both contexts"),
         ("rockwrestler", [f"+img0={b}/rockwrestler.hex", "+pc0=02000000", "+run=1"],

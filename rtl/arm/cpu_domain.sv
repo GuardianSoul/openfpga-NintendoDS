@@ -48,9 +48,13 @@ module cpu_domain #(
   parameter int A7_ITD     = 0,          // nds_arm7_port ITD: the fetch cache's tags in its data RAMs (IW 4, IL 9)
   parameter int A9_CUT     = 0,          // arm_cpu A9_CUT: exact area cuts of the ARM9, a bit each
   parameter int CPU_TM     = 0,          // arm_cpu CPU_TM: timing only, a bit each
-  parameter int A7_CUT     = 0,          // exact area cuts of the ARM7 (docs/results/arm7-cuts-20261223), a bit each: 1 nds_arm7_port TDROP, 2 arm7_ds MULH, 4 nds_arm7_port LDH, 8 SF_M10K (one block), 16 SF_M10K 2 (two), 32 arm7_ds LOGA, 64 arm7_ds LAR (both need CPU_TM 4)
+  parameter int A7_CUT     = 0,          // exact area cuts of the ARM7 (docs/results/arm7-cuts-20261223), a bit each: 1 nds_arm7_port TDROP, 2 arm7_ds MULH, 4 nds_arm7_port LDH, 8 SF_M10K 1, 16 SF_M10K 2 (a block), 32 arm7_ds LOGA, 64 arm7_ds LAR (both need CPU_TM 4)
   parameter int A7_DW      = 1,          // nds_arm7_port DW: the ARM7 data cache's ways (1 or 2); 3: 2 ways with packed tags (DPK)
   parameter int A7_HS      = 0,          // nds_arm7_port XH: the store FIFO's look-ahead read for nds_fr_arb HS (CPU_FAST 0)
+  parameter int A7_QR      = 0,          // nds_arm7_port QR: the ARM7's loads of IME, IE, IF (1) and of SPICNT, SPIDATA (2) straight from the registers
+  parameter int A7_CL      = 0,          // nds_arm7_port CL (1 + 2): main RAM and VRAM as the DS's ARM7 has them (with nds_fabric A7_CL, the lean ARM7, CPU_FAST 0)
+  parameter int A7_NM      = 0,          // nds_arm7_port NM: 0x10000000 up is no mirror for the ARM7
+  parameter int A7_SB      = 0,          // nds_arm7_port SB: the ARM7's SRAM stores in 2 / 4 merging lines (with nds_fr_arb SNP; CPU_FAST 0, A9_SOLO bit 2: arm7_ds)
   parameter int A9_SOLO    = 0          // arm_core A9_SOLO: the ARM9 issues every cycle while the ARM7 is halted; bit 3: the ARM9 is arm9_core (docs/arm9-stall.md, with bit 2)
 ) (
   input  logic        clk,              // clk_sys
@@ -70,6 +74,9 @@ module cpu_domain #(
   // come as 8 b9_rvalid beats with b9_rdata, b9_ack with the last)
   output logic        b9_n8,
   input  logic        b9_rvalid,
+  input  logic        b9_snh,           // A9_RDP bit 27: a sound fetch has main RAM (nds_fabric)
+  input  logic        v9_ph,            // A9_RDP bits 25, 26: arm9_mem v_ph, v_bn (nds_vslot)
+  input  logic [2:0]  v9_bn,
   input  logic        b9_pre,           // A9_RDP: b9_ack (a block's first b9_rvalid) comes with the next clock
   input  logic        b9_wnext,         // A9_EVBW: the fabric takes the block write's word on b9_wdata this clock
   output logic        b9_req,
@@ -96,8 +103,16 @@ module cpu_domain #(
   output logic        x7_burst,         // A7_XB: the ARM7 port's fill burst (nds_fr_arb a_burst)
   input  logic        x7_done,
   input  logic [31:0] x7_rdata,
+  input  logic        fx_req,           // A7_SB: the fabric's SRAM access (nds_fr_arb f_req, f_done, f_addr)
+  input  logic        fx_done,
+  input  logic [17:4] fx_line,
   input  logic        fr_inv,
   input  logic [17:2] fr_inv_a,
+  output logic        b9_swp,               // a CPU's SWP waits for its load (nds_fabric SWPL; not with CPU_FAST)
+  output logic        f7_swp,
+  input  logic [31:0] q7_ime, q7_ie, q7_if, q7_spi,   // A7_QR: the registers now
+  output logic        f7_line,          // A7_CL: a 32-byte line (nds_fabric a7_line), its words on f7_rvalid
+  input  logic        f7_rvalid,
   output logic        f7_req,
   output logic        f7_we,
   output logic [31:0] f7_addr,
@@ -105,6 +120,7 @@ module cpu_domain #(
   output logic [31:0] f7_wdata,
   input  logic        f7_ack,
   input  logic [31:0] f7_rdata,
+  input  logic        mon_two,
   input  logic        mon_we,
   input  logic [31:0] mon_addr,
   // trace (on clk_cpu with CPU_FAST)
@@ -125,7 +141,7 @@ module cpu_domain #(
   // ---- the CPU side's view of the sys-side signals
   logic        c_rst, c_cpu_rst, c_wake7;
   logic [1:0]  c_run, c_irq, c_wramcnt;
-  logic        c_b9_ack, c_x7_done, c_f7_ack, c_inv, c_mon;
+  logic        c_b9_ack, c_x7_done, c_f7_ack, c_inv, c_mon, c_two;
   logic [31:0] c_b9_rdata, c_x7_rdata, c_f7_rdata, c_mon_a;
   logic [17:2] c_inv_a;
   // CPU-side requests
@@ -134,6 +150,7 @@ module cpu_domain #(
   logic        a7_i_hs;               // arm7_ds's halfword select; the port answers a7_i_rhw by it (arm7_ds RHW)
   logic [15:0] a7_i_rhw;
   logic [3:0]  a7_d_be;
+  logic        a7_seq, a7_blk;
   logic        c_b9_req, c_b9_we, c_x7_req, c_x7_we, c_x7_stores, c_x7_burst, c_f7_req, c_f7_we;
   logic [31:0] c_b9_addr, c_b9_wdata, c_x7_wdata, c_f7_addr, c_f7_wdata;
   logic [3:0]  c_b9_be, c_x7_be, c_f7_be, c_b9_tmr;
@@ -142,16 +159,17 @@ module cpu_domain #(
 
   logic        c_b9_n8;
   generate if ((A9_SOLO & 2) == 0) begin : g_one
-  arm_cpu #(.CPU_TM(CPU_TM), .A9_CUT(A9_CUT), .ARM9_RDP(CPU_FAST == 0 ? A9_RDP : 0), .ITAG_ECLK(A9_ITCLK != 0 && CPU_FAST == 0), .SEP_RST(CPU_FAST == 0), .A7_MULH((A7_CUT & 2) != 0), .A7_LOGA((A7_CUT & 32) != 0), .A7_LAR((A7_CUT & 64) != 0), .A7_DS((A9_SOLO & 4) != 0), .A9_CORE((A9_SOLO & 8) != 0), .A9_RF(A9_RF), .ARM9_EVB(A9_EVB != 0), .ARM9_EARLYD(A9_EARLYD != 0), .A9_OPT(A9_OPT), .A9_XD(A9_XD), .A9_XI(A9_XI), .ARM9_EVBW(A9_EVBW != 0 && CPU_FAST == 0), .ARM9_WAYS(ARM9_WAYS), .ARM9_IWAYS(ARM9_IWAYS), .ARM9_BURST(A9_BURST != 0), .A9_SOLO((A9_SOLO & 1) != 0), .SLOW(CPU_FAST == 0)) u_cpu (
+  arm_cpu #(.CPU_TM(CPU_TM), .A9_CUT(A9_CUT), .ARM9_RDP(CPU_FAST == 0 ? A9_RDP : 0), .ITAG_ECLK(A9_ITCLK != 0 && CPU_FAST == 0), .SEP_RST(CPU_FAST == 0), .A7_MULH((A7_CUT & 2) != 0), .A7_LOGA((A7_CUT & 32) != 0), .A7_LAR((A7_CUT & 64) != 0), .A7_WKD((A7_CL & 16) != 0 ? 10 : 0), .A7_FNS((A7_CL & 64) != 0), .A7_DS((A9_SOLO & 4) != 0), .A9_CORE((A9_SOLO & 8) != 0), .A9_RF(A9_RF), .ARM9_EVB(A9_EVB != 0), .ARM9_EARLYD(A9_EARLYD != 0), .A9_OPT(A9_OPT), .A9_XD(A9_XD), .A9_XI(A9_XI), .ARM9_EVBW(A9_EVBW != 0 && CPU_FAST == 0), .ARM9_WAYS(ARM9_WAYS), .ARM9_IWAYS(ARM9_IWAYS), .ARM9_BURST(A9_BURST != 0), .A9_SOLO((A9_SOLO & 1) != 0), .SLOW(CPU_FAST == 0)) u_cpu (
       .clk(cclk), .clk_it(clk_sys_e), .rst(c_cpu_rst), .rst9(cpu_rst9), .rst7(cpu_rst7), .run(c_run),
       .reset_pc0(32'hFFFF_8000), .reset_pc1(32'h0000_8004), .hivecs7(1'b0), .hivecs9,
       .wake7(c_wake7), .irq(c_irq), .fiq(fiq),
       .b9_n8(c_b9_n8), .b9_wnext(CPU_FAST == 0 && b9_wnext), .b9_req(c_b9_req), .b9_we(c_b9_we), .b9_addr(c_b9_addr), .b9_wdata(c_b9_wdata), .b9_be(c_b9_be), .b9_tmr(c_b9_tmr), .b9_gx(c_b9_gx),
-      .b9_ack(c_b9_ack), .b9_pre(b9_pre), .b9_rdata(c_b9_rdata),
+      .b9_swp, .a7_swp(f7_swp), .a7_seq, .a7_blk, .b9_ack(c_b9_ack), .b9_pre(b9_pre), .b9_snh, .v9_ph, .v9_bn, .b9_rdata(c_b9_rdata),
       .a7_i_req, .a7_i_addr, .a7_i_rdata, .a7_i_ok, .a7_i_hs, .a7_i_rhw,
       .a7_d_req, .a7_d_we, .a7_d_be, .a7_d_addr, .a7_d_wdata, .a7_d_rdata, .a7_d_ok,
       .dbg_wen, .dbg_wa, .dbg_wd, .dbg_retire, .dbg_tid, .dbg_pc, .dbg_cpsr, .dbg_halt, .dg_fill);
   end else begin : g_split
+    assign b9_swp = 1'b0; assign f7_swp = 1'b0; assign a7_seq = 1'b0; assign a7_blk = 1'b0;     // (simulation only)
     // A9_SOLO bit 1 (simulation only: what a single-issue ARM9 gains): the ARM9 alone in its own arm_cpu, in
     // permanent solo (its ARM7 context never runs), the ARM7 in a second arm_cpu on the barrel with an idle ARM9
     logic        ra, rb;
@@ -170,7 +188,7 @@ module cpu_domain #(
       .reset_pc0(32'hFFFF_8000), .reset_pc1(32'h0000_8004), .hivecs7(1'b0), .hivecs9,
       .wake7(1'b0), .irq({1'b0, c_irq[0]}), .fiq(2'b00),
       .b9_n8(c_b9_n8), .b9_wnext(CPU_FAST == 0 && b9_wnext), .b9_req(c_b9_req), .b9_we(c_b9_we), .b9_addr(c_b9_addr), .b9_wdata(c_b9_wdata), .b9_be(c_b9_be), .b9_tmr(c_b9_tmr), .b9_gx(c_b9_gx),
-      .b9_ack(c_b9_ack), .b9_pre(b9_pre), .b9_rdata(c_b9_rdata),
+      .b9_ack(c_b9_ack), .b9_pre(b9_pre), .b9_snh, .v9_ph, .v9_bn, .b9_rdata(c_b9_rdata),
       .a7_i_req(a_a7_i_req), .a7_i_addr(a_a7_i_addr), .a7_i_rdata(32'h0), .a7_i_ok(1'b0), .a7_i_hs(), .a7_i_rhw(16'h0),
       .a7_d_req(a_a7_d_req), .a7_d_we(a_a7_d_we), .a7_d_be(a_a7_d_be), .a7_d_addr(a_a7_d_addr), .a7_d_wdata(a_a7_d_wdata), .a7_d_rdata(32'h0), .a7_d_ok(1'b0),
       .dbg_wen(a_wen), .dbg_wa(a_wa), .dbg_wd(a_wd), .dbg_retire(ra), .dbg_tid(a_tid), .dbg_pc(a_pc), .dbg_cpsr(a_cpsr), .dbg_halt(a_halt), .dg_fill(a_fill));
@@ -189,18 +207,20 @@ module cpu_domain #(
   end endgenerate
 
   generate if (ARM7_CACHE != 0) begin : g_a7c
-    nds_arm7_port #(.ER(A7_ER != 0 && A7_XB != 0 && !FAST), .ERD(A7_ER >= 2 && A7_XB != 0 && !FAST), .XB(A7_XB != 0 && !FAST), .XH(A7_HS != 0 && !FAST), .DW(FAST ? 1 : A7_DW >= 2 ? 2 : 1), .DPK(!FAST && A7_DW == 3), .ITD(!FAST && A7_ITD != 0), .IL(A7_IL), .DL(A7_DL), .IW(!FAST && A7_TPUMP != 0 ? A7_IW : 1), .TPUMP(!FAST && A7_TPUMP != 0), .BOOT_FAB(FAST || A7_BOOTF != 0), .PH0((A9_SOLO & 6) == 4), .TDROP((A7_CUT & 1) != 0 && !FAST), .LDH((A7_CUT & 4) != 0 && (A9_SOLO & 6) == 4), .SF_M10K((A7_CUT & 16) != 0 ? 2 : (A7_CUT & 8) != 0 ? 1 : 0)) u_p7 (.clk(cclk), .clk2(clk_2x), .rst(c_rst),
+    nds_arm7_port #(.NM(A7_NM != 0), .QR(FAST ? 0 : A7_QR), .ER(A7_ER != 0 && A7_XB != 0 && !FAST), .ERD(A7_ER >= 2 && A7_XB != 0 && !FAST), .XB(A7_XB != 0 && !FAST), .XH(A7_HS != 0 && !FAST), .DW(FAST ? 1 : A7_DW >= 2 ? 2 : 1), .DPK(!FAST && A7_DW == 3), .ITD(!FAST && A7_ITD != 0), .IL(A7_IL), .DL(A7_DL), .IW(!FAST && A7_TPUMP != 0 ? A7_IW : 1), .TPUMP(!FAST && A7_TPUMP != 0), .BOOT_FAB(FAST || A7_BOOTF != 0), .PH0((A9_SOLO & 6) == 4), .TDROP((A7_CUT & 1) != 0 && !FAST), .LDH((A7_CUT & 4) != 0 && (A9_SOLO & 6) == 4), .IVH(!FAST), .SF_M10K((A7_CUT & 16) != 0 ? 2 : (A7_CUT & 8) != 0 ? 1 : 0), .SB(!FAST && (A9_SOLO & 6) == 4 ? A7_SB : 0), .CL(!FAST && (A9_SOLO & 6) == 4 ? A7_CL : 0)) u_p7 (.clk(cclk), .clk2(clk_2x), .rst(c_rst),
         .wramcnt(c_wramcnt),
         .i_req(a7_i_req), .i_addr(a7_i_addr), .i_rdata(a7_i_rdata), .i_ok(a7_i_ok), .i_hs(a7_i_hs), .i_rhw(a7_i_rhw),
-        .d_req(a7_d_req), .d_we(a7_d_we), .d_be(a7_d_be), .d_addr(a7_d_addr), .d_wdata(a7_d_wdata),
+        .q_ime(q7_ime), .q_ie(q7_ie), .q_if(q7_if), .q_spi(q7_spi), .d_req(a7_d_req), .d_swp(f7_swp), .d_seq(a7_seq), .d_blk7(a7_blk), .d_we(a7_d_we), .d_be(a7_d_be), .d_addr(a7_d_addr), .d_wdata(a7_d_wdata),
         .d_rdata(a7_d_rdata), .d_ok(a7_d_ok),
         .ib_addr(p7_ib), .i_boot_q(boot_qa), .db_addr(p7_db), .d_boot(p7_dboot), .d_boot_q(boot_qb),
         .x_req(c_x7_req), .x_we(c_x7_we), .x_addr(c_x7_addr), .x_be(c_x7_be), .x_wdata(c_x7_wdata),
         .x_stores(c_x7_stores), .x_burst(c_x7_burst), .x_done(c_x7_done), .x_rdata(c_x7_rdata),
+        .o_req(fx_req), .o_done(fx_done), .o_addr(fx_line),
         .inv(c_inv), .inv_addr(c_inv_a),
         .f_req(c_f7_req), .f_we(c_f7_we), .f_addr(c_f7_addr), .f_be(c_f7_be), .f_wdata(c_f7_wdata),
-        .f_ack(c_f7_ack), .f_rdata(c_f7_rdata), .wr_mon(c_mon), .wr_addr(c_mon_a));
+        .f_ack(c_f7_ack), .f_rdata(c_f7_rdata), .f_line(f7_line), .f_rvalid(f7_rvalid), .wr_two(c_two), .wr_mon(c_mon), .wr_addr(c_mon_a));
   end else begin : g_a7m
+    assign f7_line = 1'b0;
     assign c_x7_burst = 1'b0;
     assign a7_i_rhw = a7_i_hs ? a7_i_rdata[31:16] : a7_i_rdata[15:0];
     nds_arm7_port_min #(.BOOT_FAB(FAST || A7_BOOTF != 0)) u_p7 (.clk(cclk), .rst(c_rst),
@@ -213,7 +233,7 @@ module cpu_domain #(
         .x_stores(c_x7_stores), .x_done(c_x7_done), .x_rdata(c_x7_rdata),
         .inv(c_inv), .inv_addr(c_inv_a),
         .f_req(c_f7_req), .f_we(c_f7_we), .f_addr(c_f7_addr), .f_be(c_f7_be), .f_wdata(c_f7_wdata),
-        .f_ack(c_f7_ack), .f_rdata(c_f7_rdata), .wr_mon(c_mon), .wr_addr(c_mon_a));
+        .f_ack(c_f7_ack), .f_rdata(c_f7_rdata), .wr_two(c_two), .wr_mon(c_mon), .wr_addr(c_mon_a));
   end endgenerate
 
   generate if (!FAST) begin : g_same
@@ -231,7 +251,7 @@ module cpu_domain #(
     assign f7_req = c_f7_req; assign f7_we = c_f7_we; assign f7_addr = c_f7_addr;
     assign f7_be = c_f7_be; assign f7_wdata = c_f7_wdata;
     assign c_f7_ack = f7_ack; assign c_f7_rdata = f7_rdata;
-    assign c_inv = fr_inv; assign c_inv_a = fr_inv_a; assign c_mon = mon_we; assign c_mon_a = mon_addr;
+    assign c_inv = fr_inv; assign c_inv_a = fr_inv_a; assign c_mon = mon_we; assign c_mon_a = mon_addr; assign c_two = mon_two;
   end else begin : g_fast
     assign x7_burst = 1'b0;   // (no SRAM bursts across cdc_a7)
     // ---- resets and slow signals into clk_cpu
@@ -251,13 +271,14 @@ module cpu_domain #(
 
     // ---- write snoops: one FIFO entry per clk_sys cycle that has any
     logic        sn_v;
-    logic [49:0] sn_d;
-    cdc_fifo #(.W(50), .AB(3)) u_snoop (
-      .w_clk(clk), .w_rst(rst), .w_en(fr_inv || mon_we), .w_d({fr_inv, fr_inv_a, mon_we, mon_addr}),
+    logic [50:0] sn_d;
+    cdc_fifo #(.W(51), .AB(3)) u_snoop (
+      .w_clk(clk), .w_rst(rst), .w_en(fr_inv || mon_we), .w_d({mon_two, fr_inv, fr_inv_a, mon_we, mon_addr}),
       .r_clk(clk_cpu), .r_rst(c_rst), .r_v(sn_v), .r_d(sn_d), .r_take(1'b1));
     assign c_inv   = sn_v && sn_d[49];
     assign c_inv_a = sn_d[48:33];
     assign c_mon   = sn_v && sn_d[32];
+    assign c_two   = sn_v && sn_d[50];
     assign c_mon_a = sn_d[31:0];
     // interrupts after the invalidations that came before them
     assign c_irq   = {irq7_s[2] && !sn_v, irq9_s[2] && !sn_v};

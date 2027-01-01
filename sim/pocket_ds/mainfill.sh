@@ -5,7 +5,7 @@ set -u; cd "$(dirname "$0")/../.."; D=$(realpath -m "$1"); shift; mkdir -p "$D";
 for r; do
   p=(); [ "$r" = off ] || for x in ${r//,/ }; do case $x in -D*) p+=(--define "${x#-D}") ;; *) p+=(--core-param "$x") ;; esac; done
   t=${r//[,=]/_}; echo "== $r $(date +%T)"
-  nice -n 10 python3 sim/pocket_ds/run.py --nodebug --rom "${ROM:-build/ds-tests/mainfill.nds}" --frames "${FRAMES:-160}" --out "$D/run-$t" --obj-root "$D/obj" \
-    "${p[@]}" --plus skipfw ${PLUS:+--plus $PLUS} --plus stop_done --plus timeout_ms=9000 > "$D/$t.log" 2>&1
+  $([ "$(nice)" -ge 10 ] || echo nice -n 10) python3 sim/pocket_ds/run.py --nodebug --rom "${ROM:-build/ds-tests/mainfill.nds}" --frames "${FRAMES:-160}" --out "$D/run-$t" --obj-root "$D/obj" \
+    "${p[@]}" --plus skipfw ${PLUS:+--plus ${PLUS//,/ --plus }} ${NB:+--no-build} --plus stop_done --plus timeout_ms=9000 > "$D/$t.log" 2>&1
   echo "rc $? $(date +%T)"; grep -aE "^result|^value|^PASS|^FAIL|^sndload|TIMEOUT|atal|rror" "$D/$t.log" | cut -c1-330
 done

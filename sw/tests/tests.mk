@@ -5,10 +5,11 @@
 
 DT        := build/ds-tests
 DT_SRC    := sw/tests
-DT_ROMS   := hello irq sys cart g3d plane cputime latch win dmacpu g3dtex affdma dmau unitmem unitio unitph unitvr unitgx unita7 unitcpu mathprobe rtcprobe gbaslot gbasave ssdma ssgx capstale pwroff wifiram
+DT_ROMS   := hello a7wsnd irq sys cart g3d plane cputime latch win dmacpu g3dtex affdma dmau unitmem unitio unitph unitvr unitgx unita7 unitcpu mathprobe rtcprobe gbaslot gbasave ssdma ssgx ssfilm sssnd capstale pwroff wifiram dmaphase blacksweep swplock cleardef dmarules dmads2
 DT_A7_w   := 0x037F8000
 DT_A7_m   := 0x02380000
 DT_CODE_hello := TSHE
+DT_CODE_a7wsnd := TSAW
 DT_CODE_irq   := TSIR
 DT_CODE_sys   := TSSY
 DT_CODE_cart  := TSCA
@@ -34,15 +35,28 @@ DT_CODE_gbaslot := TSGB
 DT_CODE_gbasave := TSGS
 DT_CODE_ssdma := TSSD
 DT_CODE_ssgx := TSSG
+DT_CODE_ssfilm := TSSF
+DT_PAT_ssfilm := --pattern 0x20000:0x100000
 DT_CODE_capstale := TSCS
 DT_CODE_cheat := TSCH
 DT_CODE_cheatoff := TSCH
 DT_CODE_wifiram := TSWR
 DT_CODE_mainfill := TSMF
 DT_CODE_sndload := TSSL
+DT_CODE_sssnd := TSSN
+DT_CODE_dmaphase := TSDP
+DT_CODE_blacksweep := TSBS
+DT_CODE_swplock := TSSL
+DT_CODE_cleardef := TSCD
+DT_CODE_dmarules := TSDR
+DT_CODE_dmads2 := TSD2
 DT_PAT_cart   := --pattern 0x20000:0x10000
 DT_CODE_pwroff := TSPO
 DT_PAT_pwroff := --pattern 0x20000:0x10000
+
+# DT_BIOS9=<your bios9.bin>: ROMs that start from the DS menu too (mknds.py --bios9: they hold the BIOS's logo). In a
+# folder of its own (DT=build/ds-tests-menu), as make doesn't rebuild for it
+DT_BIOS9  ?=
 
 DT_CF     := -O2 -marm -ffreestanding -fno-builtin -nostdlib -fno-pic -mfloat-abi=soft \
              -fno-unwind-tables -fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter
@@ -80,13 +94,23 @@ $(DT)/$(3).nds: $(DT)/$(3)/arm9.elf $(DT)/$(3)/arm7.elf tools/ds-tests/mknds.py
 	$(OBJCOPY) -O binary $(DT)/$(3)/arm7.elf $(DT)/$(3)/arm7.bin
 	$(PYTHON) tools/ds-tests/mknds.py $$@ --title $(1) --code $(DT_CODE_$(1)) \
 	    --arm9 $(DT)/$(3)/arm9.bin --arm9-ram 0x02000000 \
-	    --arm7 $(DT)/$(3)/arm7.bin --arm7-ram $(DT_A7_$(2)) $(DT_PAT_$(1))
+	    --arm7 $(DT)/$(3)/arm7.bin --arm7-ram $(DT_A7_$(2)) $(DT_PAT_$(1)) $(if $(DT_BIOS9),--bios9 $(DT_BIOS9))
 endef
 $(foreach r,$(DT_ROMS),$(eval $(call DT_ROM,$(r),w,$(r))))
 $(foreach r,$(DT_ROMS),$(eval $(call DT_ROM,$(r),m,$(r)_m7)))
 # cheat: needs its cheat file and the core's CHEATS (docs/results/cheats-20261222), so not among ds-tests' ROMs
 $(eval $(call DT_ROM,cheat,w,cheat))
 $(eval $(call DT_ROM,cheatoff,w,cheatoff))
+# blow: needs a button held (sim/pocket_ds/blow_core_test.py)
+DT_CODE_blow  := TSBL
+$(eval $(call DT_ROM,blow,w,blow))
+# dssleep: needs the lid and a key (sim/ds/sleep.sh)
+DT_CODE_dssleep := TSDZ
+$(eval $(call DT_ROM,dssleep,w,dssleep))
+# slot2: for people with a DS accessory (docs/results/slot2-real-20261229): shows it live, never ends
+DT_CODE_slot2 := TSS2
+DT_PAT_slot2  := --name "GBA Slot Detector"
+$(eval $(call DT_ROM,slot2,w,slot2))
 
 # Golden check in melonDS (census runner, tools/melonds-census/README.md):
 # 120 frames per ROM, a screenshot every 30 frames, a savestate at frame 119

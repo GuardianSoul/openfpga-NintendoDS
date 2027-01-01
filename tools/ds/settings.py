@@ -19,7 +19,9 @@ and at most MAX_LABEL characters: the Pocket's menu cut "L: Layout | R:
 Touch Mode" after 19 (#217), in a proportional font.
 """
 import argparse
+import re
 import sys
+from pathlib import Path
 
 # Touch Button (id 2) and Screen Layout (id 4) were removed (#217): A
 # is the pen and SELECT+R the layout. Ids and addresses are not reused.
@@ -36,9 +38,12 @@ import sys
 # Touch Point (8) is gone from the list (2026-12-15): which buttons carry a point is the Mark Points
 # mask's choice now, and a point is where a gesture starts from rather than a mode of its own. 3 bits a button
 GESTURES = [(0, 'None'), (1, 'Touch'), (2, 'Circle'), (3, 'Big Circle'), (4, 'Swipe Up'),
-            (5, 'Swipe Left'), (6, 'Swipe Down'), (7, 'Swipe Right'), (8, 'Rub')]
+            (5, 'Swipe Left'), (6, 'Swipe Down'), (7, 'Swipe Right'), (8, 'Rub'),
+            (9, 'Blow Microphone')]    # the DS's microphone hears blowing (the maintainer 2026-12-27; docs/results/mic-blow-20261228)
 # Rub (the maintainer 2026-12-15) is code 8, which needs a 4th bit per button: the gesture field goes 3 -> 4 bits wide
 GEST_W = 4
+FILL_STR = False       # core_top_ds FILL_STR: its fourth value, Fill + Stretch (--check compares these two as well); off since 2027-01-01 (the maintainer: it skips lines)
+FILL3D = True          # core_top_ds FILL3D: Fill Screen in the menu (--check compares the two)
 SETTINGS = [
     # Insert Slot 2 (the DS's GBA slot; docs/results/gba-slot-20261219; "GBA Slot" until 2026-12-20, the maintainer: renamed,
     # same id, address and bits so a saved choice carries over): Empty as before (all ones), or the .gba picked with
@@ -63,7 +68,7 @@ SETTINGS = [
     # Screen Mode (2026-12-15): one list for the four settings it replaces — Screen Rotation (id 8,
     # 2026-10-28, docs/screen-orientation.md), Screen Gap (id 18, 2026-12-14, the NDS Plus fork), Picture in
     # Picture (id 22, 2026-12-14, issue #19) and PiP: Entry Corner (id 23). They were already mutually
-    # exclusive in the RTL (core_top_ds pip_on: PiP only unrotated, and it outranks Fill Single Screen; the gap and the rotation are
+    # exclusive in the RTL (core_top_ds pip_on: PiP only unrotated, and it outranks Stretch Screen; the gap and the rotation are
     # stacked-layout only), so the menu says so too. Rotate CW is the old Right (clockwise), Rotate CCW the
     # old Left. Ids 8, 18, 22, 23 and 25 are not reused; a saved Screen Rotation / Gap / PiP choice does not
     # carry over (the Pocket keys saved settings by id). The corner the small screen starts in is gone with
@@ -82,12 +87,19 @@ SETTINGS = [
         # SELECT + L/R swap the screens, Left/Right move the small one round eight places, Up/Down its transparency
         (2, 'Picture in Picture'),
         (4, 'Rotate CW'), (5, 'Rotate CCW')]),
-    # Fill Single Screen (2026-11-14 as "Aspect Ratio: Original / Fill Screen"; a checkbox since 2026-12-01, as
+    # Stretch Screen (2026-12-30: this name for the stretched picture; "Fill Screen" is kept for the coming option that
+    # shows more of a 3D scene instead, docs/results/wide3d-20261230, with an id of its own. "Fill Single Screen" until then; 2026-11-14 as "Aspect Ratio: Original / Fill Screen"; a checkbox since 2026-12-01, as
     # openfpga-PlayStation's "Fill Screen" of 2026-11-29; same id, address and bit, so saved choices carry over): single-screen
     # layouts only (top only, bottom only) go through video.json mode 6 at the Pocket's 10:9, 16:9 docked. Stacked
     # keeps its shape (two screens can't fill the Pocket); rotated single screens too (APF has 8 scaler modes: their
     # two Fill twins don't fit)
-    ('Fill Single Screen', 15, 0x5000_002C, 0, 1, 0, [
+    # the maintainer, 2027-01-01: the list's names are Stretch Single Screen and Fill Single Screen, the values unchanged: 1 is the stretched picture,
+    # which 0.6.0 called Fill Single Screen (its checkbox saved 1), 2 the taller view
+    # FILL3D: the list of three it becomes with Fill Screen (core_top_ds FILL3D), same id and values, so a saved Stretch Screen stays
+    ('Aspect Ratio', 15, 0x5000_002C, 15, 2, 0, [
+        (0, 'Original'), (1, 'Stretch Single Screen'), (2, 'Fill + Center'), (3, 'Fill + Stretch')] if FILL_STR else [
+        (0, 'Original'), (1, 'Stretch Single Screen'), (2, 'Fill Single Screen')]) if FILL3D else
+    ('Stretch Screen', 15, 0x5000_002C, 15, 2, 0, [
         (0, 'Off'), (1, 'On')]),
     # the maintainer 2026-11-27: "Screen Toggle" and "Cursor Toggle", named for what they toggle, options Off or the combo (ids, values and
     # defaults unchanged, so saved choices carry over; 0 = the combo on). Screen Toggle 2 bits since 2026-11-27
@@ -98,9 +110,15 @@ SETTINGS = [
     # 2026-11-27; main 94c836cb6 had moved the combo first as a workaround)
     ('Screen Toggle', 16, 0x5000_0014, 18, 2, 0, [
         (1, 'Off'), (0, 'SELECT + L/R')]),
+    # Fast Forward (2026-12-27: "a working fast forward function, that can be mapped to a shortcut as toggle or hold";
+    # docs/results/fast-forward-20261227): SELECT + Y, or a docked controller's R2, switches it or runs it while
+    # held (the Pocket's own Controls menu cannot change a core's buttons). Off by default. On Y since 2026-12-28 (the maintainer: Touch Mode by
+    # SELECT + A alone frees the others): SELECT + START and SELECT + the D-pad stay Picture in Picture's
+    ('Fast Forward', 34, 0x5000_005C, 13, 2, 0, [
+        (0, 'Off'), (1, 'Toggle: SELECT + Y'), (2, 'Hold: SELECT + Y')]),
     # "Touch Toggle" (2026-12-15; was "Cursor Toggle"): the same id, address and bit
     ('Touch Toggle', 17, 0x5000_0018, 1, 1, 0, [
-        (1, 'Off'), (0, 'SELECT + A/B/X/Y')]),
+        (1, 'Off'), (0, 'SELECT + A')]),
     # "Touch: D-Pad Cursor" (2026-12-15; was "Touch: Cursor Speed"), listed above the buttons. None lets
     # the D-pad reach the game instead of moving the cursor; Slow 1, Normal 3, Fast 6 px/frame as before, and
     # Normal stays the default. The old values shift (0 was Slow, 2 was Fast), so id 27, not Cursor Speed's 6: with the old id a
@@ -124,13 +142,15 @@ SETTINGS = [
 ]
 PACKET_BITS = 36
 MAX_LABEL = 19   # 18 until "Touch: Cursor Speed" (2026-11-06); the menu showed 19 in #217
+APF_LABEL = 23   # the format's own limit for a name
+LONG = {'Stretch Single Screen'}   # over MAX_LABEL by the maintainer's choice (2027-01-01; openfpga-PlayStation's menu has options of 21 as well)
 # RTL names of settings renamed in the menu, so the header's localparams stay put
 TAGS = {f'Touch: {b} Button': f'{b}_IN_TOUCH_MODE' for b in 'ABXY'} | {'Touch: D-Pad Cursor': 'DPAD_CURSOR',
-        'Screen Toggle': 'SELECT_LR', 'Touch Toggle': 'SELECT_ABXY', 'Fill Single Screen': 'ASPECT_RATIO', 'Touch: Mark Points': 'SETUP_POINTS', 'Insert Slot 2': 'GBA_SLOT'}
+        'Screen Toggle': 'SELECT_LR', 'Touch Toggle': 'SELECT_ABXY', 'Stretch Screen': 'ASPECT_RATIO', 'Aspect Ratio': 'ASPECT_RATIO', 'Touch: Mark Points': 'SETUP_POINTS', 'Insert Slot 2': 'GBA_SLOT'}
 ACTIONS = set()   # APF 'action' variables (ids): a write each press, the value ignored
 NOT_KEPT = {28}    # ids the Pocket doesn't save
 HIDDEN = {28}      # the hardware has them, the menu doesn't (the lid: save states close it themselves, the maintainer 2026-12-17)
-CHECKS = {15, 26, 28, 29, 33} # APF 'check' variables (ids): Fill Single Screen, Touch: Mark Points, Close Lid, Skip Firmware, Enable Cheats (Screen Gap joined Screen Mode, 2026-12-15)
+CHECKS = {26, 28, 29, 33} | (set() if FILL3D else {15}) # APF 'check' variables (ids): Stretch Screen, Touch: Mark Points, Close Lid, Skip Firmware, Enable Cheats (Screen Gap joined Screen Mode, 2026-12-15)
 
 
 def interact_variables():
@@ -177,10 +197,17 @@ def main():
         assert addr >> 8 == 0x500000 and bit + width <= PACKET_BITS and (vid in ACTIONS or dv in [v for v, _ in options]), name
         assert all(v < 1 << width for v, _ in options), name
         for label in [name] + [t for _, t in options]:
-            assert len(label) <= MAX_LABEL, f'menu label too long ({len(label)} > {MAX_LABEL}): {label!r}'
+            most = APF_LABEL if label in LONG else MAX_LABEL
+            assert len(label) <= most, f'menu label too long ({len(label)} > {most}): {label!r}'
     if a.svh:
         open(a.svh, 'w').write(svh())
     if a.check:
+        top = re.search(r'parameter integer FILL3D = (\d+)', (Path(__file__).resolve().parents[2] / 'rtl/pocket/core_top_ds.sv').read_text())
+        if (int(top[1]) != 0) != FILL3D:
+            sys.exit(f'settings.py FILL3D is {FILL3D}, core_top_ds FILL3D {top[1]}: the menu and the core must have the same list')
+        top = re.search(r'parameter integer FILL_STR = (\d+)', (Path(__file__).resolve().parents[2] / 'rtl/pocket/core_top_ds.sv').read_text())
+        if (int(top[1]) != 0) != FILL_STR:
+            sys.exit(f'settings.py FILL_STR is {FILL_STR}, core_top_ds FILL_STR {top[1]}: the menu and the core must have the same list')
         if open(a.check).read() != svh():
             sys.exit(f'{a.check} is stale: run tools/ds/settings.py --svh {a.check}')
 

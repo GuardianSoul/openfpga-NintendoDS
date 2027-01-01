@@ -48,6 +48,7 @@ module nds_ss #(
     input  wire        rn,                     // the bridge's reset_n: low, the Pocket holds the core in reset
     input  wire        other,                  // core_bridge_cmd host_other: the Pocket has gone on to another host command
     input  wire        tsv, tack,              // nds_apf_host tgt_sv: the save flush's target command is in flight; its ack ("bu")
+    input  wire        rfly,                   // nds_apf_host rd_fly: a read of a file is with the Pocket: the answer waits (the read-out would lose it)
     input  wire        fls,                    // nds_apf_host sv_start: the flush's run starts
     input  wire        prq,                    // core_bridge_cmd dataslot_requestread: the Pocket's own slot read (0x0080) takes the ring
     input  wire        gone,                   // nds_fetch_hold: the DS has not taken the load in time: it ends as an error
@@ -147,8 +148,10 @@ module nds_ss #(
     wire go = start || load;
 `ifdef SS_SRV_MUT
     wire take = seen && |fb;                                           // (mutant: the answer while the flush is read)
+`elsif SS_RFLY_MUT
+    wire take = seen && |fb && (DEFER || !srv);                                   // (mutant: the answer under a read of the card)
 `else
-    wire take = seen && |fb && (DEFER || !srv);                                   // the DS's answer, taken
+    wire take = seen && |fb && (DEFER || !srv) && !rfly;                                   // the DS's answer, taken
 `endif
     assign rd_run = busy && !isl && take && fb[0];
     // BOOT: the DS starts as soon as the ROM's size is known (core_top_ds go), not at the Pocket's Reset Exit, and needs its card for it. A

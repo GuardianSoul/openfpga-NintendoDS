@@ -47,7 +47,11 @@ module gpu3d_fpass #(
     // plane, and every such read finds it: right of x = 255 the line's own x = 0, cleared by then, which is also
     // what fp_cur holds when the next line's x = 0 lands; below line 191 the slot of line 189, cleared; above line
     // 0 the RAM, which F_P1 fills at the frame's start with an entry the renderer's clear has just written
-    parameter bit EDL = 0
+    parameter bit EDL = 0,
+    // EMP (gpu3d_raster RULES 8388608): edge marking without antialiasing over two layers. The coverage's place holds whose edges the two layers'
+    // pixels are (gpu3d_raster P22): an unmarked edge pixel that is its neighbour's by the fill rules shows the lower layer where that has the
+    // neighbour's edge, equally flat or steep
+    parameter bit EMP = 0
     // LB1 with LOW (gpu3d_raster LBA): anti-aliasing with the lower layer on the lean pass. The lower layer is a RAM
     // of its own with one read a clock, given as the top's (rd_gnt); the pass reads it (bot_raddr) only for a pixel
     // whose top has an edge flag (AA on), in F_2, which holds for the port (rd_urg), landing in fp_bot at F_3 with the
@@ -84,6 +88,7 @@ module gpu3d_fpass #(
     input  logic [4:0]   tbl_addr,
     input  logic [14:0]  tbl_data,
     input  logic         frame_go,
+    input  logic         l230,          // the frame has 230 lines and not 192
     input  logic [7:0]   lines_done,
     // line buffer (its own read copies, address {slot, x}): reads of lines
     // fp_y-1, fp_y, fp_y+1, and a clear of line fp_y-1 at fp_x when granted
@@ -105,6 +110,7 @@ module gpu3d_fpass #(
     output logic [7:0]   px_y,
     output logic [22:0]  px_color
 );
+    wire  [7:0] y_num = l230 ? 8'd230 : 8'd192, y_end = l230 ? 8'd229 : 8'd191;       // the frame's lines, its last one
     localparam int LW = 71;   // {attr (packed) 24, depth 24, colour 23}
     function automatic [5:0] exp5(input [4:0] c);  // 5-bit -> 6-bit colour
         exp5 = (c != 0) ? {c, 1'b1} : 6'd0;
@@ -228,7 +234,14 @@ module gpu3d_fpass #(
     wire         bl_go  = EDL && nx_win && nx_have && ef && !eh && !bl_have && !bl_iss && rd_gnt;
     wire         e_rdy  = !EDL || !ef || (eh ? ec_done : bl_have);
     // LBA: the lower layer is read for this pixel (its top has an edge flag, AA on); b_iss: that read lands now (F_3)
-    wire         b_need = LBA && dispcnt[4] && fp_cur[47];
+    wire         em_on = EMP && LBA && dispcnt[5] && !dispcnt[4];
+    wire         em_no = em_on && fp_cur[47] && !fp_cur[64] && fp_cur[53:52] == 2'b01;       // the top pixel is an edge without its pixels
+`ifdef G3D_EMPF_MUT
+    wire         em_low = em_no && fp_cur[55];                                               // (mutant: flat under steep too)
+`else
+    wire         em_low = em_no && fp_cur[55] && fp_cur[54] == fp_cur[58];
+`endif
+    wire         b_need = LBA && dispcnt[4] && fp_cur[47] || em_no;
     logic        b_iss;
     // the pass waits for a read it has not made: F_5 (the next pixel, the line below), LBA's F_FT / F_EM without fog
     // (the marking), LBA's F_2 (the lower layer)
@@ -399,7 +412,11 @@ module gpu3d_fpass #(
         case (fst)
             F_3:     begin off = fp_x == 0;      npid = e_pid(fp_prev); nz = e_depth(fp_prev); end
             F_3B:    begin off = fp_y == 0;      npid = e_pid(fp_upe);  nz = e_depth(fp_upe);  end
-            F_4A:    begin off = fp_y == 8'd191; npid = e_pid(fp_dne);  nz = e_depth(fp_dne);  end
+`ifdef G3D_F230E_MUT
+            F_4A:    begin off = fp_y == 8'd191;      npid = e_pid(fp_dne);  nz = e_depth(fp_dne);  end    // (mutant: line 191 is still the last)
+`else
+            F_4A:    begin off = fp_y == y_end; npid = e_pid(fp_dne);  nz = e_depth(fp_dne);  end
+`endif
             default: begin off = fp_x == 8'd255; npid = e_pid(fp_nxt);  nz = e_depth(fp_nxt);  end
         endcase
         if (off) begin npid = clear_pid; nz = clearz; end
@@ -503,6 +520,7 @@ module gpu3d_fpass #(
                     fp_out[22:18] = ln_o[22:18];
                 end
             end
+            if (em_low) fp_out = fp_bcol;
         end
 `ifndef SYNTHESIS
         always_ff @(posedge clk) if (!rst && LBA && FPSKIP && fst == F_4 && fp_attr[3:0] == 0)
@@ -604,11 +622,11 @@ module gpu3d_fpass #(
         F_IDLE: begin
             // line f needs line f+1 rendered (or f = 191 and the frame done)
 `ifdef G3D_FPSTART_MUT
-            if (fp_run && fp_done != 8'd192 &&
-                ((!fp_ahead[8] && fp_ahead[7:0] != 8'd0) || lines_done == 8'd192)) begin   // (mutant: >= 1)
+            if (fp_run && fp_done != y_num &&
+                ((!fp_ahead[8] && fp_ahead[7:0] != 8'd0) || lines_done == y_num)) begin   // (mutant: >= 1)
 `else
-            if (fp_run && fp_done != 8'd192 &&
-                ((!fp_ahead[8] && fp_ahead[7:1] != 7'd0) || lines_done == 8'd192)) begin
+            if (fp_run && fp_done != y_num &&
+                ((!fp_ahead[8] && fp_ahead[7:1] != 7'd0) || lines_done == y_num)) begin
 `endif
                 fp_y <= fp_done; fy3 <= fd3;
                 fst <= F_0;
@@ -715,7 +733,7 @@ module gpu3d_fpass #(
 `endif
             if (LOW) fm_b <= fz_frac;                                  // lower-layer density product (fm_a: F_EM)
             // (the lower layer: AA only; LBA: only under a top pixel with an edge flag, the AA blend's)
-            fst <= (FPSKIP && (!dispcnt[4] || (LBA && !fp_cur[47]))) ? F_5 : F_4W;
+            fst <= (FPSKIP && (!dispcnt[4] && !em_low || (LBA && !fp_cur[47]))) ? F_5 : F_4W;
         end
         F_4W: begin
             if (!LEAN) fog_dt <= fog_d;                                 // lower-layer density (the top's is used)
@@ -750,7 +768,7 @@ module gpu3d_fpass #(
             fp_x <= fp_x + 8'd1;
             if (fp_x == 8'd255) begin
                 fp_done <= fp_y + 8'd1; fd3 <= fy3_n;
-                if (fp_y == 8'd191) begin
+                if (fp_y == y_end) begin
                     frame_done <= 1'b1;
                     fp_run <= 1'b0;
                 end
@@ -797,5 +815,46 @@ module gpu3d_lane2 (
     wire signed [16:0] q1 = d1 * $signed({1'b0, f});
     assign p0 = q0[12:0];
     assign p1 = q1[12:0];
+`endif
+endmodule
+
+// A texture coordinate along a span in one DSP block: q = (l * lw + r * rw + (rnd ? 2^12 : 0)) >> 17, modulo 2^16. The ends l and r are taken
+// while ea, their weights (0 to 2^17) while en, and q is registered while en. The 2^12 is the block's own rounding constant: with accumulate low,
+// loadconst adds 2^load_const_value to the sum (Cyclone V handbook, variable-precision DSP blocks: load constant), so no adder follows it.
+// sim/gpu3d/lane_st checks the instance's settings against the model below
+module gpu3d_lane_st (
+    input  logic               clk,
+    input  logic               ea, en,
+    input  logic signed [16:0] l, r,
+    input  logic        [17:0] lw, rw,
+    input  logic               rnd,
+    output logic        [15:0] q
+);
+`ifdef ALTERA_RESERVED_QIS
+    wire [63:0] s;
+    cyclonev_mac #(
+        .operation_mode("m18x18_sumof2"),
+        .ax_width(17), .ay_scan_in_width(18), .bx_width(17), .by_width(18), .result_a_width(64),
+        .signed_max("true"), .signed_may("false"), .signed_mbx("true"), .signed_mby("false"),
+        .ax_clock("0"), .bx_clock("0"), .ay_scan_in_clock("1"), .by_clock("1"), .output_clock("1"),
+        .accumulate_clock("none"), .negate_clock("none"), .sub_clock("none"), .load_const_clock("none"), .load_const_value(12)
+    ) u_mac (
+        .clk({1'b0, clk, clk}), .ena({1'b0, en, ea}), .aclr(2'b00),
+        .ax(l), .ay(lw), .bx(r), .by(rw), .accumulate(1'b0), .negate(1'b0), .sub(1'b0), .loadconst(rnd), .resulta(s)
+    );
+    assign q = s[32:17];
+`else
+    logic signed [16:0] l_r, r_r;
+    logic        [17:0] lw_r, rw_r;
+    wire  signed [36:0] s = l_r * $signed({1'b0, lw_r}) + r_r * $signed({1'b0, rw_r})
+`ifdef G3D_LST_MUT
+                          + $signed({24'd0, rnd, 12'd0} >> 1);       // (mutant: 2^11)
+`else
+                          + $signed({24'd0, rnd, 12'd0});
+`endif
+    always_ff @(posedge clk) begin
+        if (ea) begin l_r <= l; r_r <= r; end
+        if (en) begin lw_r <= lw; rw_r <= rw; q <= s[32:17]; end
+    end
 `endif
 endmodule

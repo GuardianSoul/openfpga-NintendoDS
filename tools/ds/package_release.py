@@ -137,6 +137,7 @@ def main():
     (assets/'PLACE-BIOS-AND-GAMES-HERE.txt').write_text(
         'Place your own DS BIOS and firmware dumps here: bios9.bin (4,096 bytes), bios7.bin (16,384 bytes) '
         'and firmware.bin (262,144 bytes on a DS or DS Lite, or 131,072 bytes dumped from a DSi or 3DS). '
+        'These three can also go in a folder named bios here.\n'
         'Put your .nds games here too.\n'
         'No BIOS, firmware or game is included.\n')
 

@@ -15,7 +15,7 @@ for use with any DS core or emulator.
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/guardiansoul7)
 
-> **Status (0.6.0):** Many games boot and play, with sound, saves and all of the
+> **Version 0.6.1.** Many games boot and play, with sound, saves and all of the
 > DS's 2D and 3D effects. Many games now play close to a real DS in speed:
 > 3D geometry, memory copies and most of the main processor take about as long as
 > on a DS. Some games can still show missing lines in busy 3D scenes.
@@ -30,14 +30,15 @@ for use with any DS core or emulator.
 
 - **`.nds` games** straight from the SD card, with your own DS BIOS and firmware
 - **All of the DS's 2D and 3D effects:** 3D with fog, outlines, toon shading, real-time shadows, anti-aliasing and background pictures; 2D with mosaic, blending, windows and display capture
-- **Screen layouts:** both screens stacked, one screen filling the Pocket, [Focused Screen](#screen-modes) (one large, one small), [Picture in Picture](#picture-in-picture) with a small screen you can move and make transparent, the DS's screen gap, and rotation for games held like a book. Choose one in Core Settings; SELECT + L/R changes what it shows while you play
-- **Cursor-based touch:** a cursor on the D-pad with A as the stylus, gestures (circles, swipes, rub) on A, B, X and Y, and [Mark Points](#controls) to give each button its own fixed spot; the right stick moves the cursor in the Dock
+- **Screen layouts:** both screens stacked, one screen alone or [filling the Pocket](#aspect-ratio), [Focused Screen](#screen-modes) (one large, one small), [Picture in Picture](#picture-in-picture) with a small screen you can move and make transparent, the DS's screen gap, and rotation for games held like a book. Choose one in Core Settings; SELECT + L/R changes what it shows while you play
+- **Cursor-based touch:** a cursor on the D-pad with A as the stylus, gestures (circles, swipes, rub) or blowing into the microphone on A, B, X and Y, and [Mark Points](#controls) to give each button its own fixed spot; the right stick moves the cursor in the Dock
+- **[Fast Forward](#fast-forward):** switched or held with SELECT + Y; the sound keeps its speed
 - **Save states and Sleep:** save states with Memories, the Pocket's own save-state feature, and sleep with its power button
 - **Saves written while you play:** every EEPROM and FLASH save type is detected automatically, and the `.sav` works with melonDS and flashcarts
 - **The DS menu:** start through the DS's own start-up screens and menu, or straight into the game; your name, language and touch calibration come from your firmware
 - **Cheats:** Action Replay DS codes, chosen in the separate [Cheat Manager](#cheats) core
-- **GBA slot:** a `.gba` file or a GBA cartridge in the second slot, for DS games that read it
-- **Measured against a real DS's timing:** CPUs, caches, memory, DMA, the 2D and 3D engines and sound; [TIMING.md](TIMING.md) shows how close each part is
+- **GBA slot:** a `.gba` file or a GBA cartridge in the second slot, for DS games that read it, and [DS accessories](#ds-accessories) in the Pocket's cartridge slot (only the Rumble Pak has been tried on a Pocket so far: games see it, but it hasn't been felt shaking yet)
+- **Measured against a real DS's timing:** CPUs, caches, memory, DMA, the 2D and 3D engines and sound; 80% of the timings measured are within 10% of a DS's (0.6.0: 43%), and [TIMING.md](TIMING.md) shows how close each part is
 - **Dock support:** play on your TV, with analog sticks for the touch cursor and the D-pad
 
 ## What you need
@@ -55,14 +56,17 @@ No BIOS, firmware or game data is included, and none can be shared.
    there. `Assets/nds/GuardianSoul.NintendoDS/` holds the core's own boot file:
    the core doesn't start without it, or with the one from an older version. If your card
    already has `Platforms/nds.json` from another DS core, you can keep it.
-2. **BIOS and firmware:** copy these to `Assets/nds/common/`, with exactly
-   these names:
+2. **BIOS and firmware:** copy these to `Assets/nds/common/`, or to a folder
+   named `bios` in it (`Assets/nds/common/bios/`), with exactly these names:
 
    | File | What it is | Size |
    | --- | --- | --- |
    | `bios9.bin` | ARM9 BIOS | 4 KiB (4,096 bytes) |
    | `bios7.bin` | ARM7 BIOS | 16 KiB (16,384 bytes) |
    | `firmware.bin` | DS firmware | 256 KiB (262,144 bytes) from a DS or DS Lite; 128 KiB (131,072 bytes) from a DSi or 3DS |
+
+   Each file can be in either place; if it is in both, the one in `bios` is used.
+   If one is missing, the core shows its name on the screen when it starts.
 
    The core reads the user settings (name, language, birthday, touch
    calibration) from the firmware, as a DS does. No DS or DS Lite? The
@@ -148,8 +152,27 @@ transfer Pokémon or unlock extras. *Insert Slot 2* puts one there:
   adapter is needed. *Insert Slot 2* is set to Cartridge by default. Its save
   stays on the cartridge.
 
-GBA games don't run on this core; the slot only lets DS games read them. Slot
-accessories such as the Rumble Pak or the Guitar Grip aren't supported.
+GBA games don't run on this core; the slot only lets DS games read them.
+
+#### DS accessories
+
+With *Insert Slot 2* on Cartridge, the core also talks to the accessories made
+for the DS's second slot, put in the Pocket's cartridge slot:
+
+- Rumble Pak
+- Memory Expansion Pak
+- Guitar Grip
+- Paddle Controller
+- Slide Controller
+- Motion Pack
+- Easy Piano
+
+**Only the Rumble Pak has been tried on a Pocket so far:** games see it, but it
+hasn't been felt shaking yet. The others were only checked in simulation, with
+models made from public descriptions. It isn't known whether each one fits
+the Pocket's slot and gets the right voltage from it, and the Motion Pack may
+report its directions turned, because it sits another way round than in a DS.
+An accessory you don't have isn't imitated.
 
 ### Cheats
 
@@ -201,9 +224,15 @@ it gives the combos below.
 
 | Combo | Does |
 | --- | --- |
-| SELECT + L or R, SELECT + L + R | Change what the screens show; see [Screen modes](#screen-modes) |
+| SELECT + L or R | Change what the screens show; see [Screen modes](#screen-modes) |
+| SELECT + L + R | Both screens; again, back to the single screen you had before. In Focused Screen and Picture in Picture: hide the small screen or bring it back |
 | SELECT + D-pad, SELECT + START | Move the small screen and set its transparency, in [Picture in Picture](#picture-in-picture) only |
-| SELECT + A, B, X or Y | Touch mode on or off |
+| SELECT + A | Touch mode on or off |
+| SELECT + Y | [Fast Forward](#fast-forward), when it is on in [Settings](#settings) |
+
+Each combo can be switched off in [Settings](#settings); its buttons then go to
+the game. SELECT + B and SELECT + X always do. If you already hold A, B, X, Y or a
+direction when you press SELECT, it stays with the game and starts no combo.
 
 **Soft reset:** a game's own L + R + START + SELECT reset reaches the game.
 
@@ -212,19 +241,23 @@ cursor over the bottom screen and A is the stylus (touching while held).
 Each of A, B, X and Y can instead run a gesture from the cursor: a circle,
 a big circle, a swipe up, down, left or right, or a rub (see
 [Settings](#settings)); the cursor shows each gesture as it runs. While touch
-mode is on, the D-pad and the buttons set to a touch or gesture don't reach
-the game; anything set to None does. With an analog controller
+mode is on, the D-pad and the buttons set to a touch, a gesture or Blow
+Microphone don't reach the game; anything set to None does. With an analog controller
 in the Dock, the right stick moves the cursor whenever the bottom screen shows,
 also outside touch mode, R3 (pressing the stick) touches, and the left stick also
 works as the D-pad. See also [Touch in the screen modes](#touch-in-the-screen-modes).
+
+**Microphone:** set one of the *Touch: A/B/X/Y Button* settings to Blow
+Microphone. In touch mode, hold that button to blow; the cursor is a red
+microphone while you do. The other touch buttons keep working meanwhile.
 
 **Mark Points** gives each touch button its own fixed spot, for example one
 for each on-screen button.
 
 > **Assign the buttons first.** Mark Points only asks for buttons whose
-> *Touch: A/B/X/Y Button* setting is **not None**. By default only A is
-> assigned (to Touch), and B, X and Y are None, so only A is asked for. If
-> all four are None, nothing happens.
+> *Touch: A/B/X/Y Button* setting is Touch or a gesture, not None or Blow
+> Microphone. By default only A is assigned (to Touch), and B, X and Y are None,
+> so only A is asked for. If no button is assigned, nothing happens.
 
 1. Under Core Settings, set *Touch: A Button*, *Touch: B Button*, *Touch: X
    Button* and *Touch: Y Button* to Touch or a gesture for every button you want
@@ -243,6 +276,27 @@ The spots are the same for every game and are kept after a restart. Turning
 the setting off removes them. To mark them again, or to add a button you
 assigned later, turn the setting off, close the menu, then turn it on again.
 
+### Fast Forward
+
+Off by default. Choose how SELECT + Y works with *Fast Forward* in Core Settings:
+
+- **Toggle:** press SELECT + Y to start it, and again to stop it.
+- **Hold:** it runs from SELECT + Y until you let go of Y. You can let go of SELECT
+  before that.
+
+In the Dock, R2 on a controller does the same. A mark in the top left corner shows
+the speed reached, such as "1.4x".
+
+- **How much faster depends on the game.** The core skips the time in which the DS
+  waits for its screen. Some games gain little or nothing: those that keep the processor
+  busy all the time, show 3D on both screens, record their 3D picture before they show
+  it, or wait for their sound or a timer, as movies do.
+- **The sound keeps its speed and pitch,** and so does the DS's clock. The music
+  doesn't stay in step with a game that runs faster.
+- **The picture is less smooth** while it runs, and the small screen of Picture in
+  Picture is hidden.
+- A save state, the game's own saving and Mark Points pause it for that time.
+
 ## Screen modes
 
 Choose one with *Screen Mode* in Core Settings. It can be changed while a game
@@ -251,15 +305,29 @@ section and sends the buttons to the game.
 
 | Screen Mode | What you see | SELECT + L or R | SELECT + L + R |
 | --- | --- | --- | --- |
-| **Default** | Both screens stacked, the top screen alone or the bottom screen alone | Next (R) or previous (L) of the three | Both screens |
-| **Show Screen Gap** | As Default, with the space between a real DS's screens added when both show. For games that draw across both screens | As Default | Both screens |
+| **Default** | Both screens stacked, the top screen alone or the bottom screen alone | Next (R) or previous (L) of the three | Both screens; again, the single screen shown last (the top one if there was none) |
+| **Show Screen Gap** | As Default, with the space between a real DS's screens added when both show. For games that draw across both screens | As Default | As Default |
 | **Focused Screen** | Both screens, one at twice its size and the other at its own size, with the top screen always above the bottom one | Swap which screen is large | Hide the small screen or bring it back |
 | **Picture in Picture** | One screen at twice its size, with the other small over its edge | Swap the two screens | Hide the small screen, or bring it back |
-| **Rotate CW**, **Rotate CCW** | As Default, turned a quarter clockwise or counterclockwise. For games played with the DS held like a book | As Default | Both screens |
+| **Rotate CW**, **Rotate CCW** | As Default, turned a quarter clockwise or counterclockwise. For games played with the DS held like a book | As Default | As Default |
 
-*Fill Single Screen* makes the top or bottom screen alone fill the Pocket's
-whole screen. It works in Default and Show Screen Gap; the other modes keep
-their shape.
+### Aspect Ratio
+
+*Aspect Ratio* in Core Settings sets how the top or bottom screen looks when it
+shows alone. It works in Default and Show Screen Gap. Fill Single Screen also works in
+Picture in Picture, and in Focused Screen while SELECT + L + R hides the small
+screen.
+
+- **Original:** the DS's own shape, with black bars.
+- **Stretch Single Screen:** the picture is stretched to the Pocket's whole screen, so
+  everything looks taller, or wider in the Dock.
+- **Fill Single Screen:** shows more of the 3D scene at the top and the bottom. The DS's
+  picture stays in the center in its own shape, with 2D graphics and text at their
+  own size, and the core draws 19 more lines of 3D above it and 19 below. Nothing is
+  stretched, in the Dock either. The extra lines show only 3D. They stay black in
+  2D games, during Fast Forward, and in games that show 3D on both screens or
+  record their 3D picture before they show it, as Burnout Legends and the battles of
+  Golden Sun: Dark Dawn do.
 
 ### Picture in Picture
 
@@ -291,17 +359,18 @@ Under **Core Settings** in the Pocket menu. Defaults are in bold.
 | Setting | Choices | What it does |
 | --- | --- | --- |
 | Load GBA ROM | a `.gba` file | The GBA game for *Insert Slot 2*'s GBA ROM File; see [GBA slot](#gba-slot) |
-| Insert Slot 2 | Empty, GBA ROM File, **Cartridge** | What is in the DS's GBA slot. Changing it while a game runs is like pulling the cartridge out or putting it in |
+| Insert Slot 2 | Empty, GBA ROM File, **Cartridge** | What is in the DS's GBA slot. Cartridge is the Pocket's own slot, for a GBA cartridge or a [DS accessory](#ds-accessories). Changing it while a game runs is like pulling the cartridge out or putting it in |
 | Skip Firmware | On, **Off** | Off starts through the DS's start-up screens and menu; On starts the game directly. Takes effect at the next start. With a 128 KiB firmware dumped from a DSi or 3DS the game always starts directly: those dumps hold your user settings but not the DS menu |
 | Enable Cheats | **On**, Off | Off runs no cheats; your choices in Cheat Manager stay. See [Cheats](#cheats) |
 | Screen Mode | **Default**, Show Screen Gap, Focused Screen, Picture in Picture, Rotate CW, Rotate CCW | How the two screens are shown; see [Screen modes](#screen-modes) for each one and its buttons |
-| Fill Single Screen | On, **Off** | The top or bottom screen alone fills the Pocket's whole screen (Default and Show Screen Gap) |
+| Aspect Ratio | **Original**, Stretch Single Screen, Fill Single Screen | How the top or bottom screen looks when it shows alone; see [Aspect Ratio](#aspect-ratio) |
 | Screen Toggle | Off, **SELECT + L/R** | The screen combos, Picture in Picture's D-pad and START combos included; Off sends those buttons to the game with SELECT |
-| Touch Toggle | Off, **SELECT + A/B/X/Y** | The touch mode combo; Off sends the buttons to the game with SELECT |
+| Fast Forward | **Off**, Toggle: SELECT + Y, Hold: SELECT + Y | Runs the game faster; see [Fast Forward](#fast-forward). Off sends Y to the game with SELECT |
+| Touch Toggle | Off, **SELECT + A** | The touch mode combo; Off sends A to the game with SELECT |
 | Touch: D-Pad Cursor | None, Slow, **Normal**, Fast | How fast the D-pad moves the touch cursor (1, 3 or 6 pixels a frame). None leaves the D-pad to the game in touch mode |
-| Touch: A Button | None, **Touch**, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub | What A does in touch mode: None sends the button to the game; Touch touches while held; the others run a gesture from the cursor, or from the button's marked spot |
-| Touch: B Button, Touch: X Button, Touch: Y Button | **None**, Touch, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub | The same for B, X and Y |
-| Touch: Mark Points | On, **Off** | Gives each button a fixed spot. Only buttons set to something other than None above are asked for; see [Controls](#controls). Off removes the spots |
+| Touch: A Button | None, **Touch**, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub, Blow Microphone | What A does in touch mode: None sends the button to the game; Touch touches while held; Circle to Rub run a gesture from the cursor, or from the button's marked spot; Blow Microphone blows into the DS's microphone while held |
+| Touch: B Button, Touch: X Button, Touch: Y Button | **None**, Touch, Circle, Big Circle, Swipe Up, Swipe Left, Swipe Down, Swipe Right, Rub, Blow Microphone | The same for B, X and Y |
+| Touch: Mark Points | On, **Off** | Gives each button a fixed spot. Only buttons set to Touch or a gesture above are asked for; see [Controls](#controls). Off removes the spots |
 
 ## Pocket limitations
 
@@ -310,7 +379,8 @@ The Pocket lacks some of the DS's hardware, so these can't work:
 - **No touchscreen:** touch is mapped to the buttons; see [Controls](#controls).
   Games that need fast or precise stylus input (drawing, quick taps) are hard or
   impossible to play this way.
-- **No microphone:** games that ask you to blow or speak hear silence.
+- **No microphone:** when a game asks you to blow, hold a button set to Blow
+  Microphone; see [Controls](#controls). Games that ask you to speak hear silence.
 - **No wireless:** the Pocket has no WiFi radio. There is no local wireless
   play, download play or Nintendo WFC. The core keeps enough of the DS's
   WiFi hardware (registers, no radio) for games to start and run without a
@@ -319,15 +389,13 @@ The Pocket lacks some of the DS's hardware, so these can't work:
 
 ## Known issues
 
-As of 0.6.0:
-
-- **Line glitches:** some games can still show thin gray or black lines in busy
-  3D scenes, such as several scenes in Golden Sun: Dark Dawn, though less often
-  than in 0.5.6.
-- **Slowdowns:** The Legend of Zelda: Phantom Hourglass can slow down a little in
-  some places, for example when you walk along the beach.
-- **Black blinks:** Transformers: Decepticons can still blink to black for a moment,
-  though less than before.
+- **Line glitches:** some games can still show missing lines in busy 3D scenes.
+- **Slowdowns:** a few games slow down in some places. In very heavy scenes a
+  DS slows down too, for example in Kingdom Hearts 358/2 Days when the Heartless appear
+  in Agrabah (Mission 19), and in Burnout Legends' first race before the first corner.
+- **Black blinks:** a few games can still blink to black for a moment.
+- **Pokémon HeartGold and SoulSilver** can show wrong character sprites, or stay
+  on a black screen, when you enter or leave a place. Save in the game often.
 - **DSi:** DSi-only games and DSi enhancements are not supported.
 - **DS settings aren't saved** when you quit the core; see [DS menu](#ds-menu).
 - **DS menu:** pop-up messages in its system settings can show lines through
@@ -336,40 +404,93 @@ As of 0.6.0:
 
 ### Known differences from a real DS
 
-The core's rules come from measurements on a real DS. Where the Pocket's
-memory or chip budget forces a difference, it is recorded. The core's
-timing against a real DS, measured on the Pocket with 0.6.0's last test build, is listed row by
-row in [TIMING.md](TIMING.md). The main differences as of 0.6.0:
+The core's rules come from measurements on a real DS. This list is where it still
+does something else that a player or a developer can notice. Most lines matter only
+to test programs: a game is known to show the effect only where the line says so.
+[TIMING.md](TIMING.md) compares the timing row by row.
 
-- The ARM9's caches are larger than the DS's: 16 KiB instruction (4-way,
-  as on the DS) and 8 KiB data (2-way), instead of 8 KiB and 4 KiB, both
-  4-way. This makes up for the Pocket's slower external memory. Cache
-  replacement is per set instead of the DS's global counter. Games can't
-  see the difference, only its timing.
-- After a reset in the middle of a run, the ARM7's saved status registers (SPSR)
-  still hold their old values until a program writes them.
-- Some memory access costs differ from the DS's: some ARM9
-  accesses to main RAM and VRAM, ARM7 loads and stores to VRAM and its stores to
-  WRAM, and ARM7 code that runs from main RAM.
-- The ARM9's write buffer holds 8 entries instead of the DS's 10.
-- 2D registers changed in the middle of a line (scroll, palette, map base,
-  mosaic, blending and windows) take effect from a snapshot taken at the
-  start of the line. Effects that rewrite these mid-line differ.
-- The 3D engine reads its textures from memory that is slower than the DS's. To
-  make up for that it can render up to a whole frame ahead, where a DS stays
-  about 43 lines ahead. A late 3D line can show as a missing line.
-- A `BOX_TEST` command inside an open vertex list locks up a real DS. The
-  core doesn't reproduce the lock-up.
-- The geometry engine runs behind the DS's timing model, so the polygon
-  counter (`RAM_COUNT`) read right after the engine reports idle can show a
-  partial count; it reaches the full count shortly after. No polygons are
-  lost.
-- DMA between two VRAM banks mapped to the ARM9 (LCDC) and DMA started by a timer
-  are slower than on the DS; other DMA takes about the DS's time or less.
-- The ARM9's memory protection unit doesn't raise data aborts.
-- A few WiFi register details (start-up counter, baseband reads) differ.
-- The display mode that shows a picture straight from main memory is missing. No
-  game is known to use it.
+**3D**
+
+- A 3D line that isn't ready in time shows only the background. A DS shows the
+  polygons it had drawn so far. This is the cause of missing lines in games.
+- Textures come from slower memory than the DS's. A scene that reads from all over
+  its textures can have late lines where a DS has none.
+- The core can draw up to a whole frame ahead, a DS about 43 lines. So some scenes
+  that are too heavy for a DS come out complete here, and `RDLINES_COUNT` reads lower.
+- A line can hold fewer polygons: about 255 quads on the same two lines, where a DS
+  draws up to 2,047 polygons on a line. The rest are left out.
+- Triangle strips with very large W values (from 0x8000) share their vertices here. On
+  a DS they don't, so its vertex count is higher.
+- Reading a matrix back from the geometry engine takes longer: one word 12 ARM9 clocks
+  where a DS takes 8, eight words with one `LDM` 96 where a DS takes 22, and all 16 words
+  of the clip matrix 210 where a DS takes 60. The core's times are from simulation.
+- `BOX_TEST` inside an open vertex list, or a new `BEGIN` over an unfinished polygon,
+  locks up a DS. The core goes on. `GXSTAT` also doesn't stay busy while a polygon is
+  unfinished.
+
+**2D and display**
+
+- 2D registers and palettes changed in the middle of a line (scroll, map base, mosaic,
+  blending, windows) take effect from the next line. On a DS they change the
+  rest of the line.
+- A background that is switched on shows one line earlier than on a DS.
+- With `DISPCNT` bit 23 set, a DS has less time to draw sprites and leaves some out on
+  a full line. The core draws them all.
+- A backdrop that is both the first and the second blending target isn't blended with
+  itself, as it is on a DS.
+- Where two VRAM banks are mapped to the same address, the core reads and writes only
+  the first one. A DS combines them on a read and writes both.
+- The display mode that shows a picture straight from main memory is missing, also as
+  a source for display capture.
+- With both screens showing, one has 16-bit color instead of the DS's 18-bit: the bottom
+  one when they are stacked, the small one in Focused Screen and Picture in Picture. In
+  Rotate CW and during Fast Forward, everything has 16-bit color.
+
+**Processors and memory**
+
+- The two processors share main memory evenly. On a DS, `EXMEMCNT` gives one of them
+  priority, and the other can wait much longer.
+- An ARM9 read of a hardware register soon after several stores to main memory waits
+  until all of them are written. A DS doesn't wait for all of them.
+- The ARM9's memory protection unit checks no access rights and raises no aborts. The
+  instruction cache follows only the regions that cover all of main memory, not
+  smaller ones inside it.
+- Cache lines are always replaced in turn. The random mode and locked lines are missing.
+- After a reset in the middle of a run, the ARM7's saved status registers (SPSR) keep
+  their old values until a program writes them.
+- While a game has the DS asleep, `VCOUNT` counts on. On a DS the screen's lines stop too.
+  The ARM9, the timers and the display's interrupts stop on both.
+- At addresses where a DS has nothing, both processors read 0 and writes are lost, as on
+  a DS, but such a read can take longer. At a few of them the core's own programs can be
+  read instead (ARM7: 0x8000 to 0xFFFF and 0x18000 to 0x1BFFF, ARM9: from 0xFFFF4000),
+  and the ARM9's BIOS shows again from 0xFFFF1000 to 0xFFFF3FFF.
+
+**DMA and interrupts**
+
+- DMA from main memory to shared WRAM takes about five times as long as on a DS, in
+  simulation.
+- HBlank DMA out of VRAM, or into VRAM, palettes or OAM behind another channel, starts
+  later in the line than on a DS. A channel without repeat that is switched on shortly
+  after an HBlank can still run in that line; a DS waits for the next one.
+- DMA started by the GBA slot or by WiFi, and the interrupts of the GBA slot and the clock
+  chip's alarms, never come.
+
+**Sound**
+
+- Sound is put out as interpolated 16-bit samples, not as the DS's 10-bit signal.
+  `SOUNDBIAS` can be written and read back but changes nothing.
+- The capture setting that adds a channel to its neighbor (`SNDCAPxCNT` bit 0) is ignored.
+- A sound channel that plays from address 0x4000, where nothing is, is silent. On a DS
+  it gives a constant level.
+- A sound that plays from video memory can read a 0 in place of a sample while the ARM7
+  waits at a sound register, and a capture into video memory can lose samples then.
+
+**Other**
+
+- Games load from the SD card, which can take longer than from a DS card.
+- The infrared link in some game cards is missing.
+- WiFi registers read back what games expect with nobody nearby, but the WiFi counters
+  and timers don't run.
 
 ## Hardware tests for developers
 
@@ -377,7 +498,7 @@ row in [TIMING.md](TIMING.md). The main differences as of 0.6.0:
 programs that measured the DS for this core, ready to run on a flashcart, in an
 emulator or on another core:
 
-- 34 test ROMs with their source: CPU and memory timing, caches, DMA, 2D, 3D
+- more than 50 test ROMs with their source: CPU and memory timing, caches, DMA, 2D, 3D
   and sound
 - what a real DS gave for them, and a script that compares your run with it
 - the rules those results show
@@ -407,10 +528,10 @@ timing, not an emulator's shortcuts:
   instruction and memory costs, caches, DMA, the geometry and 3D engines,
   the 2D engine, sound and more.
 - They ran on a DS and a DS Lite from a SuperCard DSTWO and saved their
-  results to its SD card, over 44 hardware runs.
+  results to its SD card, in more than 50 hardware runs.
 - The same programs also run on the Pocket, where they write their results
   into the game save. [TIMING.md](TIMING.md) compares the two, row by row.
-- Each measured rule went into a ledger of about 190 rules, with the core's
+- Each measured rule went into a ledger of about 200 rules, with the core's
   status for each one: follows, parked with a reason, or a known
   difference.
 
@@ -456,12 +577,23 @@ and the core must run at 67 MHz.
   [NDS Plus](https://github.com/florianalber/nds-plus) fork: the Screen Gap
   setting, saves written to the SD card during play, and an SRAM timing
   fix.
+- [ollisulopuisto](https://github.com/ollisulopuisto): a button that is already held
+  when you press SELECT stays with the game, and the red half line at the top of
+  Picture in Picture is gone (pull requests 25 and 26).
 
 ## Credits
 
 - [melonDS](https://github.com/melonDS-emu/melonDS) by Arisotura and the
-  melonDS team: the behavior reference the core was checked against, and
-  the base of the census tool.
+  melonDS team (GPL-3.0): the behavior reference the core was checked against,
+  the base of the census tool, and the list of each game's save type in the core's
+  boot file.
+- [NDS_MiSTer](https://github.com/MiSTer-devel/NDS_MiSTer) by [Kitrinx](https://github.com/Kitrinx),
+  SplashDev88 and contributors (GPL-3.0), the version of this core for MiSTer. Where
+  measurements of a real DS agree, this core took over its rules for drawing and
+  clipping 3D, the time of `BOX_TEST`, short sound loops and the end of a sound,
+  reads of an empty IPC FIFO and of addresses where nothing is, and the pace of ARM7
+  code and DMA in main memory. SplashDev88 also found two faults that cost 2D lines,
+  in C.O.P. The Recruit and The Legend of Kage 2.
 - [GBATEK](https://problemkaputt.de/gbatek.htm) by Martin Korth: the DS
   hardware documentation.
 - [SERV](https://github.com/olofk/serv) by Olof Kindgren: the shell CPU.

@@ -28,7 +28,8 @@
 // WREN 06h / WRDI 04h (status bit 1), RDID 9Fh (20h 40h 12h, then 0).
 // PW 0Ah answers as melonDS (0 for address bytes, then the written byte). With FWR it writes the image, only after a
 // WREN and only in the two user settings pages (the image's last 512 bytes: 0x3FE00, or 0x1FE00 of a 128 KiB one), so
-// a stray write can't damage the firmware; the address stays in its 256-byte page. The bytes go to the image as they
+// a stray write can't damage the firmware; while the boot program runs (boot) anywhere: it fills in an empty network
+// address (sw/boot/boot7.s macfix). The address stays in its 256-byte page. The bytes go to the image as they
 // come (the chip writes the page when it is released). The release ends the write enable, and the status register then
 // shows busy (bit 0) once: on the chip for some 11 ms, here for one status byte (a release right after the three
 // address bytes counts as a write too). Not built: PP 02h (it only clears
@@ -43,7 +44,7 @@
 // control byte that starts a conversion of channel bits 6:4 (8-bit mode,
 // bit 3, clears the low 4 bits); the next two bytes return the 12-bit result
 // (bits 11:5, then 4:0 << 3), later bytes 0. Channel 1 is Y, 5 is X, 6 the
-// microphone (silent: 800h), the others FFFh. Pen up reads X 0 and Y FFFh;
+// microphone (silent: 800h; BLOW and blow: noise, below), the others FFFh. Pen up reads X 0 and Y FFFh;
 // pen down gives raw = ((t * k) >> 8) + o clamped to 0..4095, t the cursor pixel
 // tx/ty taken at the control byte, k (unsigned 6.8, below 64 adc steps a pixel)
 // and o (signed, 14 bits) that axis's calibration: the boot program inverts the
@@ -55,7 +56,12 @@
 // TCQ: the touch conversion's tc_p is cleared a clock after the control byte, from a flag, and the steps wait for that clock (timing:
 // #4419 the fabric's request -> tc_p -1.014 ns). The answer bytes come at least 64 ticks later, the conversion takes 10 clocks
 // RDZ (nds_io RDZ): io_rdata is 0 but in the clock after a read's request
-module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter bit RDZ = 1'b0) (
+module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter bit RDZ = 1'b0, parameter bit BLOW = 1'b0,
+    // TE: busy ends this many ticks early (0 to 63). The ARM7's store starts the count some clocks after the DS's would and its read of busy
+    // takes 6 cycles, not 3, so a byte in a polling loop came out 5 % long at 2 MHz (dsunits a7_spi: the DS 148, the Pocket 155.4)
+    // -2 with nds_arm7_port QR bit 1 (busy read in 3 cycles, as on the DS): two ticks late. At 0 the loop at 4 MHz saw the end one turn early
+    // (79.4 cycles, the DS 85); -1 to -4 give 86.4, 149.4 and 275.4 for the DS's 85, 148 and 274. Not at 512 kHz (the count's 9 bits)
+    parameter int TE = 0) (
     input  logic        clk,
     input  logic        rst,
     input  logic        tick,
@@ -64,12 +70,14 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     input  logic [3:0]  io_be,
     input  logic [31:0] io_wdata,
     output logic [31:0] io_rdata,
+    output wire  [31:0] now,        // the same word, always (nds_arm7_port QR)
     output logic        irq,
     output logic        pwr_off,
     output logic [1:0]  bl_off,       // {upper, lower} screen's backlight off (register 0 bits 3, 2): the screen is dark
     // firmware image
     output wire         fw_req,
     output wire  [17:2] fw_addr,
+    input  logic        boot,       // the boot program (BOOTCTL's raw bit): the whole image can be written (boot7.s macfix)
     input  logic        fw_half,    // the firmware image is 128 KiB: mirrored (static from before the core runs)
     input  logic        fw_ack,
     input  logic [31:0] fw_rdata,
@@ -77,6 +85,8 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     output wire  [7:0]  fw_wd,
     output wire  [3:0]  fw_be,
     // touchscreen
+    input  logic        line,       // (BLOW) one clock a scanline
+    input  logic        blow,       // (BLOW) a button blows into the microphone
     input  logic        pen,
     input  logic [7:0]  tx,
     input  logic [7:0]  ty,
@@ -90,6 +100,7 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     logic [8:0] tmr;
     logic [7:0] sd;             // answer byte
 
+    assign now = {8'd0, en && !busy ? sd : 8'd0, en, ie, 2'd0, hold, m16, dev, busy, 5'd0, baud};
     wire       wcnt  = io_req && io_we && io_be[1:0] == 2'b11;
     wire       wdat  = io_req && io_we && io_be[2];
     wire       n_en   = wcnt ? io_wdata[15] : en;
@@ -98,6 +109,13 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     wire [1:0] n_baud = wcnt ? io_wdata[1:0] : baud;
     wire [7:0] v     = io_wdata[23:16];
     wire       go    = wdat && n_en && !busy;
+    // the count: a start's (64 << baud) - 1 (63, 127, 255 or 511: its three top bits from the baud, no shift or subtract), else tmr, for the adder that takes 1 off
+`ifdef SPI_TMR_MUT
+    wire [8:0] tmr_a = go ? {n_baud == 2'd3, n_baud[1], n_baud[0], 6'h3F} : tmr;         // (mutant: baud 2 loses bit 6)
+`else
+    wire       n_b3  = n_baud == 2'd3;
+    wire [8:0] tmr_a = !go ? tmr : TE >= 0 ? {n_b3, n_baud[1], n_baud != 2'd0, 6'(63 - TE)} : {n_baud[1], n_baud[0], n_baud == 2'd0 || n_b3, n_b3 ? 6'd63 : 6'(-TE - 1)};
+`endif
     wire       rel   = (go && !n_hold) || (wcnt && en && !io_wdata[15]);
     wire [1:0] rdev  = go ? n_dev : dev;
 
@@ -147,8 +165,10 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     wire        f_set   = 1'b1;                                // (mutant: the whole image writable)
 `elsif SPI_FWHALF_MUT
     wire        f_set   = &f_ra[17:9];                         // (mutant: a 128 KiB image's own address of the pages refused)
+`elsif SPI_NOBOOT_MUT
+    wire        f_set   = &f_ra[16:9] && (f_ra[17] || fw_half);  // (mutant: the boot program refused)
 `else
-    wire        f_set   = &f_ra[16:9] && (f_ra[17] || fw_half);
+    wire        f_set   = &f_ra[16:9] && (f_ra[17] || fw_half) || boot;
 `endif
     logic [7:0] f_byte;
     always_comb case (f_ra[1:0])
@@ -226,12 +246,29 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
     end
     end endgenerate
     wire  [11:0] t_raw = tc_sum[15] ? 12'h000 : tc_sum[14:12] != 3'd0 ? 12'hFFF : tc_sum[11:0];    // channels 5 (X), 1 (Y)
+    // BLOW: what the microphone hears while a Blow button is held (docs/results/mic-blow-20261228). Blowing drives a DS's microphone
+    // into its limits: every answer is within 1/16 of 000h or FFFh, and the side it is on changes at random, 1 line in 16, some
+    // 490 times each way a second, so most of it is below 500 Hz whatever rate a game samples at. The low 8 bits are noise, with
+    // bit 4 (the lowest of the 8-bit mode) the other way at every conversion: no two answers in a row are the same
+    wire  [11:0] m_res;
+    generate if (BLOW) begin : g_blow
+        logic [16:0] n = '0;                // x^17 + x^14 + 1, a step a clock (inverted: from 0), so the two answer bytes see different steps: noise either way
+        logic side = 1'b0, alt = 1'b0;
+        always_ff @(posedge clk) begin
+            n <= {n[15:0], !(n[16] ^ n[13])};
+            if (line && n[3:0] == 4'd0) side <= !side;
+            if (tc_go && v[6:4] == 3'd6) alt <= !alt;
+        end
+        assign m_res = blow ? {{4{side}}, n[7:5], alt, n[3:0]} : 12'h800;
+    end else begin : g_noblow
+        assign m_res = 12'h800;
+    end endgenerate
     logic [11:0] t_res;
     always_comb begin
         case (t_ctl[3:1])
             3'd1:    t_res = pen ? t_raw : 12'hFFF;
             3'd5:    t_res = pen ? t_raw : 12'h000;
-            3'd6:    t_res = 12'h800;
+            3'd6:    t_res = m_res;
             default: t_res = 12'hFFF;
         endcase
         if (t_ctl[0]) t_res[3:0] = 4'h0;
@@ -251,8 +288,7 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
         end else begin
             irq <= 1'b0;
             pwr_off <= 1'b0;
-            io_rdata <= {8'd0, en && !busy ? sd : 8'd0,
-                         en, ie, 2'd0, hold, m16, dev, busy, 5'd0, baud};
+            io_rdata <= now;
 `ifdef SPI_RDZ_MUT
             if (RDZ && !io_req) io_rdata <= '0;                         // (mutant: a write's answer shows the word too; harmless by the contract)
 `else
@@ -267,16 +303,11 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
             // transfer time; a firmware byte still on its way holds busy
             if (go) begin
                 busy <= 1'b1;
-                // (64 << baud) - 1: 63, 127, 255 or 511, its three top bits from the baud, no shift or subtract
-`ifdef SPI_TMR_MUT
-                tmr <= {n_baud == 2'd3, n_baud[1], n_baud[0], 6'h3F};   // (mutant: baud 2 loses bit 6)
-`else
-                tmr <= {n_baud == 2'd3, n_baud[1], n_baud != 2'd0, 6'h3F};
-`endif
             end else if (busy && tick) begin
-                if (tmr != 9'd0) tmr <= tmr - 9'd1;
-                else if (!f_wait) begin busy <= 1'b0; irq <= ie; end
+                if (tmr == 9'd0 && !f_wait) begin busy <= 1'b0; irq <= ie; end
             end
+            // (a transfer's start goes through the count's adder)
+            if (go || (busy && tick && tmr != 9'd0)) tmr <= tmr_a + {9{!go}};
 
             // power manager
             if (go && n_dev == 2'd0) begin
@@ -357,4 +388,16 @@ module nds_spi #(parameter bit FWR = 1'b0, parameter bit TCQ = 1'b0, parameter b
             endcase
         end
     end
+`ifndef ALTERA_RESERVED_QIS
+    // +fwmon: every byte written to the firmware's image
+    bit fwmon; initial fwmon = $test$plusargs("fwmon");
+    logic [2:0] fm_c; logic fm_b;
+    always_ff @(posedge clk) begin
+        fm_c <= f_cmd; fm_b <= boot;
+        if (fwmon && boot != fm_b) $display("fwmon %0t boot program %0d", $time, boot);
+        if (fwmon && f_cmd != fm_c && f_cmd != 0) $display("fwmon %0t command kind %0d", $time, f_cmd);
+        if (fwmon && f_take && !fw_we && f_ra[17:4] == 14'd3 && f_ra[3:0] >= 4'd6 && f_ra[3:0] < 4'd12) $display("fwmon read %05h = %02h", f_ra, f_byte);
+    end
+    always_ff @(posedge clk) if (fwmon && fw_we && f_take) $display("fwmon write %05h = %02h", f_ra, fw_wd);
+`endif
 endmodule

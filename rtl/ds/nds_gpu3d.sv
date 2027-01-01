@@ -24,7 +24,8 @@ module nds_gpu3d
     import gpu2d_pkg::*;
 #(
     parameter bit RING3 = 0,        // RING: nds_g3d_ring RING3, three read slots (line mod 3), the line after the needed one read early
-    parameter int RAM_MOVE = 0,     // core_top_ds RAM_MOVE: 4 GX spill, 8 raster queues, 16 cache queues to M10K
+    parameter int RAM_MOVE = 0,     // core_top_ds RAM_MOVE: 4 GX spill, 8 raster queues, 16 cache queues, 512 / 1024 the front's u_er0 / u_eps, 2048 the texture caches' arrived blocks (u_bb), 4096 the engine's u_pcd to M10K;
+                                    // 16384 u_eps in one block for two (gpu3d_front EPS9), 32768 the test results in one for two (gpu3d_gxeng TS1), 65536 the word queue in 40 bits (WQ40)
     parameter int PW = 10,      // log2 polygons per bank (HG title: 626)
     parameter int VW = 11,      // log2 vertices per bank (HG title: 1,679)
     parameter int RB = 3,       // log2 lines in the 3D ring
@@ -52,13 +53,19 @@ module nds_gpu3d
     parameter int TC_NF = 2,     // TC_V2: blocks on the way per cache and on the block port (texture misses overlap)  // TC_V2: the palette cache's scanner (0: none; MKDS race +1.4% clocks, KH unchanged)
     // TCP: nds_g3d_tcp for both, which looks a request up once, as it comes (24 KiB and 8 KiB, 16-byte blocks: TL 10, PL 8;
     // the TC_* above unused). Pixels unchanged
+    // TXH (with TCP): no further texture or palette block is asked for while t_hold (the 2D engine is a line behind, nds_disp LQ lq_bh) and the raster is more than 46 lines
+    // ahead of the line composed: farther than the DS's own buffer of 48 lines lets it be. Golden Sun's title asks for 50 to 66 blocks a raster line in its
+    // first 48 lines, each one some 25 clocks of the VRAM's port, with the lines they are for 70 lines and more away
+    parameter bit TXH = 0,
     parameter bit TCP = 0,
     parameter bit TCP2 = 0,     // TCP: the 8 KiB palette cache in 2 ways of 256 sets (nds_g3d_tcp P2)
+    parameter bit TCHX = 0,     // TCP: textures 8 KiB apart in different sets of the texture cache (nds_g3d_tcq HX)
     parameter bit TCPF = 0,     // TCP: with a block of each kind to ask for, the palette's first (nds_g3d_tcp PF)
     parameter int TXD = 0,      // gpu3d_raster TXD: texel request-to-use stages added (timing only)
     parameter bit TSP = 1'b0,          // 3D: three paths cut by registers and nearer decodes, timing only (gpu3d_front, gpu3d_gxeng, gpu3d_gxfin TSP)
     parameter int TSR = 0,      // gpu3d_raster TSR: two paths cut, timing only
     parameter bit TSP3 = 1'b0,       // timing only: gpu3d_geom TSP3
+    parameter integer RULES = 0,     // the DS's 3D rules of 2026-12-30, one bit each (docs/results/3d-rules-20261230): 1 to 32 gpu3d_raster RULES (whole depth steps X, Y; shared edges; W factor; texture rounding; coverage start), 64 gpu3d_gxfin VTXZ (vertex depth), 128 gpu3d_gxclip1 CLTU (a clipped vertex's texture coordinates rounded up), 256 gpu3d_raster RULES 256 (mister-fd72af86.md: six more, one bit), 512 its CLRF (its red from (c << 12) | 0FFh), 1024 LFR (needs 512; toon and highlight take red with the light's four bits below its five), 2048 gpu3d_gxclip1 CLXY (needs 256; a clipped vertex's Z and W to the nearest, Y down, X up), 4096 gpu3d_raster RULES 4096 (mister-1604cd06.md: coverage steps at undrawn pixels, shadow masks from frame to frame, a wire frame's transparent texel black); 1 only with 32 (one multiplier; alone it misses timing by 4.9 ns), 1 to 4 only with 64; 94 leaves out 1 and 32, +81 ALMs against +192 for 127
     parameter bit TSP2 = 1'b0,       // timing only: gpu3d_geom TSP2, and with GX_GLD the g_* word's load by registers near it (ng_cond, g_* below)
     parameter bit NP5 = 0,      // gpu3d_raster NP5: the two-palette stall without the format test
     parameter int EQT = 0,      // gpu3d_raster EQT: texture requests run up to EQT pixels ahead of their use (0: TXD / PXD stages)
@@ -163,6 +170,20 @@ module nds_gpu3d
     parameter bit GX_LVO = 1'b0,       // GX: LSTATE: LIGHT_VECTORs overlapped, 12 clocks each for 20 (gpu3d_gxlight3 LVO)
     parameter bit GX_SRCH1 = 1'b0,     // GX: one search for a packed command word's next command, a clock after the word is taken (gpu3d_gxfront SRCH1); the same clocks
     parameter bit GX_TXW = 1'b0,       // GX: a TEXIMAGE_PARAM token writes three words, not five: 4 clocks for 6
+    parameter bit GX_TX1 = 1'b0,       // GX: with GX_TXW, TEXIMAGE_PARAM's token writes TEXP alone: 2 clocks for 4 (the DS's one cycle); TEXM and TRT have no reader left
+    parameter integer GX_STG = 4,       // GX: the slot groups a triangle strip may use, 4 to 6; 6 with GX_CUF: culled strips at the DS's rate
+    parameter bit GX_CUF = 1'b0,       // GX: the cull unit takes a polygon every 19 clocks for 29 (gpu3d_gxcull1 FAST): the DS's culled strip, 9.5 cycles a triangle
+    parameter bit GX_CM2 = 1'b0,       // GX: VIEWPORT, SHININESS and a BOX_TEST outside the view at the DS's rate (gpu3d_gxeng CM2)
+    parameter bit GX_F230S = 1'b0,     // GX: GX_F230 with a stretched picture as a choice, fill_s (gpu3d_gxeng F230S)
+    parameter bit GX_F230R = 1'b0,     // GX: GX_F230 with the DS's values for POS_TEST and CLIPMTX_RESULT (gpu3d_gxeng F230R)
+    parameter bit GX_F230 = 1'b0,      // GX: Fill Screen with 230 real lines (gpu3d_gxeng F230; needs GX_FILL and GX_BOXT)
+    parameter bit GX_MRS = 1'b0,       // GX: the clip and vector matrix are read from a copy of their words (gpu3d_gxeng MRS; needs RAM_MOVE 32768)
+    parameter bit GX_BOXT = 1'b0,      // GX: a BOX_TEST takes the DS's time (gpu3d_gxeng BOXT; needs GX_FILL)
+    parameter bit GX_FILL = 1'b0,      // GX: Fill Screen, a view 6/5 as high while `fill` is on (gpu3d_gxeng FILL)
+    parameter bit GX_OCM = 1'b0,       // GX: the vertex groups' outcodes in one MLAB (gpu3d_gxeng OCM)
+    parameter bit GX_PSW = 1'b0,       // GX: a SWAP_BUFFERS sorts before the VBlank it waits for (gpu3d_gxeng PSW)
+    parameter bit GX_PTM = 1'b0,       // GX: polygons take the DS's time in the cost model (gpu3d_gxfront PTM)
+    parameter bit GX_CM3 = 1'b0,       // GX: IDENTITY, SHININESS, POS_TEST and VEC_TEST at the DS's rate (gpu3d_gxeng CM3)
     parameter bit GX_MTF = 1'b0,       // GX: with MPC, LFU: a matrix command and the polygon behind it 9 to 12 clocks shorter: the finish unit's key goes before the collected parameters
     parameter bit GX_NALU = 1'b0,      // GX: the microcode's ALU of 17 bits, all matrix products on the lanes (gpu3d_gxeng NALU, gpu3d_gxrom_up3my; needs M32 and CUL1)
     parameter bit GX_DSA = 1'b0,      // GX: with NALU, the lanes' sums down two chains of four DSP blocks (gpu3d_gxeng DSA, gpu3d_gxrom_up3mz)
@@ -211,6 +232,11 @@ module nds_gpu3d
     // address; only g_req, g_busy, g_rd and g_dx say that a word is there. Timing only (#4394: fabric addr -> g_wpre -0.453 ns)
     parameter bit GX_GLD = 1'b0,
     parameter bit IO_CR = 1'b0,      // timing only: the clear, fog and alpha registers (0x340-35F) are written on io_cr (nds_fabric IOHQ), not io_req && own
+    // CR_RAM: the alpha test, clear, fog color and fog offset registers as written (0x340, 0x350-0x35C) are words 16 and 20-23 of u_tab, the
+    // edge, fog and toon tables' RAM, not 98 registers of their own that only the VBlank's latch reads. The copy at the VBlank reads them first,
+    // a word a clock, so r_* have them 3 to 10 clocks after the VBlank instead of 1 (the frame starts at line 215), and a write that comes in
+    // those clocks counts for this frame already, as one to the tables always has. A reset doesn't clear them: sw/boot/boot9.s does
+    parameter bit CR_RAM = 1'b0,
     parameter bit DX_SKID = 1'b0,  // a second posted DMA_GX word waits in a skid register while g_* waits for the front
     // the texture and palette caches' tag stores double-pumped on clk_2x (nds_lcache PUMP: 2 -> 1 M10K each)
     parameter bit PUMP = 1'b0,
@@ -238,6 +264,9 @@ module nds_gpu3d
 ) (
     input  logic        clk,
     input  logic        clk_2x,         // PUMP: 2 x clk, phase 0
+    input  logic        fill,           // GX_FILL: Fill Screen is on (clk)
+    input  logic        fill_s,         // GX_F230S: ... stretched, the DS's 192 lines (clk)
+    output logic        f230,           // GX_F230: the frame drawn and shown has 230 lines, 19 above the DS's line 0 (from its start on)
     input  logic [6:0]  ss_gxpage,      // save states: the register window's page of the engine's register file (0: the DS's own registers)
     input  logic        rst,
     input  logic        tick,
@@ -282,6 +311,7 @@ module nds_gpu3d
     input  logic [31:0] p_rdata,
     // VRAM block reads (through nds_blk_arb)
     input  logic        vram_wr,
+    input  logic        t_hold,         // TXH
     output logic        t_req,
     output blk_t        t_blk,
     output logic        t_half,         // TC_HB, PC_HB: the block is 16 bytes, two beats from t_word
@@ -333,7 +363,8 @@ module nds_gpu3d
     output logic        diag_t_start,   // a texture/palette block accepted
     output logic        diag_t_stop,    // the first beat of the oldest block in flight
     output logic        diag_l3d_v,     // a late line (as diag_r_ev[4]) ...
-    output logic [8:0]  diag_l3d_line   // ... and which
+    output logic [8:0]  diag_l3d_line,  // ... and which
+    output wire         l3d_next        // the line the 2D side needs next is ready (RING; Fast Forward)
 );
     // ------------------------------------------------------------------ I/O
     // 0x320-0x3BF here (answered the next cycle); 0x400-0x7FF to the geometry
@@ -373,6 +404,8 @@ module nds_gpu3d
     wire        ng_old  = GX_NOGAP && g_dx && g_cmpl && g_wents != 3'd0;
     wire        ng_cond = GLS ? GX_NOGAP && g_dx && g_busy && g_wngo : ng_old;
     // synthesis translate_off
+    initial if ((RULES & 2304) == 2048) $error("nds_gpu3d: G3D_RULES %0d: 2048 needs 256 (without its half step a clipped edge's W is worse, not better)", RULES);
+    initial if ((RULES & 33) == 1 || (RULES & 71) inside {[1:7]}) $error("nds_gpu3d: G3D_RULES %0d: 1 needs 32 (timing), 1 to 4 need 64 (the DS's vertex depth)", RULES);
     always_ff @(posedge clk) if (!rst && GLS && ng_cond != ng_old) $error("nds_gpu3d TSP2: the word completes with entries: %b, from the staging alone %b", ng_old, ng_cond);
     // synthesis translate_on
     wire        ng_take = !DX_SKID && !GX_SKID2 && ng_cond;
@@ -416,7 +449,7 @@ module nds_gpu3d
     logic [14:0] fog_offset;
     logic [4:0]  alpharef_val;
     // table words (edge 0x330-0x33F, fog 0x360-0x37F, toon 0x380-0x3BF) in a
-    // byte-enabled RAM at index addr[7:2]; copied at VBlank
+    // byte-enabled RAM at index addr[7:2]; copied at VBlank (CR_RAM: every word of 0x300-0x3FF goes in, the ones no copy reads too)
     logic [3:0]  tw_we;
     logic [5:0]  tr_a;
     logic [31:0] tr_q;
@@ -425,7 +458,7 @@ module nds_gpu3d
         $error("nds_gpu3d IO_CR: io_cr %b, io_req %b, address %h", io_cr, io_req, {io_addr, 2'b00});
 `endif
     assign tw_we = (io_req && io_we && own && io_addr[9:8] == 2'b11 &&
-                    (io_addr[7:4] == 4'h3 || io_addr[7:5] == 3'b011 || io_addr[7:6] == 2'b10)) ? io_be : 4'd0;
+                    (CR_RAM || io_addr[7:4] == 4'h3 || io_addr[7:5] == 3'b011 || io_addr[7:6] == 2'b10)) ? io_be : 4'd0;
     nds_sdp_ram #(.AW(6)) u_tab (.clk, .we(tw_we), .waddr(io_addr[7:2]), .wdata(io_wdata), .raddr(tr_a), .rdata(tr_q));
 
     always_ff @(posedge clk) begin
@@ -524,6 +557,7 @@ module nds_gpu3d
 
     // ------------------------------------------------------------- geometry
     logic         po_valid, po_ready, po_type, so_we, so_done;
+    logic         l_f230;               // GX_F230: the swapped list has 230 lines
     logic         s_draw;               // a swap's sort output must wait: it could not finish before frame_go
     logic         st_draw;              // nds_g3d_store f_live
     // the sort output (first SOW to SOD: <= 12.7K clk in sm64-castle, 7.3K mkds-heavy) starts only within SWIN
@@ -553,7 +587,26 @@ module nds_gpu3d
     end
     logic         fg_vb;                // a frame started since the VBlank (frame_go, below)
     logic         fg_pend;              // line 215 has come, the frame start waits for sw_busy
-    wire          fg_req = (line215 || fg_pend) && rend_en && geom_en;
+    // GX_PSW: the order table is a swap's no VBlank has taken yet (the program had the engine off at that VBlank): no frame starts from
+    // it; the frame before is shown again from the line ring
+    logic         tb_own;
+    generate if (GX_PSW) begin : g_tbo
+        always_ff @(posedge clk) tb_own <= !rst && (so_we || tb_own) && !so_done;
+    end else assign tb_own = 1'b0;
+    endgenerate
+`ifdef PSW_OWN_MUT
+    wire          fg_own = 1'b0;                                                    // (mutant: it starts)
+`else
+    wire          fg_own = tb_own && !sw_busy;
+`endif
+    wire          fg_req = (line215 || fg_pend) && rend_en && geom_en && !fg_own;
+    // no frame starts at line 215 (fg_own, or the program has the engine off then): the frame before is shown again, so the ring fetches its
+    // line 0 again (it waited for a line 192, and line 0 came late)
+`ifdef G3D_ROW0_MUT
+    wire          fg_again = 1'b0;                                                  // (mutant: it does not)
+`else
+    wire          fg_again = line215 && !fg_req;
+`endif
 `ifndef ALTERA_RESERVED_QIS
     // +fgdelay=N (simulation): every frame start waits N lines (4,260 clk) past line 215, as a held one would
     int fgd_n; logic [20:0] fgd_c;
@@ -563,6 +616,12 @@ module nds_gpu3d
 `else
     wire          fg_simhold = 1'b0;
 `endif
+`ifndef ALTERA_RESERVED_QIS
+    // synthesis translate_off
+    logic         ag_q = 1'b0;          // (the first of a row; a log without it: the ring ran as before the repair)
+    always_ff @(posedge clk) if (!rst && line215) begin ag_q <= !fg_req; if (!fg_req && !ag_q) $display("g3d AGAIN: no frame starts at line 215, the ring goes back to line 0"); end
+    // synthesis translate_on
+`endif
     wire          fg_hold = (SWHOLD && (sw_busy || st_bld) && sw_hok) || fg_simhold;
     wire          fg_now = fg_req && !fg_hold;     // the frame starts (line215 && rend_en && geom_en without SWHOLD)
     always_ff @(posedge clk) fg_pend <= !rst && fg_req && fg_hold;
@@ -570,7 +629,29 @@ module nds_gpu3d
     // low) rather than at the next VBlank: its frame is shown a frame late (or skipped by the next swap), but the
     // engine does not idle a frame at SDRAW, which kept it a frame behind for good once busy (MKDS intro on the
     // Pocket, NDSPlay8: the 3D on the wrong screen for many frames)
-    assign s_draw = SWHOLD ? (fg_vb ? (SWPC ? st_draw : 1'b1) : !sw_open) : sw_vb >= 17'(SWIN);
+    // GX_PSW: the engine sorts a swap the VBlank has not taken yet. The store has one order table, and it draws the frame on show from it,
+    // again at the next line 215 if no swap is taken: such a sort waits until that frame has started since the VBlank and is drawn, and
+    // until the swap is pending (g_flush: the DS model has executed it, so the next VBlank takes it). Before that, and for a swap taken
+    // already, the rule above
+    logic         g_flush;
+    wire          s_late = SWHOLD ? (fg_vb ? (SWPC ? st_draw : 1'b1) : !sw_open) : sw_vb >= 17'(SWIN);
+    generate if (GX_PSW) begin : g_psw
+        logic s_wait;
+`ifdef PSW_ANY_MUT
+        wire  s_early = 1'b0;                                                       // (mutant: any time, as in 76f19565d)
+`elsif PSW_DRAWN_MUT
+        wire  s_early = !(fg_vb && !st_draw);                                       // (mutant: before the swap is pending)
+`elsif PSW_PEND_MUT
+        wire  s_early = !g_flush;                                                   // (mutant: while the frame on show is drawn)
+`elsif PSW_VB_MUT
+        wire  s_early = !(g_flush && !st_draw);                                     // (mutant: before the frame on show has started again)
+`else
+        wire  s_early = !(g_flush && fg_vb && !st_draw);
+`endif
+        always_ff @(posedge clk) s_wait <= rst || (sw_busy ? s_late : s_early);
+        assign s_draw = s_wait;
+    end else assign s_draw = s_late;
+    endgenerate
     logic [127:0] po_data;
     logic [10:0]  po_index, so_pos, so_idx;
     logic         po_wv;
@@ -604,14 +685,14 @@ module nds_gpu3d
     logic [23:0] q_waddr, q_raddr;
     logic [31:0] q_wdata;
     // the divider on clk_2x where clk_2x runs (PUMP)
-    gpu3d_geom #(.EAW(GX_EAW), .FWT(GX_FWT), .RFA2(GX_RFA2), .LFP(GX_LFP), .C0R(GX_C0R), .HC0R(GX_HC0R), .VPE(GX_VPE), .LTM(GX_LTM), .CWN(GX_CWN), .CWR(GX_CWR), .PWS(GX_PWS), .APA(GX_APA), .M32(GX_M32), .CUL1(GX_CUL1), .CLU1(GX_CLU1), .LVO(GX_LVO), .TXW(GX_TXW), .SRCH1(GX_SRCH1), .MTF(GX_MTF), .NALU(GX_NALU), .DSA(GX_DSA), .GAT_FE((RAM_MOVE & 4) != 0), .USORT(GX_USORT), .LUNIT(GX_LUNIT), .VFIN(GX_VFIN), .FF(GX_FF), .FF_VTX(GX_FFVTX), .FF_TC1(GX_TC1), .FU_SHDIV(GX_FUSD), .FU_ZSH(GX_FUZS), .FU_BG(GX_FUBG), .MS(GX_MS), .SPLIT(GX_SPLIT), .GX_PAR(GX_PAR), .GX_PRE(1'b1), .DIV_P2X(1'b0), .SPILL(GX_SPILL), .SP_LEAN(GX_SPLEAN), .GATH16(GX_GATH16), .SP_AW(GX_SPAW), .ENG_TM10K(GX_ENGM10K), .RF_PUMP(GX_RF_PUMP), .RF_W2(GX_RF_W2), .EPV(GX_EPV), .FBS(GX_FBS), .LPIPE(GX_LPIPE), .LSTATE(GX_LSTATE), .MXF(GX_MXF), .BEGS(GX_BEGS), .VMM(GX_VMM), .CLU(GX_CLU), .DSCNT(GX_DSCNT), .DSCOST(GX_DSCOST), .CULU(GX_CULU), .TGN(GX_TGN), .TG3(GX_TG3), .LFU(GX_LFU), .FDIV(GX_LFU), .MXH(GX_MXH), .MPC(GX_MPC), .BSYE(GX_BSYE), .PFM(GX_PFM), .TSP(TSP), .TSP2(TSP2), .TSP3(TSP3), .BEGF(GX_BEGF)) u_geom (
-        .ss_gxpage, .clk, .clk_2x, .rst, .tick, .geom_en, .vblank,
+    gpu3d_geom #(.F230(GX_F230), .F230R(GX_F230R), .F230S(GX_F230S), .MRS(GX_MRS), .BOXT(GX_BOXT), .FILL(GX_FILL), .OCM(GX_OCM), .PCF((RAM_MOVE & 4096) != 0), .TS1((RAM_MOVE & 32768) != 0), .WQ40((RAM_MOVE & 65536) != 0), .EAW(GX_EAW), .FWT(GX_FWT), .RFA2(GX_RFA2), .LFP(GX_LFP), .C0R(GX_C0R), .HC0R(GX_HC0R), .VPE(GX_VPE), .LTM(GX_LTM), .CWN(GX_CWN), .CWR(GX_CWR), .PWS(GX_PWS), .APA(GX_APA), .M32(GX_M32), .CUL1(GX_CUL1), .CLU1(GX_CLU1), .LVO(GX_LVO), .TXW(GX_TXW), .TX1(GX_TX1), .STG(GX_STG), .CUF(GX_CUF), .CM2(GX_CM2), .PSW(GX_PSW), .PTM(GX_PTM), .CM3(GX_CM3), .SRCH1(GX_SRCH1), .MTF(GX_MTF), .NALU(GX_NALU), .DSA(GX_DSA), .GAT_FE((RAM_MOVE & 4) != 0), .USORT(GX_USORT), .LUNIT(GX_LUNIT), .VFIN(GX_VFIN), .FF(GX_FF), .FF_VTX(GX_FFVTX), .FF_TC1(GX_TC1), .FU_SHDIV(GX_FUSD), .FU_ZSH(GX_FUZS), .FU_BG(GX_FUBG), .MS(GX_MS), .SPLIT(GX_SPLIT), .GX_PAR(GX_PAR), .GX_PRE(1'b1), .DIV_P2X(1'b0), .SPILL(GX_SPILL), .SP_LEAN(GX_SPLEAN), .GATH16(GX_GATH16), .SP_AW(GX_SPAW), .ENG_TM10K(GX_ENGM10K), .RF_PUMP(GX_RF_PUMP), .RF_W2(GX_RF_W2), .EPV(GX_EPV), .FBS(GX_FBS), .LPIPE(GX_LPIPE), .LSTATE(GX_LSTATE), .MXF(GX_MXF), .BEGS(GX_BEGS), .VMM(GX_VMM), .CLU(GX_CLU), .DSCNT(GX_DSCNT), .DSCOST(GX_DSCOST), .CULU(GX_CULU), .TGN(GX_TGN), .TG3(GX_TG3), .LFU(GX_LFU), .FDIV(GX_LFU), .MXH(GX_MXH), .MPC(GX_MPC), .BSYE(GX_BSYE), .PFM(GX_PFM), .TSP(TSP), .TSP2(TSP2), .TSP3(TSP3), .VTXZ((RULES & 64) != 0), .CLTU((RULES & 128) != 0), .CLRF((RULES & 512) != 0), .CLXY((RULES & 2048) != 0), .LFR((RULES & 1024) != 0), .BEGF(GX_BEGF)) u_geom (
+        .ss_gxpage, .fill, .fill_s, .l_f230, .clk, .clk_2x, .rst, .tick, .geom_en, .vblank,
         .io_req(g_req), .io_we(g_we), .io_be(g_be), .io_addr(g_addr), .io_wdata(g_wdata), .io_wpre(g_wpre),
         .io_rdata(g_rdata), .io_ack(g_ack), .io_wait(g_wait), .io_wngo(g_wngo), .io_wents(g_wents),
         .irq_gxfifo, .dma_gx_low, .gx_stall(), .ovf_set,
         .po_valid, .po_ready, .s_draw, .po_type, .po_data, .po_index, .po_wv, .po_wk, .po_wd,
         .so_we, .so_pos, .so_idx, .so_done, .so_count, .sw_busy, .sw_take(ev_swtake),
-        .dbg_stall(), .dbg_apply(), .dbg_upc(), .dbg_flush(), .dbg_idle(g_idle), .dbg_gxstat(),
+        .dbg_stall(), .dbg_apply(), .dbg_upc(), .dbg_flush(g_flush), .dbg_idle(g_idle), .dbg_gxstat(),
         .dbg_npoly(g_npoly), .dbg_nvert(g_nvert), .dbg_ncp(), .dbg_ncv(), .dbg_eq_bad(), .diag_ev(g_dev), .diag_used(g_dused),
         .sp_wreq(s_wreq), .sp_waddr(s_waddr), .sp_wdata(s_wdata), .sp_wack(s_wack), .sp_wdrained(rg_wdrained), .sp_rreq(s_rreq), .sp_raddr(s_raddr),
         .sp_rack(s_rack), .sp_rvalid(s_rvalid), .sp_rdata(rg_rdata));
@@ -631,6 +712,21 @@ module nds_gpu3d
     wire  [8:0]   y_lim_rg;
     wire  [8:0]   y_lim = RING ? y_lim_rg : 9'(dline) + 9'((1 << RB) - 2);
     logic         frame_go;
+    // Fill Screen with 230 real lines: the list's kind goes with it, from its swap to the store (so_done) and to the frame drawn from it
+    generate if (GX_F230) begin : g_f230
+        logic lf;
+        always_ff @(posedge clk)
+            if (rst) begin lf <= 1'b0; f230 <= 1'b0; end
+            else begin
+                if (so_done) lf <= l_f230;
+`ifdef G3D_F230L_MUT
+                f230 <= l_f230;                                              // (mutant: the newest list's, not the frame's)
+`else
+                if (frame_go) f230 <= lf;
+`endif
+            end
+    end else assign f230 = 1'b0;
+    endgenerate
     logic         r_busy;
     // RESTART: a frame start that finds the raster busy restarts it (and
     // the store, which drops the old frame); below
@@ -641,10 +737,10 @@ module nds_gpu3d
 `endif
     generate if (EXT_STORE != 0) begin : g_ext
         // full capacity, in PSRAM (nds_g3d_store)
-        nds_g3d_store #(.SL(SSL), .CL(SCL), .DROP(SDROP), .FLINK(SFLINK), .ORDX(SORDX), .WQ_AW(SWQAW), .URG(SURG), .VTX_RGB_PACK(GX_FF && GX_VFIN == 2), .VTX_FIN(GX_LFU),
+        nds_g3d_store #(.SL(SSL), .CL(SCL), .DROP(SDROP), .FLINK(SFLINK), .ORDX(SORDX), .WQ_AW(SWQAW), .URG(SURG), .VTX_RGB_PACK(GX_FF && GX_VFIN == 2), .VTX_FIN(GX_LFU), .VTX_RG((RULES & 1024) != 0),
                         .WBLK(!STORE_SD && (SBW & 1) != 0), .LBLK(!STORE_SD && (SBW & 2) != 0)) u_store (.clk, .rst,
             .po_valid, .po_ready, .po_type, .po_data, .po_index, .po_wv, .po_wk, .po_wd,
-            .so_we, .so_pos, .so_idx, .so_done, .so_count, .drawing(st_draw), .lists_bld(st_bld),
+            .so_we, .so_pos, .so_idx, .so_done, .l230(l_f230), .so_count, .drawing(st_draw), .lists_bld(st_bld),
             .frame_go, .abort(r_abort), .diag_ld(st_diag), .ps_line_req, .ps_line_y, .y_lim, .ps_valid, .ps_ready, .ps_type, .ps_data, .ps_vdata,
             .p_req(sm_req), .p_we(sm_we), .p_addr(sm_addr), .p_wdata(sm_wdata), .p_n8(sm_n8), .p_w4(sm_w4), .p_wnext(sm_wnext),
             .p_ack(sm_ack), .p_rvalid(sm_rvalid), .p_rdata(sm_rdata),
@@ -707,10 +803,12 @@ module nds_gpu3d
     logic [4:0]  tbl_addr;
     logic [14:0] tbl_data;
     // copy: words 12-15 (edge), 24-47 (fog, toon); four steps per word
+    // CR_RAM: words 16-23 first, one step each (8 clocks: cp_k is 0 again after them), then 24-47 and 12-15
     logic        cp_on, cp_v;
     logic [5:0]  cp_w, cp_wq;
     logic [1:0]  cp_k, cp_kq;
     assign tr_a = cp_w;
+    wire         cp_cr  = CR_RAM && cp_w[5:3] == 3'b010, cp_crq = CR_RAM && cp_wq[5:3] == 3'b010;
     always_ff @(posedge clk) begin
         tbl_we <= 1'b0;
         if (rst) begin
@@ -719,22 +817,43 @@ module nds_gpu3d
             r_fog_color <= 21'd0; r_fog_offset <= 15'd0;
         end else begin
             if (vblank && geom_en && rend_en) begin
-                r_dispcnt <= disp3dcnt; r_alpharef <= disp3dcnt[2] ? alpharef_val : 5'd0;
-                r_clear_attr1 <= clear_attr1; r_clear_depth <= clear_attr2[14:0]; r_clear_off <= FEAT_REAR ? clear_attr2[31:16] : 16'd0;
-                r_fog_color <= fog_color[20:0]; r_fog_offset <= fog_offset;
-                cp_on <= 1'b1; cp_w <= 6'd12; cp_k <= 2'd0;
+                r_dispcnt <= disp3dcnt;
+                if (!CR_RAM) begin
+                    r_alpharef <= disp3dcnt[2] ? alpharef_val : 5'd0;
+                    r_clear_attr1 <= clear_attr1; r_clear_depth <= clear_attr2[14:0]; r_clear_off <= FEAT_REAR ? clear_attr2[31:16] : 16'd0;
+                    r_fog_color <= fog_color[20:0]; r_fog_offset <= fog_offset;
+                end
+`ifdef G3D_CRRAM_STEP_MUT
+                cp_on <= 1'b1; cp_w <= CR_RAM ? 6'd17 : 6'd12; cp_k <= 2'd0;   // (mutant: seven words before the tables: their four steps start one early)
+`else
+                cp_on <= 1'b1; cp_w <= CR_RAM ? 6'd16 : 6'd12; cp_k <= 2'd0;
+`endif
             end else if (cp_on) begin
                 cp_k <= cp_k + 2'd1;
-                if (cp_k == 2'd3) begin
-                    cp_w <= cp_w == 6'd15 ? 6'd24 : cp_w + 6'd1;
-                    if (cp_w == 6'd47) cp_on <= 1'b0;
+                if (cp_k == 2'd3 || cp_cr) begin
+                    cp_w <= cp_w == (CR_RAM ? 6'd47 : 6'd15) ? (CR_RAM ? 6'd12 : 6'd24) : cp_w + 6'd1;
+                    if (cp_w == (CR_RAM ? 6'd15 : 6'd47)) cp_on <= 1'b0;
                 end
             end
             // the RAM answers a cycle later
             cp_v <= cp_on; cp_wq <= cp_w; cp_kq <= cp_k;
+            if (CR_RAM && cp_v && cp_crq) case (cp_wq[2:0])
+                3'd0: r_alpharef <= r_dispcnt[2] ? tr_q[4:0] : 5'd0;
+`ifdef G3D_CRRAM_WORD_MUT
+                3'd5: r_clear_attr1 <= tr_q;                       // (mutant: the clear depth's word)
+                3'd4: begin r_clear_depth <= tr_q[14:0]; r_clear_off <= FEAT_REAR ? tr_q[31:16] : 16'd0; end
+`else
+                3'd4: r_clear_attr1 <= tr_q;
+                3'd5: begin r_clear_depth <= tr_q[14:0]; r_clear_off <= FEAT_REAR ? tr_q[31:16] : 16'd0; end
+`endif
+                3'd6: r_fog_color <= tr_q[20:0];
+                3'd7: r_fog_offset <= tr_q[14:0];
+                default: ;
+            endcase
             if (cp_v) begin
                 if (cp_wq < 6'd24) begin                           // edge: two entries per word
-                    tbl_we <= !cp_kq[1]; tbl_sel <= 2'd1; tbl_addr <= {2'd0, cp_wq[1:0], cp_kq[0]};
+                    // (CR_RAM: not the registers' words. The edge words come after them and would overwrite all 8 entries anyway)
+                    tbl_we <= !cp_kq[1] && !cp_crq; tbl_sel <= 2'd1; tbl_addr <= {2'd0, cp_wq[1:0], cp_kq[0]};
                     tbl_data <= cp_kq[0] ? tr_q[30:16] : tr_q[14:0];
                 end else if (cp_wq < 6'd32) begin                  // fog density: four per word
                     tbl_we <= 1'b1; tbl_sel <= 2'd2; tbl_addr <= {cp_wq[2:0], cp_kq};
@@ -746,6 +865,35 @@ module nds_gpu3d
             end
         end
     end
+
+`ifndef ALTERA_RESERVED_QIS
+    // CR_RAM against the registers it replaces (in simulation they are still there): the latch as it was, compared in every clock from the
+    // copy's end to the next VBlank. A write to one of them from the VBlank's clock to the copy's end is the one difference there is: it is
+    // reported, and that frame isn't compared
+    generate if (CR_RAM) begin : g_crk
+        logic [103:0] crk_r;
+        logic [3:0]   crk_n;
+        logic         crk_v;
+        wire          crk_w = io_req && io_we && own && (io_addr[9:2] == 8'hD0 || io_addr[9:4] == 6'h35);
+        wire          crk_l = vblank && geom_en && rend_en;
+        always_ff @(posedge clk) begin
+            if (rst) begin crk_v <= 1'b0; crk_n <= 4'd0; end
+            else begin
+                if (crk_l) begin
+                    crk_r <= {disp3dcnt[2] ? alpharef_val : 5'd0, clear_attr1, clear_attr2[14:0], FEAT_REAR ? clear_attr2[31:16] : 16'd0, fog_color[20:0], fog_offset};
+                    crk_v <= 1'b1; crk_n <= 4'd1;
+                end else if (crk_n != 4'd0) crk_n <= crk_n == 4'd10 ? 4'd0 : crk_n + 4'd1;
+                if (crk_w && (crk_l || crk_n != 4'd0)) begin
+                    crk_v <= 1'b0;
+                    $display("nds_gpu3d CR_RAM: a write to %h in clock %0d of the VBlank's copy counts for this frame", {io_addr, 2'b00}, crk_l ? 0 : crk_n);
+                end else if (!crk_l && crk_v && crk_n == 4'd0 && {r_alpharef, r_clear_attr1, r_clear_depth, r_clear_off, r_fog_color, r_fog_offset} !== crk_r) begin
+                    crk_v <= 1'b0;                          // (once a frame)
+                    $error("nds_gpu3d CR_RAM: the frame has %h, the registers %h", {r_alpharef, r_clear_attr1, r_clear_depth, r_clear_off, r_fog_color, r_fog_offset}, crk_r);
+                end
+            end
+        end
+    end endgenerate
+`endif
 
     // ------------------------------------------------------------ rasterizer
     logic        tex_req, tex_valid, pal_req, pal_valid;
@@ -852,10 +1000,10 @@ module nds_gpu3d
     // lower layer together, LBA)
     localparam bit TR3L = TR3 && !LB2 && (!FEAT_EDGE || (LB1 != 0 && FEAT_LOWER == FEAT_AA));
     // AREA=0: full rate; the half-rate option measured no area gain (#187)
-    gpu3d_raster #(.QFE((RAM_MOVE & 8) != 0), .AREA(0), .TXD(EQT > 0 ? 0 : TXD), .PXD(EQT > 0 ? 0 : PXD), .EQT(EQT), .NP5(NP5), .TSP(TSP), .TSR(TSR), .EQP(EQP), .EQW(EQW), .EQWP(EQWP > 0 ? EQWP : EQW), .FPSKIP(FPSKIP), .LLR(LLR), .TRU(TRU), .TRUL(TRUL), .FPCLR(FPCLR), .NXB(NXB), .VREG(VREG), .DSHARE(DSHARE), .LB2(LB2), .EDEPTH(EDEPTH), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .SPO(SPO), .SPO_SL(SPO_SL), .SPOG(SPOG), .SPOG_N(SPOG_N), .FEAT_AA(FEAT_AA), .FEAT_FOG(FEAT_FOG), .FEAT_ATEST(FEAT_ATEST), .FEAT_TOON(FEAT_TOON),
+    gpu3d_raster #(.QFE((RAM_MOVE & 8) != 0), .ER_ML((RAM_MOVE & 512) == 0), .EPS_ML((RAM_MOVE & 1024) == 0), .ER1S((RAM_MOVE & 131072) != 0), .EPS9((RAM_MOVE & 16384) != 0), .AREA(0), .TXD(EQT > 0 ? 0 : TXD), .PXD(EQT > 0 ? 0 : PXD), .EQT(EQT), .NP5(NP5), .RULES(RULES & (319 | 1024 | 4096 | 33546240)), .TSP(TSP), .TSR(TSR), .EQP(EQP), .EQW(EQW), .EQWP(EQWP > 0 ? EQWP : EQW), .FPSKIP(FPSKIP), .LLR(LLR), .TRU(TRU), .TRUL(TRUL), .FPCLR(FPCLR), .NXB(NXB), .VREG(VREG), .DSHARE(DSHARE), .LB2(LB2), .EDEPTH(EDEPTH), .LOV(LOV), .EDIV4(EDIV4), .EDGE2(EDGE2), .EP2(EP2), .FDB(FDB), .SPO(SPO), .SPO_SL(SPO_SL), .SPOG(SPOG), .SPOG_N(SPOG_N), .FEAT_AA(FEAT_AA), .FEAT_FOG(FEAT_FOG), .FEAT_ATEST(FEAT_ATEST), .FEAT_TOON(FEAT_TOON),
                    .FEAT_EDGE(FEAT_EDGE), .FEAT_SHADOW(FEAT_SHADOW), .FEAT_REAR(FEAT_REAR), .FEAT_LOWER(FEAT_LOWER), .TR3(TR3L), .LB1(LB1), .VYS_M10K(VYS_M10K),
                    .EDGE_W_PACK(EXT_STORE != 0 && GX_FF && GX_VFIN == 2)) u_raster (
-        .clk, .rst(rst || r_abort || r_hold),
+        .clk, .rst(rst || r_abort || r_hold), .l230(f230),
         .dispcnt(r_dispcnt), .alpharef(r_alpharef), .clear_attr1(r_clear_attr1), .clear_depth(r_clear_depth), .clear_off(r_clear_off),
         .fog_color(r_fog_color), .fog_offset(r_fog_offset),
         .tbl_we, .tbl_sel, .tbl_addr, .tbl_data,
@@ -875,9 +1023,16 @@ module nds_gpu3d
     localparam int CQLP = EQT > 0 && EQWP > 0 ? EQWP : CQL;    // the palette cache's
     logic        tp_req, tp_pal;        // TCP: a block asked for, a palette one
     logic [14:0] tp_blk;
+    logic        rd_far, th_q;          // TXH (rd_far: u_rdl's lead is above 46)
+    initial if (TXH && !TCP) $error("nds_gpu3d: TXH needs TCP");
+`ifdef G3D_TXHL_MUT
+    always_ff @(posedge clk) th_q <= TXH && t_hold;                      // (mutant: whatever the lead)
+`else
+    always_ff @(posedge clk) th_q <= TXH && t_hold && rd_far;
+`endif
     generate if (TCP) begin : g_tcp
         // (their queues hold one request fewer than 2^QL)
-        nds_g3d_tcp #(.TQL(CQL > 5 ? CQL : 5), .PQL(CQLP > 5 ? CQLP : 5), .PF(TCPF), .P2(TCP2)) u_tcp (.clk, .rst, .flush(vram_wr), .restart(r_abort), .hold(r_hold),
+        nds_g3d_tcp #(.BBF((RAM_MOVE & 2048) != 0), .TQL(CQL > 5 ? CQL : 5), .PQL(CQLP > 5 ? CQLP : 5), .PF(TCPF), .P2(TCP2), .HX(TCHX)) u_tcp (.clk, .rst, .flush(vram_wr), .restart(r_abort), .hold(r_hold), .b_stop(th_q),
             .t_req(tex_req), .t_addr(tex_addr), .t_valid(tc_v), .t_data(tex_data), .p_req(pal_req), .p_addr(pal_addr), .p_valid(pc_v), .p_data(pal_data),
             .b_req(tp_req), .b_pal(tp_pal), .b_blk(tp_blk), .b_ack(t_ack), .b_rvalid(t_rvalid), .b_rdata(t_rdata));
         assign tc_req = tp_req && !tp_pal; assign tc_blk = tp_blk[14:1]; assign tc_word = {tp_blk[0], 1'b0};
@@ -988,18 +1143,19 @@ module nds_gpu3d
             if (fh_n == 100000) $error("nds_gpu3d: the final pass held 100K clocks on staging slot %0d (the ring's writes stuck?)", fp_line[1:0]);
         end
 `endif
+    logic [8:0]  lv_fin;              // lines of the current frame finished (all 256 pixels out)
     generate if (RING) begin : g_ring
-        nds_g3d_ring #(.RA(RAHD), .FGI(RFGI), .NDQ(NDQ), .FENCE(RFENCE), .YLAG(YLIM2 ? 2 : 0), .LLR(LLR), .COPY_SHARE(1'b1), .RING3(RING3), .RPRI(RPRI), .WYLD(WYLD), .NX2(NX2), .RH_AT(RH_AT), .TR3(TR3L), .LEAD(RLEAD)) u_ringx (.rg_hurry, .clk, .rst, .frame_go, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata(ring_q),
+        nds_g3d_ring #(.RA(RAHD), .FGI(RFGI), .NDQ(NDQ), .FENCE(RFENCE), .YLAG(YLIM2 ? 2 : 0), .LLR(LLR), .COPY_SHARE(1'b1), .RING3(RING3), .RPRI(RPRI), .WYLD(WYLD), .NX2(NX2), .RH_AT(RH_AT), .TR3(TR3L), .LEAD(RLEAD)) u_ringx (.rg_hurry, .clk, .rst, .frame_go, .l230(f230), .again(fg_again), .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata(ring_q),
             .y_lim(y_lim_rg), .px_valid, .px_x, .px_y, .px_color,
             .rg_wreq(q_wreq), .rg_waddr(q_waddr), .rg_wdata(q_wdata), .rg_wack(q_wack), .rg_rreq(q_rreq), .rg_raddr(q_raddr),
-            .rg_rack(q_rack), .rg_rvalid(q_rvalid), .rg_rdata, .rg_wdrained, .rg_wfill, .rg_wpcnt,
-            .l3d_have(ring_have), .st_busy,
+            .rg_rack(q_rack), .rg_rvalid(q_rvalid), .rg_rdata, .rg_wdrained, .rg_wfill, .rg_wpcnt, .lv_fin,
+            .l3d_have(ring_have), .l3d_next, .st_busy,
             .r_go(r_front_go), .fp_line, .fp_act(r_fp_act), .ll_rd, .ll_slot, .ll_x, .ll_ack, .ll_q);
     end else begin : g_oring
         assign rg_hurry = 1'b0;
         gpu3d_ram #(.W(23), .AW(RB + 8)) u_ring (.clk, .we(px_valid), .waddr({px_y[RB-1:0], px_x}), .wdata(px_color),
             .raddr({l3d_line[RB-1:0], l3d_raddr}), .rdata(ring_q));
-        assign y_lim_rg = '0; assign ring_have = 1'b1; assign st_busy = '0;
+        assign y_lim_rg = '0; assign ring_have = 1'b1; assign l3d_next = 1'b0; assign st_busy = '0;
         assign ll_rd = 1'b0; assign ll_slot = '0; assign ll_x = '0;
         assign q_wreq = 1'b0; assign q_waddr = 24'd0; assign q_wdata = 32'd0;
         assign q_rreq = 1'b0; assign q_raddr = 24'd0;
@@ -1074,7 +1230,6 @@ module nds_gpu3d
     // colour and alpha, for the whole line, never an older line's slot. The DS
     // shows the polygons drawn so far on top of it (ds-rules, run 24); this
     // core's lines reach the ring only at the final pass.
-    logic [8:0]  lv_fin;              // lines of the current frame finished (all 256 pixels out)
     // RESTART=0: a frame start skipped (the raster still on the last frame):
     // every line of this display frame shows the rear plane (lv_lo past the
     // last line), including the old frame's lines the raster finishes now;
@@ -1155,7 +1310,7 @@ module nds_gpu3d
     // (lv_under) line. The core's lead is its own (a whole-frame lead, core-vs-ds J19), not the DS's 48-line buffer's
     logic [5:0] rdl;
     g3d_rdlines u_rdl (.clk, .rst, .frame_go, .lv_go, .lv_on, .lv_fin(10'(lv_fin)), .l3d_line(10'(l3d_line)),
-        .lv_late, .lv_under, .rdl, .udf_set, .ld_le0(rd_le0));
+        .lv_late, .lv_under, .rdl, .udf_set, .ld_le0(rd_le0), .ld_far(rd_far));
     logic [15:0] dr_first, dr_lead;
     wire  [15:0] dr_ld = 16'(lv_fin) - 16'(l3d_line);   // lines finished ahead of the one composed
     always_ff @(posedge clk) begin
@@ -1383,6 +1538,14 @@ module nds_gpu3d
     always_ff @(posedge clk) begin
         if (!rst && (so_we || so_done) && st_draw && fg_vb)
             $error("nds_gpu3d: a swap's sort output while the frame started after the VBlank is drawn (the SWIN window failed)");
+    end
+    // the store draws a frame from the order table: none starts from a table the next swap's sort has begun to replace, or has replaced
+    // with that swap not taken yet
+    logic tb_new;
+    always_ff @(posedge clk) begin
+        tb_new <= !rst && (so_we || tb_new) && !so_done;
+        if (!rst && frame_go && (tb_new || so_we)) $error("nds_gpu3d: a frame starts from the order table of a swap no VBlank has taken yet");
+        if (!rst && so_done && !sw_busy) $error("nds_gpu3d: a swap's sort output ends with no swap taken");
     end
     // SWHOLD: a frame never starts while the store builds the swap's lists (its first lines would be fetched empty),
     // unless the hold ran out (sw_hok)
@@ -2140,7 +2303,8 @@ module g3d_rdlines (
     input  logic       lv_late, lv_under,
     output logic [5:0] rdl,
     output logic       udf_set,
-    output logic       ld_le0
+    output logic       ld_le0,
+    output logic       ld_far                       // the lead is above 46
 );
     logic [5:0] rd_min;
     wire  [9:0] rd_ld = lv_fin - l3d_line;
@@ -2148,6 +2312,11 @@ module g3d_rdlines (
     assign ld_le0 = rd_ld == 10'd0;                 // (mutant: a negative lead not counted)
 `else
     assign ld_le0 = rd_ld[9] || rd_ld == 10'd0;
+`endif
+`ifdef G3D_LDFAR_MUT
+    assign ld_far = rd_ld > 10'd46;                 // (mutant: a negative lead counts as far)
+`else
+    assign ld_far = !rd_ld[9] && rd_ld > 10'd46;
 `endif
     wire  [5:0] rd_ld6 = rd_ld[9] ? 6'd0 : rd_ld > 10'd46 ? 6'd46 : rd_ld[5:0];
     assign udf_set = lv_late || lv_under;
@@ -2180,17 +2349,20 @@ module nds_g3d_tcp #(
     parameter int TQL = 5,              // log2 texture requests on the way
     parameter int PQL = 5,              // and palette requests
     parameter int SB  = 9,              // log2 sets
+    parameter bit BBF = 1'b0,           // u_bb in M10K, read on the falling edge (core_top_ds RAM_MOVE 2048): registers to its address, its word straight into the data RAMs
     // PF: with a block of each kind to ask for, the palette's goes first. Its request comes after its texel's answer, so it is used
     // sooner than a texture block, which the raster asks for EQT pixels ahead. 0: the texture's first
     parameter bit PF  = 1'b0,
     // P2: the palette cache's 512 blocks in 2 ways of 256 sets (the way is the data RAM's lowest set bit); 0: 1 way of 512
-    parameter bit P2  = 1'b0
+    parameter bit P2  = 1'b0,
+    parameter bit HX  = 1'b0            // the texture cache's sets mixed with the tag (nds_g3d_tcq HX)
 ) (
     input  logic          clk,
     input  logic          rst,
     input  logic          flush,
     input  logic          restart,
     output logic          hold,
+    input  logic          b_stop,       // no further block is asked for (nds_gpu3d TXH)
     input  logic          t_req,
     input  logic [18:0]   t_addr,
     output logic          t_valid,
@@ -2229,7 +2401,7 @@ module nds_g3d_tcp #(
     logic [12:0]   p_blk;
     logic [1:0]    t_way, t_h, p_h;
     logic [SB-1:0] t_s, p_s;
-    nds_g3d_tcq #(.AW(19), .SB(SB), .WAYS(3), .QL(TQL)) u_t (.clk, .rst, .flush, .sw, .sweep, .sw_a, .req(t_req), .addr(t_addr),
+    nds_g3d_tcq #(.AW(19), .SB(SB), .WAYS(3), .QL(TQL), .HX(HX)) u_t (.clk, .rst, .flush, .sw, .sweep, .sw_a, .req(t_req), .addr(t_addr),
         .av(t_av), .blk(t_blk), .take(t_take), .waits(t_wait), .in(t_in), .go(t_go), .way(t_way), .set(t_s), .b(t_b), .h(t_h), .busy(t_busy));
     generate if (P2) begin : g_p2
         logic [1:0]    w;
@@ -2256,7 +2428,11 @@ module nds_g3d_tcp #(
 `else
     wire         full = n_a == {!n_r[2], n_r[1:0]};
 `endif
-    wire         ld   = (!b_req || b_ack) && (t_av || p_av) && !full;
+`ifdef G3D_TCP_STOP_MUT
+    wire         ld   = (!b_req || b_ack) && (t_av || p_av) && !full && !(b_stop && !b_req);   // (mutant: one after the other goes on)
+`else
+    wire         ld   = (!b_req || b_ack) && (t_av || p_av) && !full && !b_stop;
+`endif
     wire         pal  = PF ? p_av : !t_av;                              // the next block asked for is the palette's
     assign t_take = ld && !pal;
     assign p_take = ld && pal;
@@ -2289,7 +2465,7 @@ module nds_g3d_tcp #(
             p_in <= p_wr && k;
         end
     end
-    gpu3d_lram #(.W(64), .AW(3)) u_bb (.clk, .we(b_rvalid), .waddr({n_w[1:0], beat}), .wdata(b_rdata), .raddr({n_r[1:0], k}), .rdata(bb_q));
+    gpu3d_lram #(.W(64), .AW(3), .FE(BBF)) u_bb (.clk, .we(b_rvalid), .waddr({n_w[1:0], beat}), .wdata(b_rdata), .raddr({n_r[1:0], k}), .rdata(bb_q));
     // ---- the data RAMs and the answers, the clock after their reads
     nds_g3d_tcd #(.SB(SB)) u_d (.clk, .d(bb_q), .k, .t_wr, .t_way, .t_s, .t_b, .t_h, .t_q(t_data), .p_wr, .p_s, .p_b, .p_h, .p_q(p_data));
     always_ff @(posedge clk) {p_valid, t_valid} <= rst ? 2'b00 : {p_go, t_go};
@@ -2311,7 +2487,10 @@ module nds_g3d_tcq #(
     parameter int AW   = 19,
     parameter int SB   = 9,
     parameter int WAYS = 3,             // 3, 2 or 1
-    parameter int QL   = 5              // 4 to 6
+    parameter int QL   = 5,             // 4 to 6
+    // HX: a block's set is mixed with the three lowest bits of its tag, so textures that lie a multiple of 8 KiB apart do not
+    // all want the same sets (Electroplankton: three 16 KiB textures drawn over each other, 63% misses)
+    parameter bit HX   = 1'b0
 ) (
     input  logic          clk,
     input  logic          rst,
@@ -2334,6 +2513,7 @@ module nds_g3d_tcq #(
     output logic          busy
 );
     localparam int TW = AW - 4 - SB;
+    wire  [AW-1:0] ad = {addr[AW-1:7], addr[6:4] ^ (HX ? addr[SB+4 +: 3] : 3'd0), addr[3:0]};     // {tag, set, place in the block}
     // the queues' pointers step as shift registers through all 2^QL values: a gate each where a counter has an adder
     localparam int QT = QL == 6 ? 4 : 2;
     function automatic logic [QL-1:0] step(input logic [QL-1:0] q);
@@ -2358,14 +2538,14 @@ module nds_g3d_tcq #(
 `else
         n1 <= flush || sw || x1;
 `endif
-        a1 <= addr[AW-1:1];
+        a1 <= ad[AW-1:1];
         if (sweep) a1[SB+3:4] <= sw_a;
 `ifdef G3D_TCP_SAME_MUT
-        f_set <= v1 && addr[SB+3:4] == s1;                              // (mutant: over a flush too)
+        f_set <= v1 && ad[SB+3:4] == s1;                              // (mutant: over a flush too)
 `else
-        f_set <= v1 && !flush && addr[SB+3:4] == s1;
+        f_set <= v1 && !flush && ad[SB+3:4] == s1;
 `endif
-        f_tag <= addr[AW-1:SB+4] == t1;
+        f_tag <= ad[AW-1:SB+4] == t1;
         pm <= miss;
         pw <= w1;
     end
@@ -2387,7 +2567,7 @@ module nds_g3d_tcq #(
 `endif
         wire                fill = nx == 2'd3 || stale || n1;
         gpu3d_ram #(.W(2 + 3 * TW), .AW(SB), .STYLE("M10K")) u_tag (.clk, .we(x1 || miss || use1), .waddr(s1), .wdata({wn, wt}),
-            .raddr(addr[SB+3:4]), .rdata({nx, t}));
+            .raddr(ad[SB+3:4]), .rdata({nx, t}));
         always_comb begin
             for (int w = 0; w < 3; w++) m[w] = t[w] == t1;
             ws   = m[0] ? 2'd0 : m[1] ? 2'd1 : 2'd2;
@@ -2411,7 +2591,7 @@ module nds_g3d_tcq #(
 `endif
         wire                fill = nx[1] || stale || n1;
         gpu3d_ram #(.W(2 + 2 * TW), .AW(SB), .STYLE("M10K")) u_tag (.clk, .we(x1 || miss || use1), .waddr(s1), .wdata({wn, wt}),
-            .raddr(addr[SB+3:4]), .rdata({nx, t}));
+            .raddr(ad[SB+3:4]), .rdata({nx, t}));
         always_comb begin
             for (int w = 0; w < 2; w++) m[w] = t[w] == t1;
             ws   = !m[0];
@@ -2426,7 +2606,7 @@ module nds_g3d_tcq #(
         logic          va;
         logic [TW-1:0] t;
         gpu3d_ram #(.W(TW + 1), .AW(SB), .STYLE("M10K")) u_tag (.clk, .we(x1 || miss), .waddr(s1), .wdata({v1, t1}),
-            .raddr(addr[SB+3:4]), .rdata({va, t}));
+            .raddr(ad[SB+3:4]), .rdata({va, t}));
 `ifdef G3D_TCP_STALE_MUT
         assign hit = same || (va && t == t1 && !n1);
 `else
@@ -2438,7 +2618,13 @@ module nds_g3d_tcq #(
     logic [QL-1:0] aw, ar, qw, qr;
     logic          e_m;                 // the oldest one missed
     wire           some = qw != qr;
-    gpu3d_lram #(.W(AW - 4), .AW(QL)) u_aq (.clk, .we(miss), .waddr(aw), .wdata(a1[AW-1:4]), .raddr(ar), .rdata(blk));
+    logic [AW-5:0] bh;
+    gpu3d_lram #(.W(AW - 4), .AW(QL)) u_aq (.clk, .we(miss), .waddr(aw), .wdata(a1[AW-1:4]), .raddr(ar), .rdata(bh));
+`ifdef G3D_TCP_HX_MUT
+    assign blk = bh;                                                    // (mutant: the mixed set's block asked for)
+`else
+    assign blk = {bh[AW-5:3], bh[2:0] ^ (HX ? bh[SB +: 3] : 3'd0)};
+`endif
     generate if (WAYS == 3) begin : g_q3
         gpu3d_lram #(.W(SB + 6), .AW(QL)) u_rq (.clk, .we(v1), .waddr(qw), .wdata({!hit, w1, a1[SB+3:1]}), .raddr(qr), .rdata({e_m, way, set, b, h}));
     end else if (WAYS == 2) begin : g_q2

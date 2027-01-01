@@ -5,7 +5,7 @@
 // memory answer the reference's requests with random delays; every output of the two
 // must agree in every clock (the save request's fields while it is raised).
 `timescale 1ns/1ps
-module tb_cart_eq;
+module tb_cart_eq #(parameter bit QFE = 1'b0);   // QFE: the version under test has its ROM line in M10K (core_top_ds RAM_MOVE 2)
     logic clk = 0, rst = 1, tick = 0;
     always #5 clk = !clk;
     int unsigned seed, ops;
@@ -33,7 +33,7 @@ module tb_cart_eq;
     wire k1_q_a;
     wire [7:0] k1_byte_a;
     always @(posedge clk) begin k1_we <= ($urandom % 8) == 0; k1_d <= $urandom; k1_sel <= 3'($urandom); end
-    nds_cart #(.KEY1(1'b1)) dut (.clk, .rst, .tick, .owner7, .raw, .ir, .save_type, .sv_loaded, .rom_size,
+    nds_cart #(.KEY1(1'b1), .QFE(QFE)) dut (.clk, .rst, .tick, .owner7, .raw, .ir, .save_type, .sv_loaded, .rom_size,
         .key1(1'b0), .k1_q(k1_q_a), .k1_sel, .k1_byte(k1_byte_a), .k1_we, .k1_d,
         .io_req, .io_cpu, .io_we, .io_be, .io_reg, .io_wdata, .io_rdata(rd_a), .irq(irq_a), .drq(drq_a),
         .cr_req(crq_a), .cr_addr(cra_a), .cr_ack, .cr_rvalid, .cr_rdata,

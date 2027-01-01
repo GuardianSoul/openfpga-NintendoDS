@@ -142,6 +142,7 @@ module nds_cart #(
 `else
     wire  [15:0] spicnt = {spc[15:8], sp_cnt != 11'd0, spc[6:0]};
 `endif
+    wire         sp_go = wr && io_reg == 3'd0 && io_be[2] && spicnt[15] && spicnt[13] && !spicnt[7];      // an SPI byte starts
     logic [3:0]  sp_pos;            // bytes since select (saturates)
     // chip select held: exactly while sp_pos is not 0 (a select's first byte sets sp_pos to 1, every release clears both;
     // sp_pos saturates at 15, never wraps), so no flop of its own
@@ -388,9 +389,13 @@ module nds_cart #(
 `endif
             so_v <= 1'b0; sv_req <= 1'b0; er_k <= 2'd0; st_q <= 3'd0; sb_go <= 1'b0;
         end else begin
-            if (tick && sp_cnt != 11'd0 && !(sp_cnt == 11'd1 && (so_v || (sv_req && !sv_er)))) begin
-                sp_cq <= sp_cq - 10'd1;
-            end
+            // (a start's 64 << baud goes through the count's adder)
+            if (sp_go || (tick && sp_cnt != 11'd0 && !(sp_cnt == 11'd1 && (so_v || (sv_req && !sv_er)))))
+`ifdef CART_SPGO_MUT
+                sp_cq <= (sp_go ? 10'd64 << spicnt[1:0] : sp_cq) + 10'h3FF;       // (mutant: a start counts one, too)
+`else
+                sp_cq <= (sp_go ? 10'd64 << spicnt[1:0] : sp_cq) + {10{!sp_go}};
+`endif
             // releasing chip select by clearing bit 13
             if (wr && io_reg == 3'd0 && io_be[1] && !io_wdata[13]) sp_pos <= 4'd0;
             // memory: one access at a time; SPI accesses first, then the erase
@@ -429,11 +434,10 @@ module nds_cart #(
                 end
             end
             sb_go <= 1'b0;
-            if (wr && io_reg == 3'd0 && io_be[2] && spicnt[15] && spicnt[13] && !spicnt[7]) begin
+            if (sp_go) begin
                 logic [3:0]  p;
                 p = sp_sel ? sp_pos : 4'd0;
                 sb_go <= 1'b1; spidata <= io_wdata[23:16]; sb_p <= p;
-                sp_cq <= 10'd64 << spicnt[1:0];
                 sp_pos <= spicnt[6] ? (p == 4'hF ? p : p + 4'd1) : 4'd0;
             end
             if (sb_go) begin

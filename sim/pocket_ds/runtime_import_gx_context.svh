@@ -190,6 +190,15 @@ task automatic import_gx_context(input logic[31:0]context_data[0:2631],input bit
  `RUNTIME_GEOMETRY.u_eng.u_rfb.mem[78]=context_data[78];
  `RUNTIME_GEOMETRY.u_eng.u_rfa.mem[79]=context_data[79];
  `RUNTIME_GEOMETRY.u_eng.u_rfb.mem[79]=context_data[79];
+`ifdef RUNTIME_GX_MRS
+ // GX_MRS 1: gpu3d_gxeng's copy of the clip matrix (words 64-79, rows 16-31) and the vector matrix (words 32-47, rows 32-47), and the bench's own
+ for(int k=0;k<16;k++)begin
+  `RUNTIME_GEOMETRY.u_eng.g_tres.g_th.g_one.g_mrs.u_ts.m[16+k]={4'd0,context_data[64+k][31:16],4'd0,context_data[64+k][15:0]};
+  `RUNTIME_GEOMETRY.u_eng.g_tres.g_th.g_one.g_mrs.u_ts.m[32+k]={4'd0,context_data[32+k][31:16],4'd0,context_data[32+k][15:0]};
+  `RUNTIME_GEOMETRY.u_eng.g_tres.g_th.g_one.g_mrs.mref[k]=context_data[64+k];
+  `RUNTIME_GEOMETRY.u_eng.g_tres.g_th.g_one.g_mrs.mref[16+k]=context_data[32+k];
+ end
+`endif
  `RUNTIME_GEOMETRY.u_eng.u_rfa.mem[176]=context_data[80];
  `RUNTIME_GEOMETRY.u_eng.u_rfb.mem[176]=context_data[80];
  `RUNTIME_GEOMETRY.u_eng.u_rfa.mem[177]=context_data[81];

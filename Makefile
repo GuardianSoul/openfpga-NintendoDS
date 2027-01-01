@@ -152,7 +152,7 @@ arm-images: $(B)/exc.hex $(B)/hazard0.hex $(B)/hazard1.hex $(B)/cache.hex \
             $(B)/bpred7.hex $(B)/bpred9.hex $(B)/halt.hex \
             $(B)/hazard_c.hex $(B)/rockwrestler_c.hex $(B)/jsmolka_thumb9c.hex \
             $(B)/stress_c.hex $(B)/stress1.hex $(B)/jsmolka_arm.hex $(B)/jsmolka_thumb.hex \
-            $(B)/armwrestler.hex $(B)/armwrestler.hooks $(B)/rockwrestler.hex $(B)/lzcopy.hex $(B)/swflush.hex $(B)/evict.hex $(B)/hdirty.hex $(B)/ldruse2.hex $(B)/hum.hex $(B)/mrcuse.hex $(B)/ldunc.hex $(B)/ldmunc.hex $(B)/gsave.hex $(B)/dtcmcp.hex $(B)/blxs.hex $(B)/tldm.hex $(B)/biosic.hex $(B)/adcstall.hex $(B)/irqsh.hex $(B)/irqsh9.hex
+            $(B)/armwrestler.hex $(B)/armwrestler.hooks $(B)/rockwrestler.hex $(B)/lzcopy.hex $(B)/swflush.hex $(B)/blirq9.hex $(B)/evict.hex $(B)/hdirty.hex $(B)/ldruse2.hex $(B)/hum.hex $(B)/mrcuse.hex $(B)/ldunc.hex $(B)/ldmunc.hex $(B)/gsave.hex $(B)/dtcmcp.hex $(B)/blxs.hex $(B)/tldm.hex $(B)/biosic.hex $(B)/adcstall.hex $(B)/irqsh.hex $(B)/irqsh9.hex
 
 $(B)/%.o: sim/arm/tests/%.s sim/arm/tests/cp15.inc
 	@mkdir -p $(B)
@@ -241,6 +241,17 @@ $(B)/cache.bin: $(B)/cache.o
 	$(OBJCOPY) -O binary $(B)/cache.elf $@
 
 $(B)/cache.hex: $(B)/cache.bin
+	$(PYTHON) sim/arm/tools/mkhex.py $@ $<@0x02000000
+
+$(B)/blirq9.o: sim/arm/tests/blirq9.s sim/arm/tests/cp15.inc
+	@mkdir -p $(B)
+	$(CLANG) $(ASFLAGS_V5) -Wa,-I,sim/arm/tests $< -o $@
+
+$(B)/blirq9.bin: $(B)/blirq9.o
+	$(LLD) --image-base=0 -Ttext=0x02000000 --entry=_start $< -o $(B)/blirq9.elf
+	$(OBJCOPY) -O binary $(B)/blirq9.elf $@
+
+$(B)/blirq9.hex: $(B)/blirq9.bin
 	$(PYTHON) sim/arm/tools/mkhex.py $@ $<@0x02000000
 
 $(B)/swflush.o: sim/arm/tests/swflush.s sim/arm/tests/cp15.inc

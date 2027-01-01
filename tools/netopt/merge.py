@@ -190,8 +190,9 @@ print('open carry outputs dropped on', len(dropped), 'cells')
 print(mode, 'substitutions', dict(nsub), 'new inverted aliases', len(new_alias), 'logic cells removed', len(dead), 'of', len(lc))
 # 2. rewrite the text
 PLAIN = re.compile(r'^[A-Za-z_][A-Za-z0-9_$]*(\[\d+\])?$|^\d+\'[bdh][0-9a-fA-F]+$')
-def emit(s): return s if PLAIN.match(s) else '\\' + s + ' '
 src = open(fin, errors='replace').read()
+ESCAPED = set(re.findall(r'^wire \\([A-Za-z_][A-Za-z0-9_$]*\[\d+\]) ;$', src, re.M))      # (nl.py's em)
+def emit(s): return s if PLAIN.match(s) and s not in ESCAPED else '\\' + s + ' '
 src = src.replace('| renamed_net_', '|renamed_net_').replace('__ALT_INV__ renamed_net_', '__ALT_INV__renamed_net_')
 src = src.split('\n')
 out = []; i = 0; N = len(src); nrew = 0

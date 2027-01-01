@@ -1,0 +1,85 @@
+# Fill Screen with 230 real lines, the reference for gpu3d_gxeng F230 (docs/results/fill-230-20261231), in the place of fill3d.patch: under a projection with a
+# perspective and a viewport of the whole height the clip matrix's y column times 13677/16384 (192/230) and 230 lines; else the DS's line + 19.
+# g_fill_opt (tb_geom --fill, or env FILL3D=1) counts from the next swap. patch -p1 after cliptu.patch.
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -725,6 +725,19 @@
+     m[15] += ((s64)s[0]*m[3] + (s64)s[1]*m[7] + (s64)s[2]*m[11]) >> 12;
+ }
+ 
++}
++// Fill Screen: the caller's wish, and as the last swap found it
++int g_fill_opt = getenv("FILL3D") ? atoi(getenv("FILL3D")) : 0;
++namespace melonDS
++{
++static bool FillOn = false;                      // as the last swap found it: the lists' lines are the DS's + 19
++static bool FillB = false, FillBGo = false;      // as the last BEGIN found it, and that its corners' y is 192/230 of the DS's
++
++static bool FillGo(const s32* p, const u32* v)
++{
++    return FillOn && (p[3] | p[7] | p[11]) && v[1] == 191 && v[3] == 0;
++}
++
+ void GPU3D::UpdateClipMatrix() noexcept
+ {
+     if (!ClipMatrixDirty) return;
+@@ -732,6 +745,8 @@
+ 
+     memcpy(ClipMatrix, ProjMatrix, 16*4);
+     MatrixMult4x4(ClipMatrix, PosMatrix);
++    if (FillGo(ProjMatrix, Viewport))                                        // a perspective, and a viewport of the whole height
++        for (int i = 1; i < 16; i += 4) ClipMatrix[i] = (s32)(((s64)ClipMatrix[i] * 13677) >> 14);
+ }
+ 
+ 
+@@ -1237,7 +1252,7 @@
+ 
+             den <<= 1;
+             posX = ((posX * Viewport[4]) / den) + Viewport[0];
+-            posY = ((posY * Viewport[5]) / den) + Viewport[3];
++            posY = FillBGo ? (posY * 230) / den : ((posY * Viewport[5]) / den) + Viewport[3] + (FillB ? 19 : 0);
+         }
+ 
+         vtx->FinalPosition[0] = posX & 0x1FF;
+@@ -1390,7 +1405,7 @@
+     // (ie two W's that span 12 bits or less will be brought to 16 bits)
+ 
+     u32 vtop = 0, vbot = 0;
+-    s32 ytop = 192, ybot = 0;
++    s32 ytop = FillB ? 230 : 192, ybot = 0;
+     s32 xtop = 256, xbot = 0;
+     u32 wsize = 0;
+ 
+@@ -1422,7 +1437,7 @@
+     poly->YTop = ytop; poly->YBottom = ybot;
+     poly->XTop = xtop; poly->XBottom = xbot;
+ 
+-    if (ybot > 192) poly->Degenerate = true;
++    if (ybot > (FillB ? 230 : 192)) poly->Degenerate = true;
+ 
+     poly->SortKey = (ybot << 8) | ytop;
+     if (poly->Translucent) poly->SortKey |= 0x10000;
+@@ -2248,6 +2263,7 @@
+             NumConsecutivePolygons = 0;
+             LastStripPolygon = NULL;
+             CurPolygonAttr = PolygonAttr;
++            FillB = FillOn; FillBGo = FillGo(ProjMatrix, Viewport);
+             break;
+ 
+         case 0x41: // end polygons
+@@ -2275,6 +2291,7 @@
+         case 0x60: // viewport x1,y1,x2,y2
+             VertexPipelineCmdDelayed8();
+             // note: viewport Y coordinates are upside-down
++            if ((Viewport[1] == 191 && Viewport[3] == 0) != ((entry.Param >> 8 & 0xFF) == 0 && entry.Param >> 24 == 191)) ClipMatrixDirty = true;
+             Viewport[0] = entry.Param & 0xFF;                             // x0
+             Viewport[1] = (191 - ((entry.Param >> 8) & 0xFF)) & 0xFF;     // y0
+             Viewport[2] = (entry.Param >> 16) & 0xFF;                     // x1
+@@ -2696,6 +2713,7 @@
+             NumOpaquePolygons = 0;
+ 
+             FlushRequest = 0;
++            if (FillOn != (g_fill_opt != 0)) { FillOn = g_fill_opt != 0; ClipMatrixDirty = true; }
+         }
+     }
+ }

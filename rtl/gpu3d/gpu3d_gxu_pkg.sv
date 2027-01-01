@@ -199,6 +199,7 @@ package gpu3d_gxu_pkg;
     localparam int NC_ZDR = 12;
     localparam int NC_PVF = 14;
     localparam int NC_SIMP = 16;
+    localparam int NC_FILL = 22;
     localparam logic [10:0] LU_A_VEC = 11'h020;
     localparam logic [10:0] LU_A_CATTR = 11'h0D3;
     localparam logic [10:0] LU_A_USETAB = 11'h0E1;

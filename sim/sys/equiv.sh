@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 ref=${1:-HEAD} cycles=${2:-2000000} seed=${3:-1}
 verilator=${VERILATOR:-build/tools/oss-cad-suite/bin/verilator}
-work=$root/build/sys/equiv
+work=${WORK:-$root/build/sys/equiv}
 rm -rf "$work"; mkdir -p "$work/old" "$work/new"
 files="sys_ram sys_irq sys_timers sys_ipc sys_math sys_dma nds_sys"
 for f in $files; do
@@ -23,7 +23,7 @@ if [ -n "${MUTATE_FILE:-}" ]; then
     [ "$before" != "$(md5sum "$work/new/$MUTATE_FILE")" ] || { echo "mutation did not change $MUTATE_FILE" >&2; exit 2; }
 fi
 "$verilator" --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
-    -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -GPUMP=${PUMP:-0} -GMA1=${MA1:-0} -GFAST=${FAST:-0} -GFILL1=${FILL1:-0} -GIF_PUT=${IF_PUT:-0} --top-module sys_equiv \
+    -Wno-fatal -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -GPUMP=${PUMP:-0} -GMA1=${MA1:-0} -GFAST=${FAST:-0} -GFILL1=${FILL1:-0} -GIF_PUT=${IF_PUT:-0} -GRG1=${RG1:-0} -GIPC_DS=${IPC_DS:-0} --top-module sys_equiv \
     --Mdir "$work/obj" $(for f in $files; do echo "$work/old/$f.sv $work/new/$f.sv"; done) \
     "$root/rtl/ds/nds_dsp_add.sv" "$root/rtl/ds/nds_dsp_add2.sv" "$root/sim/sys/equiv_top.sv" "$root/sim/sys/equiv.cpp" > "$work/verilator.log" 2>&1 ||
     { tail -20 "$work/verilator.log"; exit 2; }

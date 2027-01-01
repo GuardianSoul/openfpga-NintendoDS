@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""restore.py RTL.pkl NET.pkl NET.vqm FAIL.txt OUT.vqm [ZEROS] [GATED.txt]: the capture pins xrob.py lists get the
+"""restore.py RTL.pkl NET.pkl NET.vqm FAIL.txt OUT.vqm [ZEROS] [GATED.txt] [EXC.txt]: the capture pins xrob.py lists get the
 logic of the RTL synthesis back.
 
 First, where that is enough, a gate alone (GATED.txt: the pins that had their turn). Most pins fail because a net g
@@ -7,7 +7,8 @@ that held the pin at one value whatever the rest did (a write strobe, a phase) n
 simplification may write a cell's table freely where a state cannot occur, and with other inputs unknown the output
 then is too. gates() finds those nets in the RTL synthesis's cone: with g at c and everything else unknown the pin is
 v there and unknown in the netlist. The pin's driver then gives v whenever g is c, in its own table where it reads g
-or has an input free, else in one new cell. g is only taken where it is the same function in both netlists (the same
+or has an input free (in a copy of the driver if anything else reads it: the gate is right for this pin only), else in one
+new cell. g is only taken where it is the same function in both netlists (the same
 structure, or proven by ABC). A memory's write enable goes first and alone: its address, data and byte enables may be
 unknown while it is 0. A pin that still fails in the next round gets the whole cone back:
 
@@ -16,7 +17,9 @@ copied one for one (same table, same inputs in the same places) down to nets the
 the RTL synthesis built them (the same structure hash down to the launch points), to registers, memories, DSP
 blocks and pins (the same in both netlists), or to a register the route removed as proven 0 (ZEROS), which
 becomes the constant; a copied cell that then reads a constant, or one net twice, is written as the table over the
-nets that are left. Copies are shared between the pins. What the pin read before is removed where nothing else
+nets that are left. With EXC.txt (the constraints, as xrob.py reads them) a copy also stops at a net of the same name that is as
+good: known, with the same value, wherever the RTL synthesis's is (Good). The passes that map windows again leave hardly a net as built, but most
+of them are as good. A cell whose pins still fail after such a repair gets its cone down to the nets as built (a line `cut` in GATED.txt). Copies are shared between the pins. What the pin read before is removed where nothing else
 reads it.
 A register is restored as a whole (d, asdata, sload, sclr, ena): the proofs compare a register's next value, not
 each pin, so its pins belong together. A memory's or DSP block's pin is restored alone (each is proven the same
@@ -34,7 +37,7 @@ import sys, os, collections
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.setrecursionlimit(1000000)
 from nl import DIN, LOUT, LC, CONST, OUTS, BDD, local_tt, emit, cell_fn
-from xrob import Side, readzeros, ASYNC_PORTS, CLOCK_PORTS
+from xrob import Side, Rules, Eval, Consts, readzeros, ASYNC_PORTS, CLOCK_PORTS
 from aigcec import AIG, cec
 from vqm import CELL
 from nl import em
@@ -139,6 +142,10 @@ def gates(R, Z, todo, path, st, die, newcell, mask):
                     for g, c, v in need:
                         if val[g] == c: x = vz(v)
                     t.append(x)
+                if ZN.rd.get(zb, set()) - {(cell, port, i)} or zb in ZN.asink:      # something else reads the driver too, and the gate is not for that: a copy of it
+                    nn = newcell(d[0], [(p, (b, False)) for p, b in zip(DIN, nets)], {'shared_arith': 'off', 'extended_lut': 'off', 'lut_mask': mask(t, len(nets))})
+                    st['cells copied from the RTL synthesis'] -= 1; st['new cells for a gate'] += 1
+                    done[(rb, ri, zb, zi)] = (nn, zi); log.append((cell, port, [(g, c) for g, c, v in need])); return done[(rb, ri, zb, zi)]
                 for p in list(ins): ZN.delin(d[0], p)
                 for p, b in zip(DIN, nets): C['ports'][p] = [ZN.netname(b, False)]; ZN.rd[b].add((d[0], p, 0))
                 C['params'] = dict(C['params'], lut_mask=mask(t, len(nets))); st['drivers that take the gate into their table'] += 1
@@ -173,6 +180,33 @@ def gates(R, Z, todo, path, st, die, newcell, mask):
     for cell, port, g in log: print('gate: %s %s: %s' % (cell[-90:], port, ', '.join('%s at %d' % (n[-60:], c) for n, c in g)))
     return out
 
+class Good:
+    """which nets of the netlist can stand for the RTL synthesis's net of the same name: known, with the same value, wherever that one is, for every mix of
+    settled and changing launch points of the pins asked for (xrob.py's three values, any state, no witness; ABC decides). A copy of the RTL synthesis's cells
+    on top of such nets is at least as known as its own cone, since a cell never gets less known when an input gets more known"""
+    def __init__(self, R, Z, RU, pins, seconds=20):
+        self.R = R; self.Z = Z; self.memo = {}; self.sec = seconds; self.need = collections.defaultdict(set); self.ev = {}; self.asked = 0
+        pz = Z.pins()
+        for cell, port, i in pins:
+            if (cell, port, i) not in pz: continue
+            sig = RU.sig(Z, cell, pz[(cell, port, i)][2])
+            if sig not in self.ev: A = AIG(); vid = {}; self.ev[sig] = (A, [Eval(S, RU, sig, A, vid, frozenset(), consts=Consts(S, {})) for S in (R, Z)])
+            st = [R.N.res(x)[0] for p, ss in R.N.cells[cell]['ports'].items() if p == port or R.N.cells[cell]['type'] == 'dffeas' and p not in OUTS['dffeas'] + CLOCK_PORTS for x in ss]
+            while st:
+                b = st.pop()
+                if b in CONST or sig in self.need[b]: continue
+                self.need[b].add(sig); d = R.N.drv.get(b); k = R.launch(b) if d is None else None
+                if d is not None: st.extend(R.N.res(x)[0] for p, ss in R.N.cells[d[0]]['ports'].items() if p not in LOUT for x in ss)
+                elif k[0] in ('mlab', 'dsp'): st.extend(R.N.res(x)[0] for x in R.through(k))
+    def __call__(self, b):
+        r = self.memo.get(b)
+        if r is None:
+            d = self.Z.N.drv.get(b); r = d is not None and d[1] in ('combout', 'sumout') and bool(self.need.get(b))
+            for sig in sorted(self.need[b], key=str) if r else ():
+                A, (er, ez) = self.ev[sig]; w1, w0 = er.net(b); x1, x0 = ez.net(b); self.asked += 1
+                if cec(A, A.OR(A.AND(w1, A.NOT(x1)), A.AND(w0, A.NOT(x0))), 0, self.sec) is not True: r = False; break
+            self.memo[b] = r
+        return r
 def addchains(path, cells):
     """the copied cells of carry chains into the written netlist: their nets after gnd's, the cells before the first cell"""
     out = []; wires = cellsin = False
@@ -193,11 +227,11 @@ def main(argv, copy_all=False):
     """copy_all (graft.py): the netlist is another RTL's, so a cell of a carry chain of the same name may do another job: no chain is
     restored in place, one the netlist does not have as built is always copied"""
     rtlp, netp, vqmin, failp, vqmout = argv[1:6]
-    zeros = readzeros(argv[6] if len(argv) > 6 and argv[6] != '-' else None); gated = argv[7] if len(argv) > 7 else None
+    zeros = readzeros(argv[6] if len(argv) > 6 and argv[6] != '-' else None); gated = argv[7] if len(argv) > 7 else None; exc = argv[8] if len(argv) > 8 and argv[8] != '-' else None; good = None
     R = Side(rtlp, zeros); Z = Side(netp, zeros); RN = R.N; ZN = Z.N; st = collections.Counter()
     zh = {}
     for b in sorted(ZN.drv): zh.setdefault(Z.cone(b)[0], b)
-    lc0 = len(ZN.lc); memo = {}; idx = [0]; lost = []; done = set(); inplace = set(); chain = {}; whole = {}; BITS = BDD(); links = {}; far = {}
+    lc0 = len(ZN.lc); memo = {}; idx = [0]; lost = []; done = set(); inplace = set(); chain = {}; whole = {}; BITS = BDD(); links = {}; far = {}; strict = [False]
     def die(msg): raise SystemExit('restore.py: ' + msg)
     def mask(tt, k):
         m = 0
@@ -294,6 +328,7 @@ def main(argv, copy_all=False):
                 r = (rb, False)
         elif d[1] in ('cout', 'shareout') and rb in ZN.drv and Z.cone(rb)[0] == R.cone(rb)[0]: r = (rb, False)      # (a carry has one reader: its own chain's net only)
         elif d[1] not in ('cout', 'shareout') and R.cone(rb)[0] in zh: r = (zh[R.cone(rb)[0]], False); st['nets of the netlist reused (cell for cell as built)'] += 1
+        elif strict[0] is False and good is not None and good(rb): r = (rb, False); st['nets of the netlist reused (as known as after the RTL synthesis)'] += 1
         else:
             n = d[0]; c = RN.cells[n]; P = c['ports']
             ins = [p for p in DIN if p in P]
@@ -331,8 +366,13 @@ def main(argv, copy_all=False):
     for l in open(failp):
         f = l.rstrip('\n').split('\t')
         if len(f) >= 3: todo.setdefault(f[0], []).append((f[1], int(f[2])))
+    had = set(l.split('\t')[0] for l in open(gated) if '\tcut\t' in l) if gated and os.path.exists(gated) else set()       # their cones were cut short before: now in whole
     if gated: todo = gates(R, Z, todo, gated, st, die, newcell, mask)
-    for cell, pl in todo.items():
+    if exc and not copy_all: good = Good(R, Z, Rules(exc, (R, Z)), [(cell, p, i) for cell, pl in todo.items() for p, i in pl])
+    cut = []
+    for cell, pl in sorted(todo.items(), key=lambda x: x[0] not in had):          # (a net copied in whole serves the others too, not the other way round)
+        strict[0] = cell in had
+        if good is not None and not strict[0]: cut.append(cell)
         if cell not in RN.cells or cell not in ZN.cells: die('%s is not in both netlists' % cell)
         rc = RN.cells[cell]; zc = ZN.cells[cell]
         if rc['type'] == zc['type'] == 'dffeas':                    # the controls ctl.py added go, one it took away comes back
@@ -348,6 +388,8 @@ def main(argv, copy_all=False):
         else:
             st['memory, DSP and other pins asked for'] += len(pl)
             for p, i in pl: setpin(cell, p, i)
+    if gated and cut:
+        with open(gated, 'a') as o: o.write(''.join('%s\tcut\t0\n' % c for c in sorted(cut)))
     st['cells removed (nothing reads them any more)'] = ZN.sweep(lost)
     new = [n for n in ZN.cells if ZN.cells[n]['type'] == LC and any(n == next(iter(o.values())) + '_I' for o in links.values())]
     for n in new:                                                     # the last cells' carries go nowhere

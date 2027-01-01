@@ -18,9 +18,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nl, xrob
 from nl import NL, BDD, LOUT, CONST, cell_fn
 FE = r'^core_top:ic\|nds_top:ds\|nds_gpu3d:g_3d\.u_gpu3d\|gpu3d_raster:u_raster\|gpu3d_front:u_front\|'
-DV = FE + r'gpu3d_div4:g_dsep\.u_epdiv\|'
+DV = FE + r'gpu3d_div4:g_dsep\.(?:g_ep[cd]\.)?u_epdiv\|'                                          # (the inner block: the sources between #4670 and #4681)
 LIST = [{'name': 'gpu3d_front: the coverage divider\'s operands (its start is two clocks after they load, its first step three)',
-         'from': [FE + r'ep_sx\[\d+\]$', FE + r'ep_neg$', FE + r'ps_neg$', FE + r'ps_ylen\[\d+\]$', FE + r'ps_xlen\[\d+\]$'], 'to': [DV + r'r\[\d+\]$', DV + r'n_lo\[\d+\]$'],
+         # (each operand by the names it has: with gpu3d_front's SD1 the sign, ylen and xlen come from ep_sub, ep_ylen and ed_den, which load in SS_EP as ep_sx does)
+         'from': [FE + r'ep_sx\[\d+\]$', FE + r'ep_neg$', FE + r'(?:ps_neg|ep_sub)$', FE + r'(?:ps|ep)_ylen\[\d+\]$', FE + r'(?:ps_xlen|ed_den)\[\d+\]$'],
+         # (3D rule 32 divides ylen by xlen - 1 only: the numerator's sign and a Negative edge's - 1 are gone then, both; one of them alone is a new name)
+         'or none': [FE + r'ep_neg$', FE + r'(?:ps_neg|ep_sub)$'], 'to': [DV + r'r\[\d+\]$', DV + r'n_lo\[\d+\]$'],
          'states': FE + r'ss\.SS_(?!IDLE$)\w+$', 'busy': FE + r'ss\.SS_IDLE$', 'then': [(FE + 'ed_start$', FE + r'ss\.SS_EPW$'), (DV + 'busy$', FE + r'ss\.SS_EPW$')]}]
 class Proof:
     def __init__(self, N):
@@ -34,7 +37,7 @@ class Proof:
     def at(self, b, leaf, tag):
         k = (tag, b)
         if k not in self.memo:
-            if b in self.N.drv:
+            if b in self.N.drv and (tag != 'sums free' or self.N.drv[b][1] == 'combout'):
                 n, p = self.N.drv[b]; c = self.N.cells[n]
                 for q, v in cell_fn(self.B, c, lambda q: self.net(c['ports'][q][0], leaf, tag) if q in c['ports'] else None).items(): self.memo[tag, c['ports'][q][0]] = v
             else: self.memo[k] = leaf(b)
@@ -42,8 +45,12 @@ class Proof:
     def pin(self, x, p, off, leaf=None, tag='now'):
         """the value of a register's control or data input; off if it has none"""
         P = self.N.cells[self.reg[x]]['ports']; return self.net(P[p][0], leaf or self.var, tag) if p in P else off
-    def next(self, x):
-        B = self.B; q = self.var(x); return B.ite(self.pin(x, 'ena', 1), B.ite(self.pin(x, 'sclr', 0), 0, B.ite(self.pin(x, 'sload', 0), self.pin(x, 'asdata', 0), self.pin(x, 'd', 0))), q)
+    def next(self, x, tag='now'):
+        B = self.B; q = self.var(x); pin = lambda p, off: self.pin(x, p, off, None, tag); return B.ite(pin('ena', 1), B.ite(pin('sclr', 0), 0, B.ite(pin('sload', 0), pin('asdata', 0), pin('d', 0))), q)
+    def moves(self, x):
+        """where a register may change: its enable is on. The synthesis can also put a single register's hold in front of its data
+        (ep_neg, gate of 69655959a); without an enable it is where the next value is not the one it holds, whatever its adders give"""
+        return self.pin(x, 'ena', 1) if 'ena' in self.N.cells[self.reg[x]]['ports'] else self.B.XOR(self.next(x, 'sums free'), self.var(x))
     def reads(self, x, ports):
         """the nets the logic in front of these inputs starts from"""
         P = self.N.cells[self.reg[x]]['ports']; st = [self.N.res(P[p][0])[0] for p in ports if p in P]; seen = set(); out = set()
@@ -62,7 +69,9 @@ def check(N, e, exc, say):
     base = lambda S: {x.split('~')[0] for x in S or ()}
     mine = [x for x in exc if x['kind'] == 'multicycle_path' and base(x['tnode']) & set(to) and base(x['fnode']) & set(fr)]
     if not mine: say('%s: no constraint' % e['name']); return None
-    for r in e['from'] + e['to']: must(find(r), 'registers ' + r)
+    none = [r for r in e.get('or none', ()) if not find(r)]; none = none if len(none) == len(e.get('or none', ())) else []
+    if none: say('  not in this netlist, so nothing launches there: ' + ', '.join(r.replace(FE, '').rstrip('$') for r in none))
+    for r in e['from'] + e['to']: must(find(r) or r in none, 'registers ' + r)
     then = [(a, b) for x, y in e['then'] for a in find(x) for b in find(y)]; must(len(then) == len(e['then']) and len(states) > 1 and len(find(e['busy'])) == 1, 'the control registers are there')
     then += [(a, b) for a in states for b in find(e['busy'])]          # the synthesis codes a state machine's first state as 0 in a bit that is 1 in every other
     if bad: return bad
@@ -77,7 +86,7 @@ def check(N, e, exc, say):
     for a, b in then: must(B.AND(inv, B.AND(nx[a], B.NOT(nx[b]))) == 0, '%s only with %s' % (a, b))
     # one clock on: the control registers as they are after the edge, everything else free
     later = lambda b: nx[b] if b in nx else P.var("later " + b)
-    moves = {P.pin(f, 'ena', 1) for f in fr}; takes = {}
+    moves = {P.moves(f) for f in fr}; takes = {}
     for t in to: takes.setdefault(B.AND(P.pin(t, 'ena', 1, later, 'later'), B.NOT(P.pin(t, 'sclr', 0, later, 'later'))), t)
     for t in to: must(not P.reads(t, ('ena', 'sclr', 'sload')) & set(fr), 'the controls of %s do not depend on what launches' % t)
     for t in takes: must(all(B.AND(inv, B.AND(m, t)) == 0 for m in moves), '%s takes nothing at the edge after a change' % takes[t])
@@ -86,6 +95,9 @@ def check(N, e, exc, say):
     for x in mine: must(base(x['fnode']) <= set(fr) and base(x['tnode']) <= set(to) and (x['val'] == 2 and '-setup' in x['opts'] or x['val'] == 1 and '-hold' in x['opts']), 'the constraint names only proven registers, for two clocks: %s' % ' '.join(x['opts']))
     say('%s: %d registers launch, %d take; %d facts about %d control registers hold from power-up on; %d constraints; %s' % (e['name'], len(fr), len(to), len(pairs) + len(then), len(ctl), len(mine), 'NOT PROVEN' if bad else 'two clocks proven'))
     return bad
+def names():
+    """what the check goes by, for names.py: (text, what must be there: patterns of whole names)"""
+    return [(e['name'].split(' (')[0], x) for e in LIST for x in [*e['from'], *e['to'], e['states'], e['busy'], *(y for p in e['then'] for y in p)]]
 def main(argv):
     N = NL(argv[1]); exc = xrob.Rules(argv[2], ()).exc; res = [check(N, e, exc, print) for e in LIST]; bad = any(res)
     print('paths given two clocks: %d of %d groups constrained, each proven to have them; RESULT PASS' % (sum(r is not None for r in res), len(LIST)) if not bad else 'paths given two clocks: RESULT FAIL'); sys.exit(1 if bad else 0)

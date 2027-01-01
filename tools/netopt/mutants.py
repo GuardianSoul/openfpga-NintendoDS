@@ -10,6 +10,16 @@ INCOMPLETE. Exit 1 if a checker passes a mutant.
   reused     a cell that now reads an existing cell in place of two or three inputs is inverted (seqeq.py)
   other net  a restructured cell reads another net at one input                                 (seqeq.py)
   simplify   a simplified cell is inverted in the step log and in the result alike              (replay.py)
+and for a run with NETOPT_SAME=1 (it holds rtlall.pkl, j0.pkl, same.pairs), on the nets seqsame.py merged because they always hold the same value:
+  same pair  a net that is not always equal stands on the list                                    (samecheck.py)
+  same sign  a pair has the wrong polarity                                                        (samecheck.py)
+  same const a register that is always 0 or 1 is taken for the other                              (samecheck.py)
+  same start one register of a pair powers up at the other level                                  (samecheck.py)
+  same never two registers are said never to be at two levels together, and are                   (samecheck.py)
+  same bare  the pairs without the "never" lines they rest on                                      (samecheck.py)
+  same read  a reader of a register that went reads a constant                                    (samecheck.py)
+  same rest  a cell elsewhere is inverted                                                         (samecheck.py)
+  same gone  a register nothing replaces is missing                                               (samecheck.py)
 and for a run with NETOPT_CONTROLS=1 (it holds ctl.pkl):
   no clear   a register does not get the clear its data cell now counts on                      (seqeq.py)
   no enable  the same for an enable                                                             (seqeq.py)
@@ -28,11 +38,25 @@ and for a run with NETOPT_FOGSAT=1 (it holds f1.pkl, f1.vqm.kinds, f1.base):
   fog rest   a cell elsewhere in the fog block is inverted: the netlists with the clear cut       (seqeq.py)
 and for a run with NETOPT_SOON=1 (it holds e1.pkl, e1.vqm.kinds, e1.vqm.cuts, e1.base) the same three on what sooner.py changed:
   late split, late part, late part net                                                          (seqeq.py)
-and for a run with NETOPT_REMAP=1 (it holds k1.pkl, k1.vqm.kinds, k1.base), on the windows remap.py mapped again:
+and for a run with NETOPT_REMAP=1 (it holds k1.pkl, k1.vqm.kinds, k1.base; 2: k2 too; 3: k3 too), on the windows remap.py mapped again:
   map out    a window's output is inverted                                                        (wholeeq.py)
   map bit    one mask bit of a cell between registers differs                                     (wholeeq.py)
   map part   a new cell inside a window is inverted                                               (wholeeq.py)
   map net    a new cell reads another net at one input                                            (wholeeq.py)
+and for a run with NETOPT_ADDIN=1 (it holds a1.pkl, a1.vqm.kinds, a1.base), on the adders addin.py changed:
+  add first  one mask bit of an adder cell's first operand differs, one its pins can reach       (wholeeq.py)
+  add second the same for the second operand                                                      (wholeeq.py)
+  add pins   an adder cell's D and F, one for each operand, are exchanged                         (wholeeq.py)
+  add code   a new code net is inverted, one test for each                                        (wholeeq.py)
+  add plain  a cell of a small adder that is plain logic now is inverted                          (wholeeq.py)
+and for a run with NETOPT_CODE=1 (it holds c1.pkl, c1.vqm.kinds, c1.base), on the cells encode.py gave a code for their selects:
+  code out   a cell that reads a code is inverted                                                 (obseq.py)
+  code net   a new code net is inverted                                                           (obseq.py)
+  code swap  a cell reads its two code nets the other way round                                   (obseq.py)
+and for a run with NETOPT_OBS=1 (it holds n1.pkl, n1.vqm.kinds, n1.base), on the cells obs.cpp gave another function:
+  obs table  one place of a cell's table is wrong, four cells                                     (obseq.py)
+  obs net    a cell reads a wrong net in one place, four cells                                    (obseq.py)
+  obs port   what a memory takes in is wrong while it writes                                      (obseq.py)
 and in every run:
   mask       one mask bit of a six-input cell differs in what quartus_map holds                 (rtcheck.py)
   enable     a register has lost its clock enable in what quartus_map holds                     (rtcheck.py)
@@ -54,19 +78,24 @@ as the proven one, built so that they can glitch where the timing analysis does 
              netlists something does                                                                      (xrob.py)
   witness    a launch register can load at one more edge: what told that it is settled must be gone      (settle.py)
   states     a state machine can be in two states at once: it must not be taken as one that cannot       (settle.py)
+  left       a launch register is on the list of those letter j took out, but is still there and an asynchronous
+             preset sets it: it must not be passed over                                                  (settle.py)
   async      an asynchronous input gets one more cell in its logic                                (xrob.py)
   constraint one object of a constraint is missing in the netlist's constraints view              (sdcview.py)
   first edge a register behind a two-clock constraint loads at every edge, not only when its enable says so   (firstedge.py)
   first more a register that copies a launch register at every edge is named in its two-clock constraint too   (firstedge.py)
   first held the states settle.py proves settled are not left out for one register: it must fail then        (firstedge.py)
+  fact edge  a register of the fabric's request loads at every edge: no state in which it stood still may be proven      (facts.py)
+  fact state S_DONE for every master is taken for a state in which the request stood still: a CPU's block read moves it   (facts.py)
   loads late an operand of a path given two clocks loads while the divider runs                  (twoclock.py)
   starts soon the divider starts a state earlier than the operands' last load                    (twoclock.py)
   one more   the constraint also names a register that changes in every step                     (twoclock.py)
+  no hold    an operand whose hold is part of its data (no enable) loses it                       (twoclock.py)
   clock      a clock has another period in the netlist's constraints view                         (sdcview.py)"""
 import sys, os, re, pickle, copy, subprocess
 D = sys.argv[1]; T = os.path.dirname(os.path.abspath(__file__)); LC = 'cyclonev_lcell_comb'
 XT = os.environ.get('NETOPT_MUT_XROB', T)          # another directory's xrob.py: does this harness notice a weaker one?
-WANT = set(os.environ.get('NETOPT_MUT_ONLY', 'two-clock,crossing,bus,memory,ctl glitch,read,witness,states,first edge,first more,first held,async,constraint,clock').split(','))
+WANT = set(os.environ.get('NETOPT_MUT_ONLY', 'two-clock,crossing,bus,memory,ctl glitch,read,witness,states,left,first edge,first more,first held,fact edge,fact state,async,constraint,clock').split(','))
 FIRST = 'NETOPT_MUT_ONLY' not in os.environ        # NETOPT_MUT_ONLY=NAME,...: only these of the second list
 DATA = ('dataa', 'datab', 'datac', 'datad', 'datae', 'dataf', 'datag')
 def load(f): return pickle.load(open(os.path.join(D, f), 'rb'))
@@ -165,16 +194,63 @@ if FIRST:
         w = [x for x in a if len(set(ct.get(sc[x]['ports']['combout'][0], ())) - reads(x)) > 3] or a       # roots whose proof looks some levels below
         def net(cells): P = cells[n]['ports']; P[next(q for q in DATA if q in P)] = [other]
         smut('split', lambda cells: inv(cells[w[len(w) // 2]]), w[len(w) // 2]); smut('part', lambda cells: inv(cells[b[len(b) // 2]]), b[len(b) // 2]); smut('part net', net, n)
+    # selects as a code: against the netlist encode.py started from
+    if os.path.exists(os.path.join(D, 'c1.base')):
+        base = open(os.path.join(D, 'c1.base')).read().strip(); xp = load('c1.pkl'); xc = xp[0]; kd = load('c1.vqm.kinds')
+        def xmut(name, f, what): m = copy.deepcopy(xp); f(m[0]); save(m, 'mut_r.pkl'); verdict(name, *run('obseq.py', base, 'mut_r.pkl'), what)
+        n = kd['code'][len(kd['code']) // 2]; xmut('code out', lambda cells: inv(cells[n]), n)
+        if kd['new']: h = kd['new'][len(kd['new']) // 2]; xmut('code net', lambda cells: inv(cells[h]), h)
+        hn = {xc[x]['ports']['combout'][0] for x in kd['new']}
+        two = next(((x, q) for x in kd['code'] for q in [[p for p in DATA if p in xc[x]['ports'] and xc[x]['ports'][p][0] in hn]] if len(q) == 2), None)
+        if two:
+            def turn(cells): P = cells[two[0]]['ports']; p, q = two[1]; P[p], P[q] = P[q], P[p]
+            xmut('code swap', turn, two[0])
+    # inputs that make no difference: against the netlist obs.py started from. A wrong place that no state of the registers reaches is none, so the
+    # proof may pass for one of the four; for all four it may not
+    if os.path.exists(os.path.join(D, 'n1.base')):
+        base = open(os.path.join(D, 'n1.base')).read().strip(); np = load('n1.pkl'); nc = np[0]; kd = load('n1.vqm.kinds'); ns = sorted(x for x in kd if x in nc and kd[x] >= 3)
+        def omut(name, f, what): m = copy.deepcopy(np); f(m[0]); save(m, 'mut_r.pkl'); return run('obseq.py', base, 'mut_r.pkl') + (what,)
+        def four(name, make):
+            rs = [omut(name, *make(ns[(2 * i + 1) * len(ns) // 8], i)) for i in range(4)]; bad = [r for r in rs if r[0]]; verdict(name, *(bad or rs)[0]); print('           %d of 4 caught' % len(bad))
+        def table(n, i):
+            def f(cells):
+                P = cells[n]['params']; at = (5 * i + 1) % (1 << kd[n]); m = int(P['lut_mask'], 16)
+                for a in range(64): m ^= (a & (1 << kd[n]) - 1 == at) << a
+                P['lut_mask'] = '%016X' % m
+            return f, n
+        def net(n, i):
+            other = nc[ns[(2 * i + 2) * len(ns) // 9]]['ports'][DATA[0]]
+            def f(cells): P = cells[n]['ports']; P[next(q for q in DATA[i % kd[n]:] if q in P)] = list(other)
+            return f, n
+        four('obs table', table); four('obs net', net)
+        w = next((n for n, c in nc.items() if c['type'] == 'cyclonev_ram_block' and 'portawe' in c['ports'] and len(c['ports'].get('portadatain', ())) > 1), None)
+        if w:
+            def turn(cells): v = cells[w]['ports']['portadatain']; v[0], v[1] = v[1], v[0]
+            verdict('obs port', *omut('obs port', turn, w))
     # windows mapped again: against the netlist remap.py started from
-    if os.path.exists(os.path.join(D, 'k1.base')):
-        base = open(os.path.join(D, 'k1.base')).read().strip(); kp = load('k1.pkl'); kc = kp[0]; kd = load('k1.vqm.kinds'); a, b = kd['split'], kd['new']
-        def kmut(name, f, what): m = copy.deepcopy(kp); f(m[0]); save(m, 'mut_r.pkl'); verdict('map ' + name, *run('wholeeq.py', base, 'mut_r.pkl'), what)
+    for K in ('k1', 'k2', 'k3'):                                    # (k2, k3: the second and third pass, seed letters KK and KKK)
+        if not os.path.exists(os.path.join(D, K + '.base')): continue
+        base = open(os.path.join(D, K + '.base')).read().strip(); kp = load(K + '.pkl'); kc = kp[0]; kd = load(K + '.vqm.kinds'); a, b = kd['split'], kd['new']
+        def kmut(name, f, what): m = copy.deepcopy(kp); f(m[0]); save(m, 'mut_r.pkl'); verdict('map%s ' % K[1:].strip('1') + name, *run('wholeeq.py', base, 'mut_r.pkl'), what)
         regs = {x['ports']['q'][0] for x in kc.values() if x['type'] == 'dffeas'}; to = {x['ports']['d'][0] for x in kc.values() if x['type'] == 'dffeas' and 'd' in x['ports']}
         reads = lambda n: [kc[n]['ports'][q][0] for q in DATA if q in kc[n]['ports']]
         direct = [n for n in a if set(reads(n)) <= regs and kc[n]['ports']['combout'][0] in to]; n = direct[len(direct) // 2]; w = b[len(b) // 3]; other = next(x for x in sorted(regs) if x not in reads(w))
         def bit(cells): m = int(cells[n]['params']['lut_mask'], 16); cells[n]['params']['lut_mask'] = '%016X' % (m ^ sum(1 << j for j in range(64) if j & ((1 << len(reads(n))) - 1) == 1))
         def net(cells): P = cells[w]['ports']; P[next(q for q in DATA if q in P)] = [other]
         kmut('out', lambda cells: inv(cells[a[len(a) // 2]]), a[len(a) // 2]); kmut('bit', bit, n); kmut('part', lambda cells: inv(cells[b[len(b) // 2]]), b[len(b) // 2]); kmut('net', net, w)
+    # cells taken into the adders, small adders as plain logic: against the netlist addin.py started from
+    if os.path.exists(os.path.join(D, 'a1.base')):
+        base = open(os.path.join(D, 'a1.base')).read().strip(); ap = load('a1.pkl'); ac = ap[0]; kd = load('a1.vqm.kinds'); a, b = kd['adder'], kd['plain']
+        def amut(name, n, f): m = list(ap); m[0] = {**ac, n: copy.deepcopy(ac[n])}; f(m[0][n]); save(tuple(m), 'mut_r.pkl'); verdict('add ' + name, *run('wholeeq.py', base, 'mut_r.pkl'), n)
+        def bit(n, half):       # a mask bit the cell's connected pins can reach (a pin without a net reads 1)
+            pins = ('dataa', 'datab', 'datac', 'dataf' if half else 'datad'); j = [j for j in range(16) if all(p in ac[n]['ports'] or j >> k & 1 for k, p in enumerate(pins))]; j = j[len(j) // 2]
+            return lambda c: c['params'].update(lut_mask='%016X' % (int(c['params']['lut_mask'], 16) ^ 1 << (j + 32 * half)))
+        def swap(c): P = c['ports']; P['datad'], P['dataf'] = P['dataf'], P['datad']
+        both = [n for n in a if {'datad', 'dataf'} <= set(ac[n]['ports']) and ac[n]['ports']['datad'] != ac[n]['ports']['dataf']]
+        if a: amut('first', a[len(a) // 3], bit(a[len(a) // 3], 0)); amut('second', a[len(a) * 2 // 3], bit(a[len(a) * 2 // 3], 1))
+        if both: amut('pins', both[len(both) // 2], swap)
+        for n in kd['new']: amut('code', n, inv)
+        if b: amut('plain', b[len(b) // 2], inv)
     # the fog density's clear: against the netlist fogsat.py started from
     if os.path.exists(os.path.join(D, 'f1.base')):
         base = open(os.path.join(D, 'f1.base')).read().strip(); fp = load('f1.pkl'); fc = fp[0]; kd = load('f1.vqm.kinds'); new = kd['new']
@@ -210,6 +286,31 @@ if FIRST:
         verdict('no pairs', *run('replay.py', 'd1.pkl', 'm1.pkl', 'm1.vqm.steps'), 'the steps of pass 1 without the pairs')
 # the paths given two clocks: on the RTL synthesis's netlist
 EXC = os.path.join(D, 'sdc_exc_rtl.txt')
+# nets merged because they always hold the same value: against the RTL synthesis's netlist
+if os.path.exists(os.path.join(D, 'same.pairs')) and (FIRST or 'same' in WANT):
+    from nl import NL
+    jo = load('rtlall.pkl'); jn = load('j0.pkl'); ON = NL(copy.deepcopy(jo)); jl = [l.split() for l in open(os.path.join(D, 'same.pairs'))]; on = {w[0] for w in jl}
+    jr = {c['ports']['q'][0]: n for n, c in jo[0].items() if c['type'] == 'dffeas'}
+    def jrun(name, what, new='j0.pkl', pairs=None, old='rtlall.pkl'):
+        if pairs is not None: open(os.path.join(D, 'mut_pairs.txt'), 'w').write(''.join(' '.join(w) + '\n' for w in pairs))
+        verdict('same ' + name, *run('samecheck.py', old, new, 'same.pairs' if pairs is None else 'mut_pairs.txt'), what)
+    two = [w for w in jl if w[0] in jr and w[1].lstrip('~') in jr]; up = lambda q, i: re.sub(r'\[\d+\]$', '[%d]' % i, q)
+    w = next(w for w in two if re.search(r'\[\d+\]$', w[0]) and any(up(w[0], i) in jr and up(w[0], i) not in on for i in range(32))); q = next(up(w[0], i) for i in range(32) if up(w[0], i) in jr and up(w[0], i) not in on)
+    jrun('pair', q + ' taken for ' + w[1], pairs=jl + [[q, w[1]]])
+    w = two[len(two) // 2]; jrun('sign', w[0], pairs=[v if v is not w else [v[0], ('~' + v[1]).replace('~~', '')] for v in jl])
+    w0 = next((v for v in jl if v[1] in ('0', '1') and v[0] in jr), None)
+    if w0: jrun('const', w0[0], pairs=[v if v is not w0 else [v[0], '10'[int(v[1])]] for v in jl])
+    m = copy.deepcopy(jo); m[0][jr[w[0]]]['params']['power_up'] = 'high' if m[0][jr[w[0]]]['params'].get('power_up', 'low') == 'low' else 'low'; save(m, 'mut_rtl.pkl'); jrun('start', w[0], old='mut_rtl.pkl')
+    nv = [w for w in jl if w[0] == 'never']
+    if nv:
+        # with the first register at 0 instead of 1 the line is false if the second one can be 1 at all
+        have = {tuple(w[1:]) for w in nv}; from xrob import readzeros; zs = set(readzeros(os.path.join(D, 'zero.pkl')))
+        w = next(w for w in nv[len(nv) // 2:] + nv if w[2] == w[4] == '1' and w[1] not in on and w[3] not in on and w[3] not in zs and not {(w[1], '0', w[3], '1'), (w[3], '1', w[1], '0')} & have); jrun('never', w[1] + ' ' + w[3], pairs=[v if v is not w else w[:2] + ['0'] + w[3:] for v in jl]); jrun('bare', '%d lines' % len(nv), pairs=[v for v in jl if v[0] != 'never'])
+    gone = sorted(q for q in jr if jr[q] not in jn[0] and any(r[0] in jn[0] for r in ON.rd.get(q, ()))); q = gone[len(gone) // 3]; rc, rp, ri = sorted(r for r in ON.rd[q] if r[0] in jn[0])[0]
+    m = copy.deepcopy(jn); m[0][rc]['ports'][rp][ri] = 'gnd'; save(m, 'mut_r.pkl'); jrun('read', q + ' at ' + rc, new='mut_r.pkl')
+    n = sorted(n for n, c in jn[0].items() if plain(c) and 'dataf' in c['ports'] and c['params'].get('extended_lut') != 'on'); n = n[len(n) // 2]
+    m = copy.deepcopy(jn); inv(m[0][n]); save(m, 'mut_r.pkl'); jrun('rest', n, new='mut_r.pkl')
+    q = next(q for q in sorted(jr) if jr[q] in jn[0] and len(ON.rd.get(q, ())) == 1 and q not in on); m = copy.deepcopy(jn); del m[0][jr[q]]; save(m, 'mut_r.pkl'); jrun('gone', q, new='mut_r.pkl')
 if FIRST and os.path.exists(EXC):
     rf = 'rtl0.pkl' if os.path.exists(os.path.join(D, 'rtl0.pkl')) else 'i0.pkl'; rt = load(rf); rc = rt[0]; fe = '|gpu3d_front:u_front|'
     q = {c['ports']['q'][0]: n for n, c in rc.items() if c['type'] == 'dffeas' and fe in c['ports']['q'][0]}; one = lambda t: next((x for x in sorted(q) if x.endswith(fe + t)), None)
@@ -218,6 +319,11 @@ if FIRST and os.path.exists(EXC):
         def wired(x, port, net): return lambda cells: cells[q[one(x)]]['ports'].update({port: [one(net)]})
         tmut('loads late', wired('ep_sx[8]', 'ena', 'ss.SS_EPW'), one('ep_sx[8]')); tmut('starts soon', wired('ed_start', 'd', 'ss.SS_EPS'), one('ed_start'))
         t = open(EXC).read().replace(one('ep_sx[8]'), one('gpu3d_div4:g_dsep.u_epdiv|cnt[0]')); open(os.path.join(D, 'mut_exc.txt'), 'w').write(t); tmut('one more', lambda cells: None, 'cnt[0] as an operand', 'mut_exc.txt')
+        sys.path.insert(0, T); import nl, twoclock; RN = nl.NL(os.path.join(D, rf)); bare = [x for x in sorted(q) if any(re.search(p, x) for p in twoclock.LIST[0]['from']) and 'ena' not in rc[q[x]]['ports']]
+        def nohold(cells):
+            P = cells[RN.drv[RN.res(rc[q[bare[0]]]['ports']['d'][0])[0]][0]]['ports']
+            for p in [p for p in P if p not in nl.LOUT and RN.res(P[p][0])[0] == bare[0]]: P[p] = ['gnd']
+        if bare: tmut('no hold', nohold, bare[0])
 # the paths the timing analysis does not hold to one clock
 if os.path.exists(EXC) and WANT:
     sys.path.insert(0, T); import xrob, re, time
@@ -227,8 +333,8 @@ if os.path.exists(EXC) and WANT:
     RU = xrob.Rules(EXC, (R, Z)); pv = load('proven.pkl'); rv = load(rtlf); zc = Z.N.cells; pz = Z.pins(); pr = R.pins()
     plist = PAIRS
     if not os.path.exists(PAIRS): save([], 'mut_pairs.pkl'); plist = os.path.join(D, 'mut_pairs.pkl')
-    def runsettle(rtl, out, log):
-        r = subprocess.run([sys.executable, os.path.join(T, 'settle.py'), os.path.join(D, rtl), EXC, plist, os.path.join(D, out), zf], capture_output=True, text=True)
+    def runsettle(rtl, out, log, gone='same.gone'):
+        gone = os.path.join(D, gone); r = subprocess.run([sys.executable, os.path.join(T, 'settle.py'), os.path.join(D, rtl), EXC, plist, os.path.join(D, out), zf, gone if os.path.exists(gone) else '-'], capture_output=True, text=True)
         open(os.path.join(D, log), 'w').write(r.stdout + r.stderr); return r.returncode
     if not os.path.exists(os.path.join(D, 'settle.pkl')) or not os.path.exists(os.path.join(D, 'settle.log')): runsettle(rtlf, 'settle.pkl', 'settle.log')
     settle = load('settle.pkl')
@@ -385,6 +491,22 @@ if os.path.exists(EXC) and WANT:
         if len(members) >= 2:
             still = 'state machine %s:' % mach in text or any(mach in ms.split(', ') for ms in re.findall(r'\(state machines: (.*)\)$', text, re.M))
             verdict('states', 0 if still else 1, 'the state machine is %s  RESULT %s' % ('still taken' if still else 'not taken', 'PASS' if still else 'FAIL'), '%s also set with %s' % (tail(members[-1]), tail(y)))
+    if 'left' in WANT and any(settle.values()):
+        e, lq = next((e, b) for b in sorted(settle) if settle[b] for e in RU.exc if e['kind'] == 'multicycle_path' and e['opts'] == ['-setup', '2'] and e['fnode'] and b in e['fnode'])
+        y = next(b for b in sorted(R.drvany) if R.launch(b)[0] == 'reg' and b not in e['fnode']); mr = copy.deepcopy(rv); mr[0][R.drvany[lq][0]]['ports']['prn'] = [y]; save(mr, 'mut_rtl.pkl')
+        old = os.path.join(D, 'same.gone'); open(os.path.join(D, 'mut_gone.txt'), 'w').write((open(old).read() if os.path.exists(old) else '') + lq + '\n')
+        runsettle('mut_rtl.pkl', 'mut_settle.pkl', 'mut_settle.log', 'mut_gone.txt'); text = open(os.path.join(D, 'mut_settle.log')).read()
+        seen = 'constraint %d: 1 of its %d launch points are not plain registers' % (e['id'], len(e['fnode'])) in text
+        verdict('left', 1 if seen else 0, 'constraint %d %s  RESULT %s' % (e['id'], 'without a witness' if seen else 'taken without it', 'FAIL' if seen else 'PASS'), tail(lq))
+    # facts.py: a register that loads in the state, a state that is not one
+    import firstedge
+    def fact(name, net, code, what):
+        r = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, %r); import firstedge as f, facts; %s; sys.exit(facts.main(["", %r]))' % (T, code, os.path.join(D, net))], capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip().splitlines(); verdict(name, r.returncode, out[-1] if out else '', what)
+    req = [n for n in sorted(R.N.cells) if R.N.cells[n]['type'] == 'dffeas' and 'ena' in R.N.cells[n]['ports'] and re.search(firstedge.FAB, '|' + xrob.short(R.N.cells[n]['ports']['q'][0]))]
+    if req and 'fact edge' in WANT:
+        n = req[len(req) // 2]; m = copy.deepcopy(rv); del m[0][n]['ports']['ena']; save(m, 'mut_rtl.pkl'); fact('fact edge', 'mut_rtl.pkl', 'f.FACTS = f.FACTS[:3]', tail(n) + ' loads at every edge')
+    if req and 'fact state' in WANT: fact('fact state', rtlf, "f.FACTS = [(f.FAB, [{'u_fab|st.S_DONE': 1}], 'S_DONE')]", 'any access in S_DONE')
     # firstedge.py: a register that loads too soon, a register too many in a constraint, no states left out
     if WANT & {'first edge', 'first more', 'first held'}:
         rc0 = R.N.cells; two = [e for e in RU.exc if e['kind'] == 'multicycle_path' and '-setup' in e['opts'] and (e['val'] or 0) >= 2 and e['fnode'] and e['tnode']]
@@ -430,7 +552,7 @@ if os.path.exists(EXC) and WANT:
         f = list(l0); f[2] = '%.3f' % (float(f[2]) * 2); L[i] = '\t'.join(f); open(os.path.join(D, 'mut_net.view'), 'w').write('\n'.join(L))
         r = subprocess.run([sys.executable, os.path.join(T, 'sdcview.py'), 'cmp'] + [os.path.join(D, x) for x in ('sdc_rtl.view', 'mut_net.view', rtlf, 'back.pkl')], capture_output=True, text=True)
         out = (r.stdout + r.stderr).strip().splitlines(); verdict('clock', r.returncode, out[-1] if out else '', '%s: %s ns for %s' % (l0[1][-40:], f[2], l0[2]))
-for f in ('mut_d1.pkl', 'mut_m1.pkl', 'mut_steps', 'mut_back.pkl', 'mut_r.pkl', 'mut_pairs.pkl', 'mut_x.pkl', 'mut_x.fail', 'mut_net.view', 'mut_rtl.pkl', 'mut_settle.pkl', 'mut_settle.log'):
+for f in ('mut_d1.pkl', 'mut_m1.pkl', 'mut_steps', 'mut_back.pkl', 'mut_r.pkl', 'mut_pairs.pkl', 'mut_x.pkl', 'mut_x.fail', 'mut_net.view', 'mut_rtl.pkl', 'mut_settle.pkl', 'mut_settle.log', 'mut_pairs.txt'):
     try: os.remove(os.path.join(D, f))
     except OSError: pass
 print('mutants: %d of %d caught  RESULT %s' % (sum(res), len(res), 'PASS' if all(res) else 'FAIL'))

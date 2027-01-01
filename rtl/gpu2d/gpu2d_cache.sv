@@ -28,7 +28,10 @@ module gpu2d_cgen #(
     // E2: one generation per engine, {count, engine} (never equal, never 0): `clear` starts engine `sel`'s;
     // `gen` is engine sel's from a register a clock behind (sel and the count are settled clocks before the
     // job's first lookup and fill), gen_o's two halves engine A's and B's (the caches' scrubber keeps both)
-    parameter bit E2 = 0
+    parameter bit E2 = 0,
+    // GLF (GW 10, without E2): the generation is a shift register's (x^10 + x^7 + 1), not a count. It is only compared for equality
+    // and with 0: 1,023 values before the first comes again and never 0, as the count, so every hit and miss is the same
+    parameter bit GLF = 0
 ) (
     input  logic          clk,
     input  logic          clear,
@@ -47,7 +50,12 @@ module gpu2d_cgen #(
     assign gen_o = !E2 ? {g, g} : {gb, 1'b1, ga, 1'b0};
     always_ff @(posedge clk) begin
         gen_r <= sel ? {gb, 1'b1} : {ga, 1'b0};
-        if (clear && !E2) g <= g == {GW{1'b1}} ? GW'(1) : g + GW'(1);
+        if (clear && !E2 && !GLF) g <= g == {GW{1'b1}} ? GW'(1) : g + GW'(1);
+`ifdef GLF_TAP_MUT
+        if (clear && !E2 && GLF)  g <= {g[GW-2:0], g[GW-1] ^ g[GW-5]};      // (mutant: a shorter round)
+`else
+        if (clear && !E2 && GLF)  g <= {g[GW-2:0], g[GW-1] ^ g[GW-4]};
+`endif
         if (clear && E2 && !sel) ga <= ga == {(GW-1){1'b1}} ? (GW-1)'(1) : ga + (GW-1)'(1);
         if (clear && E2 && sel)  gb <= gb == {(GW-1){1'b1}} ? (GW-1)'(1) : gb + (GW-1)'(1);
         if (idle) scrub <= scrub + 1'b1;
@@ -56,6 +64,7 @@ module gpu2d_cgen #(
     end
 
     // synthesis translate_off
+    initial if (GLF && (GW != 10 || E2)) $fatal(1, "gpu2d_cgen: GLF is made for GW 10 without E2");
     // the scrubber must complete a revolution well within a generation cycle
     int unsigned since_rev = 0;
     always_ff @(posedge clk) begin
@@ -105,7 +114,7 @@ module gpu2d_cache
     input  logic [GW-1:0]   gen,     // gpu2d_cgen
     input  logic [2*GW-1:0] gen_o,   // E2: gpu2d_cgen's engine A and B generations
     input  logic [GW-1:0]   lgen,    // LGEN: the LCDC blocks' generation (the owner's job number)
-    input  logic [1:0]      lvol,    // LGEN: engine [e]'s BG-space blocks are job-local too (gpu2d_bg VOL)
+    input  logic [1:0]      lvol,    // LGEN: a block of engine [e]'s BG space that a fill stores now is job-local too (gpu2d_bg VOL)
     input  logic            inv_v,   // gpu2d_wrange: invalidate inv_blk's slot (after a fill's tag write; not TAG_DATA)
     input  blk_t            inv_blk,
     input  logic [(TAG_DATA ? IDXW + 2 : IDXW)-1:0] scrub,
@@ -135,7 +144,8 @@ module gpu2d_cache
 
     // synthesis translate_off
     initial if (HASH == 3 && (IDXW != 6 || VLO != 10)) $fatal(1, "gpu2d_cache: HASH 3 is for 64 blocks and VLO 10");
-    initial if (HASH == 4 && (IDXW != 8 || VLO != 18)) $fatal(1, "gpu2d_cache: HASH 4 is for 256 blocks and VLO 18");
+    initial if ((HASH == 4 || HASH == 5) && (IDXW != 8 || VLO != 18)) $fatal(1, "gpu2d_cache: HASH 4 and 5 are for 256 blocks and VLO 18");
+    initial if (HASH == 6 && (IDXW != 8 || VLO != 13)) $fatal(1, "gpu2d_cache: HASH 6 is for 256 blocks and VLO 13");
     // synthesis translate_on
     localparam int GX = GW + (LGEN ? 1 : 0);
     function automatic logic [GX-1:0] gsel(input blk_t b);
@@ -190,6 +200,18 @@ module gpu2d_cache
     //      b[11:8], so the tag (b[17:8]) still identifies the block. 0 pairs b[i] with b[i+8] only: layers whose tiles
     //      lie a power of two apart meet on one slot (Kirby Super Star Ultra). Masks found by a search in a model of
     //      saved scenes (Kirby, Golden Sun), checked on 19 dumps of eight games and the DS firmware: docs/results/line2d-20261222
+    //   5: as 4, and a picture turned by 90 degrees fits. A line then walks down one column of the bitmap, a block a row.
+    //      With 4, rows y and y ^ 73 of a 128-byte-wide bitmap shared a slot (b[8], b[5] and b[2] cancel) and so did y and
+    //      y ^ 128 of a 1,024-byte-wide one (b[12] in no index bit): every line fetched its 128 or 256 blocks again. The
+    //      first was found in play by SplashDev88's MiSTer port of this core (NDS4MiSTer v2.0.1, C.O.P. The Recruit's map).
+    //      b[8] goes to bit 1, not 0: with 0, New Super Mario Bros. 1-1 and Mario Party read 8 and 4 % more blocks
+    //   6 (IDXW 8, VLO 13; gpu2d_obj OHASH 6, the OBJ texel cache): as 4, each bit one of b[7:0] ^ up to three of the tag's b[14],
+    //      b[12:8]. A 64-wide OBJ's row is 8 blocks (16 with 256 colors). With 0 the rows of two such OBJs 8, 16 or 32 KB apart
+    //      took the same 8 places and evicted each other on every line (found in The Legend of Kage 2 by SplashDev88, NDS_MiSTer
+    //      pull request 11, whose index frees these three distances but not 64 and 128 KB). Here no two of the 32 rows any
+    //      number of 8 KB apart meet, nor two rows whose addresses differ in one or two bits (the engine is one), 256-color rows
+    //      with one exception (128 KB + 1 KB). A bitmap turned by 90 degrees keeps its 64 rows on both engines at once.
+    //      Masks: a search over the OBJ blocks of 21 saved scenes (sim/gpu2d/model/objidx.cpp)
     function automatic logic [IDXW-1:0] idx_of(input blk_t b);
         logic [3*IDXW-1:0] w;
         logic [IDXW-1:0] c0, c1, c2, r1;
@@ -198,7 +220,8 @@ module gpu2d_cache
         for (int i = 0; i < IDXW; i++) r1[i] = c1[IDXW-1-i];
         if (HASH == 1) return c0 ^ r1 ^ c2;
         if (HASH == 3) return IDXW'({b[5] ^ b[9] ^ b[8], b[4] ^ b[9] ^ b[14], b[3:0] ^ {b[7:6], 2'b00}});
-        if (HASH == 4) return IDXW'({b[14] ^ b[7], b[9] ^ b[6], b[8] ^ b[5], b[14] ^ b[4], b[11] ^ b[3], b[8] ^ b[2], b[9] ^ b[1], b[10] ^ b[0]});
+        if (HASH == 4 || HASH == 5) return IDXW'({b[14] ^ b[7], b[9] ^ b[6], b[8] ^ b[5], b[14] ^ b[4] ^ (HASH == 5 && b[12]), b[11] ^ b[3], b[8] ^ b[2], b[9] ^ b[1] ^ (HASH == 5 && b[8]), b[10] ^ b[0]});
+        if (HASH == 6) return IDXW'({b[11] ^ b[9] ^ b[7], b[14] ^ b[11] ^ b[10] ^ b[6], b[12] ^ b[10] ^ b[8] ^ b[5], b[14] ^ b[9] ^ b[8] ^ b[4], b[14] ^ b[12] ^ b[9] ^ b[3], b[14] ^ b[2], b[8] ^ b[1], b[9] ^ b[8] ^ b[0]});
         if (HASH == 2) return c0 ^ {c1[IDXW-3:0], c1[IDXW-1:IDXW-2]} ^ {c2[IDXW-4:0], c2[IDXW-1:IDXW-3]};
         return c0 ^ c1;
     endfunction
@@ -291,9 +314,9 @@ module gpu2d_cache
             if (fill_last) begin er_v <= 1'b0; er_w <= 4'b0000; er_m <= 4'b0000; end
         end
     end
-    // gsel(q_blk) as a select of the two generation compares (an LCDC or volatile BG block: {1, lgen}, else {0, gen})
-    wire          q_lsel = LGEN && (q_blk[17:15] == SP_LCDC || (q_blk[17:15] == SP_BG && lvol[q_blk[14]]));
-    assign hit      = ((q_lsel ? g_lcl : g_cur) && tag_q[TW-1:0] == tag_of(q_blk)) || (ER && er_v && q_blk == er_blk && er_m[q_word]);
+    // a block is stored in one of the two generations (gsel); which one, its owner chose at the fill. One that may be stale
+    // never has {0, gen}: the caches started over when it turned job-local, and it is stored so until it no longer is
+    assign hit      = ((g_lcl || g_cur) && tag_q[TW-1:0] == tag_of(q_blk)) || (ER && er_v && q_blk == er_blk && er_m[q_word]);
     assign cur_blk  = q_blk;
     assign cur_word = q_word;
 endmodule

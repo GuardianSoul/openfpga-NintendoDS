@@ -91,10 +91,26 @@ module gpu3d_gxfin #(
     parameter bit TSP = 1'b0,              // timing only: the viewport's, the mode's and CS's writes from the microcode's own port
     parameter bit DV0 = 1'b0,              // (dv_go in the clock dv_busy falls: gpu3d_gxclip's; the microcode's comes two clocks on)
     parameter bit TRAC = 1'b0,             // the translucent flag from the attributes' own write (CATTR's alpha 1 to 30), not from a word of its own
+    parameter bit VPR = 1'b0,              // VIEWPORT's parameter as it is, in the first of its words: the four values are made here
+    parameter bit TRTT = 1'b0,             // the texture format's translucent flag (formats 1 and 6) from TEXP's own write, not from a word of its own
     parameter bit FACI = 1'b0,             // the header's facing from fac_i, not from a word of its own
+    parameter bit BGF = 1'b0,              // a BEGIN ends the making anew after a viewport or depth mode write (st below): the vertices of the lists
+                                           // to come are all newer than the write. 0: eight polygons' (37 cycles each instead of 20)
+    // VTXZ: z as the DS makes it (measured, docs/results/mister-core-20261230): ((Z << 17) / W + 2^17) * 7FFFh >> 18, the division cut
+    // toward 0. Three more quotient bits: a Z-buffered vertex takes one clock more and the next one starts 12 clocks after it, not 11.
+    // The steps and the correction are NDS_MiSTer's (Jamie Blanks and contributors, GPL-3.0, rtl/video3d/gpu3d_gxfin.sv)
+    parameter bit VTXZ = 1'b0,
+    // LFR: a toon or highlight polygon's vertex records have the light's four bits of red (CURCOL's bits 11:8) in green's place, which it does not
+    // use: {0, four bits}. Red is read first for it: the S and R word goes to line 3, the T and G word to line 2 (nds_g3d_store VTX_RG).
+    // As NDS_MiSTer carries them (Jamie Blanks and contributors, GPL-3.0, rtl/video3d/gpu3d_gxfin.sv)
+    parameter bit LFR = 1'b0,
+    // F230 (VPR, BGF): the lists' lines are the DS's + 19 while f_on holds (Fill Screen, gpu3d_gxeng F230); f_go: the clip matrix's y is 192/230 of the
+    // DS's, so the viewport is 230 lines from line 0 on. Both count from a BEGIN on: the polygons before it are through phase 0
+    parameter bit F230 = 1'b0,
     parameter bit HLD2 = 1'b0              // the front waits for phase 1 from the second job behind it on, not from the first (jb2 below)
 ) (
     input  logic        clk, rst,
+    input  logic        f_on, f_go,        // F230
     input  logic [14:0] zdl,               // DISP_1DOT_DEPTH: a vertex is before it with W[23:9] > zdl
     input  logic        zdw,               // it is written in this clock
     // the register file's writes: the first port's (lists, viewport, attributes), and the second's pins
@@ -103,6 +119,7 @@ module gpu3d_gxfin #(
     input  logic [31:0] wd,
     input  logic        we_u,              // (TSP: the first port's write is the microcode's, and its address: no other writes A_CS, A_FATTR or the viewport)
     input  logic [10:0] wa_u,
+    input  logic [31:0] wd_u,              // (VPR: its data, a register: the viewport's sums are not behind the ports' choice)
     input  logic        f_u2,              // the front writes on the second port (its vertex words)
     input  logic        we_m,              // the microcode writes; without the front's its word shows on the second port's pins
     input  logic [10:0] wa2,
@@ -162,6 +179,22 @@ module gpu3d_gxfin #(
 `else
     wire  [10:0] st_wa = TSP ? wa_u : wa;
 `endif
+    // VPR: x0, y0, x1, y1 (bytes): 192 - y0, the width x1 - x0 + 1, and the height y1 - y0 + 1 (8 bits), negative
+`ifdef GXFIN_VRC_MUT
+    wire  [7:0]  vr_c = 8'd191 - wd_u[15:8];                                   // (mutant: a line higher)
+`else
+    wire  [7:0]  vr_c = 8'd192 - wd_u[15:8];
+`endif
+`ifdef GXFIN_VPR_MUT
+    wire  [8:0]  vr_w = {1'b0, wd_u[23:16]} - {1'b0, wd_u[7:0]};                 // (mutant: a column narrower)
+`else
+    wire  [8:0]  vr_w = {1'b0, wd_u[23:16]} + ~{1'b0, wd_u[7:0]} + 9'd2;         // (x2 - x1 + 1 as one sum: -x is ~x + 1)
+`endif
+`ifdef GXFIN_VRH_MUT
+    wire  [7:0]  vr_h = wd_u[15:8] - wd_u[31:24];                                // (mutant: a line less)
+`else
+    wire  [7:0]  vr_h = wd_u[15:8] + ~wd_u[31:24];
+`endif
     wire         cs_w = st_we && st_wa == A_CS;                                    // (once a job, before its group words and its first request)
     always_ff @(posedge clk) begin
         if (cs_w) cs <= wd[1:0];
@@ -169,7 +202,12 @@ module gpu3d_gxfin #(
         if (we) begin
             if (wa == A_LN) ln <= wd[3:0];
             if (wa == A_FACING && !FACI) facing <= wd[0];
-            if (wa == A_TRT) trt <= wd[0];
+            if (!TRTT && wa == A_TRT) trt <= wd[0];
+`ifdef GXFIN_TRTT_MUT
+            if (TRTT && wa == A_TEXP) trt <= wd[28:26] == 3'd1;                                     // (mutant: format 6, A5I3, not translucent)
+`else
+            if (TRTT && wa == A_TEXP) trt <= wd[28:26] == 3'd1 || wd[28:26] == 3'd6;
+`endif
             if (!TRAC && wa == A_TRA) tra <= wd[0];
 `ifdef GXFIN_TRAC_MUT
             if (TRAC && wa == A_CATTR) tra <= wd[20:16] != 5'h1F;                                   // (mutant: a wireframe polygon counts as translucent)
@@ -182,11 +220,31 @@ module gpu3d_gxfin #(
         if (st_we) begin
             if (st_wa == A_FATTR) wbuf <= wd[1];
             if (st_wa == A_VP) vp0 <= wd[7:0];
-            if (st_wa == A_VP + 11'd1) cy <= wd[7:0];
-            if (st_wa == A_VP + 11'd2) vp4 <= wd[8:0];
-            if (st_wa == A_VP + 11'd3) m5 <= wd[8:0];
+            if (VPR && st_wa == A_VP) begin cy <= vr_c; vp4 <= vr_w; m5 <= {vr_h != 8'd0, vr_h}; end
+            if (!VPR && st_wa == A_VP + 11'd1) cy <= wd[7:0];
+            if (!VPR && st_wa == A_VP + 11'd2) vp4 <= wd[8:0];
+            if (!VPR && st_wa == A_VP + 11'd3) m5 <= wd[8:0];
         end
     end
+    logic        fo;                                                         // F230: this list's lines are the DS's + 19
+    logic [7:0]  cyf;
+    logic [8:0]  m5f;
+    generate if (F230) begin : g_f230
+        logic fg;
+`ifdef GXFIN_F230L_MUT
+        always_ff @(posedge clk) if (rst) {fo, fg} <= 2'd0; else {fo, fg} <= {f_on, f_go};                         // (mutant: at once, under the polygons before)
+`else
+        always_ff @(posedge clk) if (rst) {fo, fg} <= 2'd0; else if (st_we && st_wa == A_CATTR) {fo, fg} <= {f_on, f_go};
+`endif
+        always_ff @(posedge clk) begin
+`ifdef GXFIN_F230C_MUT
+            cyf <= fg ? 8'd230 : cy;                                         // (mutant: a flat polygon's line is the DS's)
+`else
+            cyf <= fg ? 8'd230 : cy + (fo ? 8'd19 : 8'd0);
+`endif
+            m5f <= fg ? -9'd230 : m5;
+        end
+    end else begin assign fo = 1'b0; assign cyf = cy; assign m5f = m5; end endgenerate
     // synthesis translate_off
     always_ff @(posedge clk) if (TSP && !rst && (we && (wa == A_CS || wa == A_FATTR || wa[10:4] == A_VP[10:4]) && !we_u || we_u && (!we || wa_u != wa)))
         $error("gpu3d_gxfin TSP: a write of %03x not from the microcode (its own %b, %03x)", wa, we_u, wa_u);
@@ -220,7 +278,7 @@ module gpu3d_gxfin #(
     logic [1:0]  b_wl, b_wh;
     logic [19:0] b_dl, b_dh, ql, qh;
     gpu3d_gxf_ram u_lo (.clk, .a_adr, .a_we({2{a_we && !a_col}}), .a_d(wd2[19:0]), .b_adr, .b_we(b_wl), .b_d(b_dl), .b_q(ql));
-    gpu3d_gxf_ram u_hi (.clk, .a_adr, .a_we({a_we && a_col, a_we && !a_col}), .a_d({3'd0, wd2[16:12], 2'd0, wd2[29:20]}),
+    gpu3d_gxf_ram u_hi (.clk, .a_adr, .a_we({a_we && a_col, a_we && !a_col}), .a_d({wd2[11:9] & {3{LFR}}, wd2[16:12], wd2[8] && LFR, 1'b0, wd2[29:20]}),
                         .b_adr, .b_we(b_wh), .b_d(b_dh), .b_q(qh));
 
     // the list: ten entries {bank, group} in each half, written as the microcode writes them, entry 1 first
@@ -241,15 +299,20 @@ module gpu3d_gxfin #(
     logic [5:0]  n0;
     logic [3:0]  n1;
     logic        odr;
-    logic [15:1] t;                                                          // a vertex's clocks 1-15; the next one's 0 is its 11 at the earliest
+    logic [16:1] t;                                                          // a vertex's clocks 1-15; the next one's 0 is its 11 at the earliest
+    logic        zl;                                                         // VTXZ: the vertex from its clock 10 on is a Z-buffered one (z at 16)
     logic        fb;                                                         // clocks 1-10
     logic        d_own;                                                      // FDIV: the rows are a division's, asked for or running
 `ifdef GXFIN_T0_MUT
     wire         t0  = n0_v && !fb && !d_own;                                // (mutant: one of its reads beside the last vertex's z)
 `elsif GXFIN_OWN_MUT
     wire         t0  = n0_v && !fb && !t[12] && !(t[13] && wbuf) && !t[14] && !t[15];    // (mutant: a vertex under a division)
+`elsif GXFIN_ZT0_MUT
+    wire         t0  = n0_v && !fb && !t[13] && !t[15] && !t[16] && !d_own;  // (mutant, VTXZ: X's first steps beside Z's last)
 `else
-    wire         t0  = n0_v && !fb && !t[12] && !(t[13] && wbuf) && !t[14] && !t[15] && !d_own;     // (or later, beside none of its writes)
+    wire         t0  = n0_v && !fb && !d_own &&                              // (or later, beside none of its writes)
+                       (zl ? !t[11] && !t[13] && !t[15] && !t[16]            // (its steps end with 15, the X's begin with 4)
+                           : !t[12] && !(t[13] && (wbuf || VTXZ)) && !t[14] && !t[15]);
 `endif
     wire         n0f = !n0_v || t[4];                                        // the head leaves at clock 4's end
     always_ff @(posedge clk) begin
@@ -260,7 +323,7 @@ module gpu3d_gxfin #(
         end else begin
             if (n0f) n0_v <= n1_v || ev || odr;
             n1_v <= n0f ? n1_v && ev : n1_v || ev;
-            t <= {t[14:1], t0};
+            t <= {t[15:1], t0};
             fb <= t0 || fb && !t[10];
             if (ev) cur[wa2[6:4]] <= !cur[wa2[6:4]];
         end
@@ -274,26 +337,48 @@ module gpu3d_gxfin #(
     logic        rv;
     wire         vpw = st_we && st_wa[10:4] == A_VP[10:4] && st_wa[3:2] != 2'd0;     // (164h-16Fh: the viewport's, and the reset's)
     always_ff @(posedge clk) rv <= vpw || rv && stale;
+`ifdef GXFIN_BGF_MUT
+    wire         beg = BGF && st_we;                                         // (mutant: any write ends it)
+`else
+    wire         beg = BGF && st_we && st_wa == A_CATTR;                     // the microcode's part of a BEGIN: the polygons before it are through phase 0
+`endif
     always_ff @(posedge clk)
 `ifdef GXFIN_STALE_MUT
         if (rst) st <= 4'd0;                                                 // (mutant: the first eight jobs only)
 `else
         if (rst || zdw || vpw || st_we && st_wa == A_FATTR) st <= 4'd0;
 `endif
+        else if (beg) st <= 4'd8;
         else if (stale && cs_w) st <= st + 4'd1;
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    logic [15:0] fr;                                                         // a vertex newer than the last such write, by its entry
+    logic        bgd;                                                        // a BEGIN ended it
+    always_ff @(posedge clk) if (BGF) begin
+        if (rst || zdw || vpw || st_we && st_wa == A_FATTR) begin fr <= '0; bgd <= 1'b0; end
+        else begin
+            if (ev) fr[{!cur[wa2[6:4]], wa2[6:4]}] <= 1'b1;
+            if (stale && beg) bgd <= 1'b1;
+        end
+        if (!rst && b_is && !l_pool && bgd && !fr[{lq[5], lq[2:0]}]) $error("gpu3d_gxfin BGF: an entry older than the last viewport or depth mode write, slot %0d", lq[2:0]);
+    end
+    // synthesis translate_on
+`endif
 
     // ------------------------------------------------------------------ the finisher
     //  0 W's address      4 X 1, Y into the DSP       8 Y 2                   12 Z 4
     //  1 X's              5 X 2                       9 Y 3 and Z 1, W > zdl  13 Z 5; the W-buffer's z written
     //  2 X into the DSP   6 X 3, Z's address         10 Z 2, FY written       14 Z 6
     //  3 X * vp4, Y's     7 Y 1, Z into it, FX       11 Z 3 (the next's 0)    15 z written
+    // (VTXZ: Z steps in clocks 9-15, z written at 16, the next vertex's 0 at 12 the earliest, Z-buffered alone)
     // (X's and Y's products leave the block at the end of clocks 3 and 6, Z's goes straight into clock 9's last row)
     // Its W is there twice: d1 for the DSP (clocks 2-12), d for the rows and the results (4-14)
     logic [5:0]  fg;                                                         // the vertex's {bank, group}, clocks 5-15 (the queue's head before)
     logic        fa;                                                         // its FX and FY are not in the store yet, clocks 5-10
-    localparam int RW = FDIV ? 33 : 25, QW = FDIV ? 32 : 15;                 // the rows: a sign and the divisor's bits; the quotient register
+    localparam int RW = FDIV ? 33 : 25, QW = FDIV ? 32 : VTXZ ? 19 : 15;                 // the rows: a sign and the divisor's bits; the quotient register
     logic [23:0] d1;
     logic [RW-2:0] d;
+    always_ff @(posedge clk) if (t[9]) zl <= VTXZ && !wbuf;
     wire  [24:0] c = {qh[4:0], ql};                                          // the coordinate read
     wire         big1 = d1[23:16] != 8'd0;
     logic        big, wz;                                                    // W > FFFF, W = 0 (d's)
@@ -303,9 +388,9 @@ module gpu3d_gxfin #(
     logic [34:0] p;
     wire         l_y = c[0] && (dx || !gb), l_z = gb ? c[0] && dx : d1[0];
 `ifdef GXFIN_Y8_MUT
-    wire  [10:0] mx = t[2] ? {2'b00, vp4} : t[4] ? {{2{m5[8]}}, m5} : {{2{c[24]}}, 1'b1, 8'd0};        // (mutant: Y's eight steps on the plain product)
+    wire  [10:0] mx = t[2] ? {2'b00, vp4} : t[4] ? {{2{m5f[8]}}, m5f} : {{2{c[24]}}, 1'b1, 8'd0};        // (mutant: Y's eight steps on the plain product)
 `else
-    wire  [10:0] mx = t[2] ? {2'b00, vp4} : t[4] ? {m5[8], m5, 1'b0} : {{2{c[24]}}, 1'b1, 8'd0};       // vp4, 2 * m5, 256 or -256
+    wire  [10:0] mx = t[2] ? {2'b00, vp4} : t[4] ? {m5f[8], m5f, 1'b0} : {{2{c[24]}}, 1'b1, 8'd0};       // vp4, 2 * m5, 256 or -256
 `endif
     gpu3d_gxf_mul u_mul (.clk, .en_i(t[2] || t[4] || t[7]),
                          .ax(mx),
@@ -347,10 +432,25 @@ module gpu3d_gxfin #(
     always_comb begin
         oc = {15{t[9]}} & ~zdl;
         if (t[7] && !wz) oc[7:0] = vp0;
-        if (t[10] && !wz) oc[8:1] = cy;
+        if (t[10] && !wz) oc[8:1] = cyf;
         oa = o_c ? oc : q[14:0] ^ {15{t[15] && zn}};
         ob = o_c ? d[23:9] : t[15] ? (zn ? 15'd0 : {!hf[1], 14'h3FFF}) : oc;
         {gt, sum} = {1'b0, oa} + {1'b0, ob};
+    end
+    // VTXZ: q is u = 2^17 + (Z << 17) / W, or ~q u - 1 for Z < 0; z = u * 7FFFh >> 18 = (u less u / 2^15 rounded up) / 8
+    logic [4:0]  zk;
+    logic [17:0] zq;
+    logic [14:0] z_o;
+    always_comb begin
+        zk = '0; zq = '0; z_o = sum;
+        if (VTXZ) begin
+            zk  = zn ? 5'(q[17:15]) - 5'd7 : -(5'(4'(32'(q) >> 15)) + 5'(|q[14:0]));
+`ifdef GXFIN_ZK_MUT
+            zk  = zn ? 5'(q[17:15]) - 5'd7 : -5'(4'(32'(q) >> 15));            // (mutant: u / 2^15 rounded down)
+`endif
+            zq  = (18'(q) ^ {18{zn}}) + 18'($signed(zk));
+            if (t[16]) z_o = hf[1] ? 15'h3FFF : zq[17:3];
+        end
     end
     wire  [5:1]  nb = {d[23:20] != 0, d[19:16] != 0, d[15:12] != 0, d[11:8] != 0, d[7:4] != 0};
     always_ff @(posedge clk) begin
@@ -366,7 +466,7 @@ module gpu3d_gxfin #(
             big <= big1 && !dvg; wz <= d1 == 24'd0 && !dvg;
         end
         if (t[7]) zn <= c[24];
-        zph <= t[9] || zph && !t[14];
+        zph <= t[9] || zph && !(zl ? t[15] : t[14]);
         r <= pl ? '0 : dvg ? RW'(dv_n[32:2]) : r3[RW:1];
 `ifdef GXFIN_P33_MUT
         pr <= pl ? p[34:9] : '0;                                             // (mutant: vp4 over 256 with W over 7FFFFF)
@@ -401,7 +501,8 @@ module gpu3d_gxfin #(
 `ifdef GXFIN_RBZ_MUT
             rbz <= 1'b0;                                                     // (mutant: the operands over a vertex's steps)
 `else
-            rbz <= t0 || |t[11:1] || DV0 && |t[13:12];                       // (the operands come two clocks on, DV0 at once: after clock 14's step)
+            // (the operands come two clocks on, DV0 at once: after clock 14's step, VTXZ 15's)
+            rbz <= t0 || |t[11:1] || DV0 && |t[13:12] || zl && (t[12] || DV0 && t[14]);
 `endif
             d_own <= !rst && (dv_go || dv_req || (dst ? !take : d_own || dv_poll));
             dst   <= !rst && (dv_go || dst && !take);
@@ -410,7 +511,7 @@ module gpu3d_gxfin #(
 `ifndef SYNTHESIS
         // synthesis translate_off
         always_ff @(posedge clk) if (!rst) begin
-            if (dv_go && (!d_own || |t[14:1] || t0 || dvb)) $error("gpu3d_gxfin FDIV: operands on rows in use (own %b, t %b)", d_own, {t, t0});
+            if (dv_go && (!d_own || |t[14:1] || zl && t[15] || t0 || dvb)) $error("gpu3d_gxfin FDIV: operands on rows in use (own %b, t %b)", d_own, {t, t0});
             if (dv_go && dst && !take || dv_take && (!dst || dvb)) $error("gpu3d_gxfin FDIV: a quotient not taken, or none to take (go %b take %b)", dv_go, dv_take);
             if (dv_go && ({1'b0, dv_d} < dv_n || dv_d == 32'd0))             // (a clip whose w -+ x is past 32 bits: no quotient means anything then)
                 $display("gpu3d_gxfin FDIV: out of range, %09x over %08x", dv_n, dv_d);
@@ -422,21 +523,22 @@ module gpu3d_gxfin #(
     end endgenerate
 
     // ------------------------------------------------------------------ port B
-    wire         f_w = t[7] || t[10] || t[13] && wbuf || t[15] && !wbuf;     // the finisher's writes
+    wire         f_wz = VTXZ ? (zl ? t[16] : t[13]) : t[13] && wbuf || t[15] && !wbuf;      // z's
+    wire         f_w = t[7] || t[10] || f_wz;                                // the finisher's writes
     wire         f_b = t0 || t[1] || t[3] || t[6] || f_w;
     logic        b_is, p_is;                                                 // phase 0's and phase 1's reads
     logic [1:0]  rs;
     wire  [2:0]  f_l = t0 ? 3'd3 : t[1] ? 3'd0 : t[3] ? 3'd1 : t[6] ? 3'd2 : 3'd7;
-    wire  [2:0]  p_l = {rs != 2'd0, !rs[1], rs != 2'd3};                     // W, the results, T, S (3, 7, 5, 4)
+    wire  [2:0]  p_l = {rs != 2'd0, !rs[1], rs != (LFR ? 2'd2 : 2'd3)};      // W, the results, T, S (3, 7, 5, 4); LFR: S, T
     assign b_adr = {t0 || t[1] || t[3] ? n0 : f_b ? fg : lq, f_b ? f_l : p1_w ? p_l : 3'd7};
     assign b_wl  = {t[10], t[7]};
 `ifdef GXFIN_WBZ_MUT
     assign b_wh  = {2{t[10] || t[13] && wbuf || t[15]}};                     // (mutant: the W-buffer's records with a z)
 `else
-    assign b_wh  = {2{t[10] || t[13] && wbuf || t[15] && !wbuf}};
+    assign b_wh  = {2{t[10] || f_wz}};
 `endif
     assign b_dl  = {nb[5:4], sum[8:1], nb[1], sum[8:0]};
-    assign b_dh  = {hf[3:2], sum, hf[1:0], 1'b0};
+    assign b_dh  = {hf[3:2], z_o, hf[1:0], 1'b0};
 
     // ------------------------------------------------------------------ phase 0: the bounds and the key
     logic        p0, p1, fin, pend, bon, odp, kw;
@@ -489,7 +591,7 @@ module gpu3d_gxfin #(
         else if (b_is) begin bi <= bi + 4'd1; odp <= 1'b0; if (bi == ln) bon <= 1'b0; end
         bqv <= !rst && !kill && b_is; bqf <= bi == 4'd1; bql <= bi == ln; bqi <= bi - 4'd1;
         if (go0) begin
-            ytop <= 8'd192; it <= 4'd0; ybot <= 8'd0; xbot <= 9'd0; ib <= 4'd0; nz <= '0; deg <= 1'b0;
+            ytop <= fo ? 8'd230 : 8'd192; it <= 4'd0; ybot <= 8'd0; xbot <= 9'd0; ib <= 4'd0; nz <= '0; deg <= 1'b0;
         end else if (bqv) begin
             if (y_lt) begin ytop <= qy; it <= bqi; end
             if (m_d[17]) begin ybot <= qy; xbot <= qx; ib <= bqi; end
@@ -584,7 +686,7 @@ module gpu3d_gxfin #(
 `else
     wire         face = facing;
 `endif
-    wire  [31:0] h3 = {20'd0, deg || ybot[7:6] == 2'b11 && ybot[5:0] != 6'd0, pwb, face, ybot, ytop[7]};
+    wire  [31:0] h3 = {20'd0, deg || (fo ? ybot > 8'd230 : ybot[7:6] == 2'b11 && ybot[5:0] != 6'd0), pwb, face, ybot, ytop[7]};
     // a record's words (nds_g3d_store VTX_FIN and gpu3d_gxfin_rec turn them into the old ones); f: the color is not 0, its fill's four low bits:
     //  0 (W's line)       {f, B5, zb[8:0], 0, F16}: F W's sixteen bits from the polygon's highest nibble in use, zb the W-buffer's z's low nine
     //  1 (the results)    {z[14:1], FY8, z[0], FX9}
@@ -594,6 +696,17 @@ module gpu3d_gxfin #(
     wire  [23:0] u  = sh8 ? {w[15:0], 8'd0} : sh4 ? {w[19:0], 4'd0} : w;
     wire  [15:0] f  = sh12 ? {u[11:0], 4'd0} : u[23:8];
     wire  [8:0]  zb = {w[8] && pwb, w[7:4] & {4{m74}}, w[3:0] & {4{m30}}};
+    logic        ptn;                                                        // LFR: a toon or highlight polygon; its vertex's light bits
+    logic [3:0]  pf;
+    always_ff @(posedge clk) begin
+        if (ph && rs == 2'd1) ptn <= LFR && qa[5:4] == 2'd2;
+`ifdef GXFIN_LFR_MUT
+        if (pv && ps == 2'd1) pf <= {qh[19:17], qh[11]};                     // (mutant: another word's bits)
+`else
+        if (pv && ps == 2'd2) pf <= {qh[19:17], qh[11]};
+`endif
+    end
+    wire  [4:0]  col = ptn && ps == 2'd3 ? {1'b0, pf} : qh[16:12];
     assign ow     = ph || pv;
     assign owk    = ph ? (rs == 2'd0 ? 2'd2 : rs == 2'd3 ? 2'd3 : {1'b0, rs[1]}) : {ps[1], ps[1] ^ ps[0]};
     assign owd    = ph ? (rs == 2'd0 ? h2 : rs == 2'd3 ? h3 : qa) :
@@ -602,7 +715,7 @@ module gpu3d_gxfin #(
                                  {ps == 2'd1 ? qh[17] : |qh[15:12], qh[16:4], ql[17:10], ps == 2'd1 ? qh[3] : ql[9], ql[8:0]};
 `else
                     ps == 2'd0 ? {|qh[16:12], qh[16:12], zb, 1'b0, f} :
-                                 {ps == 2'd1 ? qh[17] : |qh[16:12], qh[16:4], ql[17:10], ps == 2'd1 ? qh[3] : ql[9], ql[8:0]};
+                                 {ps == 2'd1 ? qh[17] : |col, ps == 2'd1 ? qh[16:12] : col, qh[11:4], ql[17:10], ps == 2'd1 ? qh[3] : ql[9], ql[8:0]};
 `endif
     assign opush  = (ph || p_is) && rs == 2'd3;
     assign optype = !ph;
@@ -642,7 +755,7 @@ module gpu3d_gxfin #(
         if (a_we && s_need[{a_bank, wa2[8:4]}]) $error("gpu3d_gxfin: {bank, group} %0d written before its record is read", {a_bank, wa2[8:4]});
         if (go0) for (int k = 1; k <= 10; k++) if (4'(k) <= ln && s_lo[k]) $error("gpu3d_gxfin: entry %0d's word came before its vertex, group %0d", k, s_l[{lh, 4'(k)}]);
         if (ev && n1_v && !n0f) $error("gpu3d_gxfin: the queue overflows");
-        if (4'(t0) + 4'(t[1]) + 4'(t[3]) + 4'(t[6]) + 4'(f_w) + 4'(b_is) + 4'(p_is) > 4'd1 || f_w && 3'(t[7]) + 3'(t[10]) + 3'(t[13] && wbuf) + 3'(t[15] && !wbuf) > 3'd1)
+        if (4'(t0) + 4'(t[1]) + 4'(t[3]) + 4'(t[6]) + 4'(f_w) + 4'(b_is) + 4'(p_is) > 4'd1 || f_w && 3'(t[7]) + 3'(t[10]) + 3'(f_wz) > 3'd1)
             $error("gpu3d_gxfin: port B twice in a clock (%b)", {t, t0});
         if (ev && !(a_we && !a_pool)) $error("gpu3d_gxfin: a vertex's end without a word, %03x", wa2);
         if (we_m && wa[10:9] == 2'b01 && wa != wa2) $error("gpu3d_gxfin: the microcode's group word %03x under the front's %03x", wa, wa2);
@@ -660,7 +773,7 @@ module gpu3d_gxfin #(
             if (s_p[lq][3][31:24] != 8'd0 || $signed(s_p[lq][k]) > $signed(s_p[lq][3]) || $signed(s_p[lq][k]) < -$signed(s_p[lq][3])) begin
                 $display("gpu3d_gxfin: a record out of range, %08x under %08x", s_p[lq][k], s_p[lq][3]); break;
             end
-        if (b_wh[0]) zr[fg] <= t[15] || t[13] && wbuf;
+        if (b_wh[0]) zr[fg] <= f_wz;
         if (p_is && rs == 2'd1 && !zr[lq]) $error("gpu3d_gxfin: a record's z not written yet, group %0d", lq);
     end
     int unsigned bcnt = 0;
@@ -673,12 +786,14 @@ module gpu3d_gxfin #(
 endmodule
 
 // a record of gpu3d_gxfin in the old unit's (gpu3d_gxfu's) format
-module gpu3d_gxfin_rec (
+module gpu3d_gxfin_rec #(
+    parameter bit LFR = 1'b0
+) (
     input  logic         vtx,              // a vertex's (a header's are the same)
     input  logic [127:0] k,
     output logic [127:0] o
 );
-    wire [31:0] k0 = k[31:0], k1 = k[63:32], k2 = k[95:64], k3 = k[127:96];
+    wire [31:0] k0 = k[31:0], k1 = k[63:32], k2 = LFR ? k[127:96] : k[95:64], k3 = LFR ? k[95:64] : k[127:96];
     wire [23:0] z  = {k1[31:18], k1[9], k0[25:17]};
     wire [8:0]  rr = {k2[30:26], {4{k2[31]}}}, gg = {k3[30:26], {4{k3[31]}}}, bb = {k0[30:26], {4{k0[31]}}};
     assign o = !vtx ? k : {12'd0, k3[15:0], k2[15:12],

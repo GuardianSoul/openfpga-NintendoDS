@@ -2,7 +2,7 @@
 // write FIFO at the card's settings (core_top_ds of rel060-src), the glue as in core_top_ds, the chip model. The other clients are made up here,
 // each with a rate of its own (plusargs). Printed: a line's margin (from complete in the ring's read buffer to its composition) as the
 // core's "g3dmargin delivery", the capture's and the bottom screen's time for their line. Every line there on time is read back and compared.
-//   CAPF: a word of nds_vram's that waits (1: a captured pair, core_top_ds CAP_FIRST; 2: a post too, dropped) goes into the write FIFO before the ring's next block, not only when the ring asks for nothing
+//   CAPF: a word of nds_vram's that waits (1: a captured pair, core_top_ds CAP_FIRST; 2: a post too, dropped; 3: one post between two of the ring's blocks; 4: ... while the FIFO holds under 128 words, core_top_ds CAP_FIRST 3) goes into the write FIFO before the ring's next block, not only when the ring asks for nothing
 //   RA: nds_g3d_ring RA. HOTR: the hurried ring read goes before the urgent write chain (nds_sdram_bus m_hotw bit 6)
 // Clocks: clk_mem 10 ns, clk_sys 15, clk_bus 30 from aligned edges
 `timescale 1ns/1ps
@@ -43,7 +43,8 @@ module tb_ring_wait #(parameter integer W0 = 0, WX = 0, RA = 0, HOTR = 0, CAPF =
   // nds_vram's words: a captured pair is offered as soon as it is there, whatever its state machine does (cw_pair = cap_v); a post from S_POST, behind the pair
   wire cw_v = cp_v || po_v; wire [23:0] cw_addr = cp_v ? cp_a : po_a;
   always @(posedge clk_sys) begin wf_hot <= WF_HOT != 0 && !rst && (bw_fill >= 9'(WF_HOT) || (wf_hot && bw_fill > 9'(WF_HOT / 2))); vw_or_wf <= vw_hot || (WF_HOT != 0 && wf_hot); end
-  logic cw_1st = 0; always @(posedge clk_sys) cw_1st <= CAPF == 2 ? cw_v : CAPF == 1 && cp_v;
+  wire rg_end = rg_go && rg_k == 4'd7;
+  logic cw_1st = 0; always @(posedge clk_sys) cw_1st <= CAPF == 2 ? cw_v : (CAPF != 0 && cp_v) || (CAPF >= 3 && rg_end && cw_v && (CAPF == 3 || bw_fill < 9'd128));
   logic [1:0] vwh_s = 0, hzr_s = 0;
   always @(posedge clk_mem) begin vwh_s <= {vwh_s[0], vw_or_wf}; hzr_s <= {hzr_s[0], rg_hurry}; end
   wire rg_go = rg_wreq && !bw_full && (rg_k != 0 || (!vw_req && !vw_hot && !(WF_HOT != 0 && wf_hot) && !cw_1st));
@@ -71,11 +72,13 @@ module tb_ring_wait #(parameter integer W0 = 0, WX = 0, RA = 0, HOTR = 0, CAPF =
   sdram_chip_model #(.CAS(3), .T_AC(6.0), .T_OH(2.5), .T_RET(2.0)) chip (.clk(chip_clk), .cke, .ncs(1'b0), .nras, .ncas, .nwe, .a, .ba, .dqm, .dq);
 
   // ---- the ring, a raster (a line every +rast clocks at most, 6 clocks a pixel at least) and a display
+  logic [8:0] lv_fin = 0;      // the lines finished, as nds_gpu3d counts them
   logic frame_go = 0, l3d_go = 0, px_valid = 0; logic [7:0] l3d_line = 0, l3d_raddr = 0, px_x = 0, px_y = 0; logic [22:0] px_color = 0; wire [22:0] l3d_rdata; wire [8:0] y_lim; wire l3d_have; wire [3:0] st_busy;
   function automatic logic [22:0] pix(input int f, input int y, input int x); logic [31:0] h = 32'(f) * 32'h9E3779B1 ^ 32'(y) * 32'h85EBCA6B ^ 32'(x) * 32'hC2B2AE35; return h[22:0] ^ h[31:9]; endfunction
-  nds_g3d_ring #(.LEAD(192), .YLAG(2), .RPRI(1), .WYLD(1), .FENCE(1), .COPY_SHARE(1), .RH_AT(2800), .RA(RA != 0)) dut (.clk(clk_sys), .rst, .frame_go, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata, .y_lim, .l3d_have, .st_busy,
+  nds_g3d_ring #(.LEAD(192), .YLAG(2), .RPRI(1), .WYLD(1), .FENCE(1), .COPY_SHARE(1), .RH_AT(2800), .RA(RA != 0)) dut (.clk(clk_sys), .rst, .frame_go, .again(1'b0), .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata, .y_lim, .l3d_have, .st_busy,
     .r_go(9'd0), .fp_line(8'd0), .fp_act(1'b0), .ll_rd(), .ll_slot(), .ll_x(), .ll_ack(1'b0), .ll_q(23'd0), .px_valid, .px_x, .px_y, .px_color, .rg_wreq, .rg_waddr, .rg_wdata, .rg_wack(rg_go),
-    .rg_rreq, .rg_hurry, .rg_raddr, .rg_rack, .rg_rvalid, .rg_rdata(ws_d), .rg_wfill(bw_fill), .rg_wpcnt(9'(bw_pcnt_x)), .rg_wdrained(bw_empty));
+    .rg_rreq, .rg_hurry, .rg_raddr, .rg_rack, .rg_rvalid, .rg_rdata(ws_d), .rg_wfill(bw_fill), .rg_wpcnt(9'(bw_pcnt_x)), .lv_fin, .rg_wdrained(bw_empty));
+  always @(posedge clk_sys) if (rst || frame_go) lv_fin <= 0; else if (px_valid && px_x == 8'hFF) lv_fin <= {1'b0, px_y} + 9'd1;
   integer ry = 192, rx = 0, rt = 0; logic rgap = 0;       // the raster's line and pixel
   always @(posedge clk_sys) begin
     px_valid <= 0; rt <= rt + 1;

@@ -117,6 +117,22 @@ Measured (quartus_map "ALMs needed", 1asR): the NDSPlay061 card netlist goes fro
   undriven pin must read back as it does in the normal flow (a plain constant assignment, no buffer primitive:
   the earlier open-drain form now fails this check with 37 differences). The pass never puts a constant on a
   register's data input, so no register is removed on a power-up assumption.
+- **A constant without a cell** (`rtcheck.py`, fit #4711): the step that drops inputs which make no difference (`obs.py`) found that the
+  enable of the cartridge's save type (`nds_cart` `st_q`) makes none, because a new value equal to the old one may be loaded as well, and left a
+  table without inputs, the constant 1, at three clock enables. `quartus_map` puts such a constant into the registers and drops the table. The
+  check compared the three registers with the constant as it should, and then stopped for the missing table. It now treats a table without inputs
+  like the other constants: it may be gone, and every reader is still compared with its value. On #4711's pair: 0 differences. Without the changed
+  check: the proven netlist with the table taken out by hand has the same next state for every register (`seqeq.py`), and the old check finds 0
+  differences between it and what Quartus holds. `test_rtcheck.py PROVEN.pkl BACK.pkl const 'nds_cart:u_cart|st_q[2]~1_I'`: eight planted faults (the
+  constant 0 instead of 1, a table that is 0 for one value, a real enable on one side only, a lost enable, a constant 1 lost from a register's
+  data, a missing table with inputs, `~GND` at 1), all caught.
+- **Every line is read** (`cdbnames.py`): `quartus_cdb` writes a name that needs no backslash with no space behind it
+  (`cyclonev_lcell_comb netopt_w1_I(`), and `vqm.py` skips such a cell without a word. Fit #4648 was stopped for three cells
+  "missing after the read-back" that were there: the first cells of a plain top-level name to get as far as this check. The
+  exported and the read-back netlist now get the space first (a file without such names is not touched, so the stored steps
+  stay valid), and every cell, port, setting and assignment in the text must be one that was read, or the build stops.
+  `test_cdbnames.py PROVEN.pkl BACK.vqm DIR` on #4648's pair: 0 differences; four wrong netlists are caught by
+  `rtcheck.py`, five texts that `vqm.py` would read only in part by `cdbnames.py`.
 - **Mutants** (`mutants.py DIR`, on a run kept with `NETOPT_KEEP=1`): a cell inverted in the merged netlist
   (`seqeq.py`), a simplified cell inverted in the log and the result alike (`replay.py`), in the restructured
   netlist a cell that took in the cell below it inverted, a new shared cell inverted, one mask bit of a narrowed
@@ -177,9 +193,25 @@ register that is still settling, with the same function and a clean timing repor
    register, loaded in the phase after which its flags' enables are 0).
 5. An asynchronous input, or a pin behind logic, must have the RTL synthesis's logic cell for cell.
 6. A pin that fails, or that the evaluation cannot decide within its size limit, gets the RTL synthesis's logic
-   back (`restore.py`): the cone is copied cell for cell down to nets the netlist still has as built; a register is
+   back (`restore.py`): the cone is copied cell for cell down to nets the netlist still has as built, or has as good; a register is
    restored as a whole; a cell of a carry chain is restored in place. The result is proven against the netlist
    before, and `xrob.py` runs again (up to four times) and must pass.
+   - **As good** (since 2026-12-30): the net of the same name is known, with the same value, wherever the RTL synthesis's is, for every mix of settled and
+     changing launch points of the pins asked for; ABC proves it net by net. Behind `K` and `KK` hardly a net is still built cell for cell as after the
+     RTL synthesis, and a copy that needs one ran down to the launch points. The seven registers among NDSPlay108's failing cells fail from the first
+     simplification on (`mfs.py` writes a cell's table freely for states that can't occur), and everything behind it is built round that.
+   - Before a copy, a gate is tried: one net that held the pin whatever the rest did, put back into the table of the cell that drives it. If something else
+     reads that cell too, a copy of it gets the gate. Until 2026-12-30 the cell itself was changed, the proof refused that, and the pin got its whole cone.
+     What the whole repair costs (`run.sh`'s `robust` on the netlists of three cards, the same pins repaired, all of them pass; ALMs by the three price lists of `remap.py`):
+
+     | netlist | pins that fail | cells more, before | ALMs | cells more, now | ALMs |
+     |---|---|---|---|---|---|
+     | NDSPlay068 (#4425) | 42 | 97 | 62, 51, 59 | 23 | 18, 15, 19 |
+     | NDSPlay072 (#4433) | 28 | 123 | 85, 70, 83 | 21 | 20, 16, 21 |
+     | NDSPlay108 (#4648) | 22 | 134 | 87, 73, 86 | 27 | 18, 15, 18 |
+
+     Planted bugs, on NDSPlay108's: every net of the same name taken as good, or every net with the same function: the proof of the function passes, and
+     `xrob.py` still finds 19 and 17 of the 22 pins.
    - The proof is `seqeq.py`'s or, where that sees no difference but leaves a pin undecided, `wholeeq.py`'s; `run.sh`
      does this for every step that `seqeq.py` proves. `seqeq.py` cuts both cones at nets with the same name that are
      proven the same function. A copied cone can run past such a net where the old one is cut at it, and then two
@@ -192,11 +224,12 @@ register that is still settling, with the same function and a clean timing repor
      the chain's start to that bit, with their carries. Only a bit at most three cells from the start is written as plain
      logic, one or two tables. (Until NDSPlay082 every such bit was plain logic, one table behind the other.)
    - A repair of several cells that is not proven is made again in two halves, each with its own proof, down to one
-     cell; one cell that is not proven with a gate gets its whole cone back. What is not proven then stops the build.
+     cell; one cell that is not proven with a gate gets its cone back without one, then its cone down to what is still as built. What is not proven
+     then stops the build.
    - The first check (`look`) and the repair (`robust`) are two stored steps, and `restore.py` and `wholeeq.py` are only
      in the second one's key: a change to them repeats neither the passes nor the ten minutes of the first check.
    - A stop leaves `netopt-stop.tar.zst.log` among the fit job's archived logs: the logs, the lists and the netlists of
-     the step that stopped, enough to repeat it without a build.
+     the step that stopped, enough to repeat it without a build. After the second synthesis the read-back netlist is with them.
 
 The check is relative: it takes the normal synthesis's netlist as the reference for what a settling path may reach.
 
@@ -226,6 +259,15 @@ back, and wrote the divider's 65-bit carry chain as 65 tables in a row: 52.6 ns 
 because the function was right. With the machine proven two states at a time, 56 pins fail, their repair needs no
 chain, and the netlist is 431 cells smaller. Planted: four bugs in a copied chain (`wholeeq.py` refuses all), and the fabric's
 state machine able to be in two states in two ways (not proven, and its witnesses gone, both times).
+
+**A pair of states over the size limit (150d1cac9, 2026-12-31).** The same machine was given up again: 27 of its 28 pairs were proven, and the
+28th (`S_FR` with `S_WAIT`) was over the limit by itself. For a witness the SAT solver is asked then, for a machine it was not. 6 of the 7
+witnesses went, 1,201 of the 1,202 places behind the fabric's constraint had to be proven one by one, and `firstedge.py` ended in a
+`MemoryError`, which the gate reported as a path with one clock. No path was wrong. Now such a pair goes to the SAT solver too: the
+machine is taken again, with the 13 witnesses 3eba78ce4 has, and 97 places are left to look at alone. A proof
+that runs out of memory in `firstedge.py` counts as not decided, which fails the step as before, and `run.sh` says so when a tool did not
+finish. Planted: `S_WAIT` also set with `S_FR` when 24 registers of other units are all 1, which no random state hits. The SAT solver refuses
+the machine, with that one pair over the limit and with every pair sent to it (`NETOPT_SETTLE_LIMIT=3000`); without a solver it is not taken either.
 
 ### No path much deeper than after the RTL synthesis (`deep.py`)
 
@@ -271,6 +313,12 @@ proven ones. `xrob.py` does the rest: no register may be less defined in the fin
   in every step. The first step comes three clocks after the last of them loads, but the analysis gave the way `ep_sx` ->
   multiplier -> adder -> bit select -> two subtractions -> `n_lo[0]` one clock: the shortest end of all fits, and the
   one that failed #4338 (-0.395 ns at slow 0C). 31 registers launch, 20 take, 47 facts about 12 control registers. No logic changes.
+  Each operand is named by every register it can come from: with the front's `SD1` (2026-12-30) the sign, ylen and xlen are `ep_sub`, `ep_ylen`
+  and `ed_den`, which load in `SS_EP` as `ep_sx` does. An operand that loaded one clock later would still have its two clocks; one that
+  loads with `ed_start`, two later, is refused (planted, for `ep_ylen` and for `ed_den`).
+  A launch register may change where its enable is on. The synthesis can also build a single register's hold into its data, without an enable
+  (`ep_neg` in the gate of 69655959a, refused then without need): such a one may change where its next value is not the one it holds, with an
+  adder's output taken as anything. Planted: the hold gone, the load stuck on, the load in `SS_EPW`; all refused.
 
 ### Is every two-clock constraint true? (`firstedge.py`)
 
@@ -286,9 +334,17 @@ values: each launch register the constraint names may be changing, by itself, or
 A block's pin must be known (a write port's address and data only while its enable may be on). The build stops at the first constraint that is not true
 and names the registers, with one state for each.
 
-- **`FACTS`** in the tool lists the states `settle.py` cannot settle and a reading of the RTL does, each with its reason. They are taken as given:
-  in all of them the fabric (or the front's divider) waits for an answer and holds its request.
-- **`ONE`** names the state machines of which at most one state can be on. The step proves it by induction and then leaves out the states with two on.
+- **`FACTS`** in the tool lists the states `settle.py` cannot settle, each with its reason: in all of them the fabric (or the front's divider) waits for
+  an answer and holds its request. A state can have more than one set of names: Quartus codes a state machine with one register a state or in
+  binary, as it likes, and a new block round an instance is part of its name.
+- **They are proven** (`facts.py`, since 2026-12-30; until then they rested on a reading of the RTL, for each card anew). In a model of the registers
+  round them, from power-up on, no clock edge both changes the request and leads into the state; ABC's `pdr` finds what must be known for that. What is
+  outside the model can have any value at every edge, so a proof holds for the whole design. The model grows until it is found: 100 to 270 registers.
+  All nine are proven on NDSPlay109's netlist in 48 seconds. The time hangs on the order of the registers by a factor of ten and more, so four orders
+  run at once and the first answer counts. A state that is not proven stops the gate (`--constraints`); a fit goes on and says `TAKEN AS GIVEN`, since
+  a proof can run out of time on a busy machine.
+- **`ONE`** names the state machines of which at most one state can be on. The step proves it by induction, all of them together (the GBA slot's goes by
+  its flash's), and then leaves out the states with two on.
 - **`IDLE`** names registers that load in every clock, asked or not, such as the VRAM's address resolver. They may take a half-settled value when nothing
   reads them. The step proves that: with no reading state on, everything else is known although these are not, and a reading state
   only comes on at an edge at which they are known.
@@ -307,6 +363,13 @@ and names the registers, with one state for each.
   edge, named in the constraint as well; the settled states not left out for a register that needs them. Planted by hand for `IDLE`, on the netlists
   of 083 and 084, and caught: an I/O answer a clock early (64 of 110 proofs fail), the VRAM asked without the fabric waiting (19 of 337),
   a register that takes the resolver's result at every edge (1 of 337).
+  For `facts.py`: a bit of the request that loads at every edge, and `S_DONE` for every master (a CPU's block read moves the address there). By hand,
+  all refuted within a few clocks from power-up: `S_GO`, `rdata` named as part of the request, `ed_start` as an operand of the divider.
+- **The names these checks go by** (`names.py`, 2026-12-30). Both look for registers by name, and a change of the RTL can give them others. #4673 stopped
+  an hour into its build because `nds_fabric`'s `mst` was no longer coded with one register a state; #4678 had no constraint for the coverage
+  divider, without a word, because the divider sat in a new block. `tools/ds/prequeue.py` therefore looks the names up in its own synthesis
+  (`names.py REGISTERS.txt`), and with `--base` a name that was there and is gone fails the gate. Its option `--constraints` runs this script up to here
+  (`NETOPT_STOP=first`), six to eight minutes, for a source that changes the fabric's or the front's states, the DMA or a constraint.
 - **Not covered:** constraints between two related clocks (main RAM's write data and address, the 134 MHz logic). They need their own look at the RTL
   and the path's length on a finished build.
 
@@ -326,6 +389,43 @@ This step is equivalent **from power-up on**, not in every state: it relies on t
 Quartus's own "stuck at" removals do. On the card it removes 58 registers: 36 high bits of the 3D raster's x
 fields that no coordinate reaches, the control registers of a divider that only anti-aliasing starts, and single
 bits in eight other places.
+
+## Optional: nets that always hold the same value (seed letter `j`, with `Z` and `Y`)
+
+The passes and Quartus merge what is the same function in every state. `seqsame.py` merges what is the same in every state the design reaches: a register
+that equals another one or never changes, and a logic cell that equals a register, another cell or a constant. Most are the read address registers the
+RTL synthesis builds for a memory in logic blocks (`rdaddr_reg`) beside the source's own. The step runs in front of `Y`, on the RTL synthesis's netlist, so
+that all others work on what it leaves.
+
+- **Candidates** are registers with the same data and controls, found in the netlist, and the pairs of `same.txt`, which `samefind.py` found on earlier
+  netlists (ABC's `scorr`, 50 minutes, not part of the route). A pair is a guess: a wrong or missing one costs nothing.
+- **Proof** by induction with all pairs at once: they hold at power-up, and after any clock edge if they all held before it, whatever memories, DSP
+  blocks, pins and other clocks' registers do. Those that fail leave until none does. A second try gives them **clauses**, two registers that are never
+  both at given levels: a random run from power-up and random states throw most guesses out, ABC proves the rest with the same induction.
+  `samecheck.py` proves the pairs left, the clauses they rest on and the merged netlist with its own code. Like `Y` the result is the same **from
+  power-up on**; the state that a save state loads comes in over the same clock edges.
+- **Left alone:** registers the source asks to keep, registers and cells at a pin, two that differ in their clock or in the constraints that name them, a
+  cell with a path in front or behind that may take longer than a clock, and what `same.txt` holds back for time (`- REGEX`).
+
+| netlist | pairs shown | clauses | registers | logic cells | step and check |
+|---|---|---|---|---|---|
+| NDSPlay109's, where the step runs | 224 | 810 | 20,644 → 20,560 | 30,562 → 30,494 | 243 s and 14 s |
+| NDSPlay108's finished one, for what the other steps leave of it | 227 | 899 | 20,793 → 20,694 | 28,032 → 27,989 | 102 s and 9 s |
+
+On the finished netlist the three price lists give 24, 20 and 22 ALMs for the cells; the registers come on top. `mutants.py` with `NETOPT_MUT_ONLY=same`
+plants nine errors: a pair that does not hold, a wrong sign, a wrong constant, another power-up level, a wrong clause, no clauses, a reader on the wrong
+net, an inverted cell and a register that is gone. `samecheck.py` finds all nine; the tenth, `left`, is below.
+
+**What is left of it at the end of the route.** The whole route with `KKK` and `j` ran through on NDSPlay109's netlist, every check passed (2026-12-31). After the
+third pass it had 28,209 cells and 20,505 registers. Fit #4683, the same route without `j` on a source that starts 27 cells larger, had 28,195 and 20,596 there. By the
+three price lists the logic with `j` is 18, 21 and 35 ALMs larger: the passes find most of the same savings themselves, and differ by about as much from one netlist to the
+next. What stays is the registers, 25 to 45 ALMs if one is worth 0.3 to 0.5. So the letter shows no sure gain and is not part of the usual seed. `test_graft.py` passes on
+that run's result, 20 of 20.
+
+A register that only fed logic the step makes constant goes with it, also where a timing constraint names it as the start of its paths (the ARM7's
+`rl[0]` in NDSPlay109). `samecheck.py` writes the registers that are gone to `same.gone`. `settle.py` passes over a start of a constraint only if it is
+on that list and the netlist has nothing of its name; any other start that is no plain register still leaves the constraint without a witness, and
+`firstedge.py` fails then. The planted error `left` puts a register on the list that is still there and that an asynchronous preset can set.
 
 ## Optional: registers that are never 1 together (seed letter `B`, with `Z`)
 
@@ -491,12 +591,112 @@ machine). Nine more (45, 12, s, 25, 60, s, 35, 18, s) gave 73 in 24 minutes, a t
 Settings: `NETOPT_REMAP_ROUNDS` (the rounds' window sizes, `s` a splitting round), `NETOPT_REMAP_ALTS` (4 forms tried per window, and two more in time), `NETOPT_REMAP_RISK` (0.2),
 `NETOPT_REMAP_FREE` (3 ns for an end no fit was short of time on), `NETOPT_REMAP_DEEP` (0.7), `NETOPT_REMAP_ROOM` (2.7 ns: what an output's required time leaves).
 
+### A second pass (seed letters `KK`)
+
+`y` changes the cells round the adders, and the first pass stops while a round still gives something. So `KK` runs the step once more behind `y`: sixteen rounds
+(50, 25, s, 60, 35, 18, s, 12, s, 40, 20, s, 60, 30, 15, s) on windows the first pass did not take (`remap2.py`). The same rules for prices, time and depth, the same proof;
+`mutants.py` plants the same four bugs in it (`map2 ...`). `NETOPT_REMAP_ROUNDS2` sets its rounds. On #4643's netlist (NDSPlay107, 28,471 cells behind `y`)
+it took out 198 cells, 153, 135 and 167 ALMs by the three price lists, and the ends' risk fell from 21,757 to 16,365. That run had no list of the paths where an input
+can be unknown, so a build may get a little less. The first ten rounds gave four fifths of it.
+
+### A last simplification and a third pass (seed letters `KKK`)
+
+In front of `S` the merges and one round of the simplifications of the first passes run once more (`pass 9`): the splits, `y` and the mapping have made cells the same
+function as others, and inputs that no longer matter, since those passes ran. Behind `S` the mapping runs a third time (`remap3.py`, `NETOPT_REMAP_ROUNDS3`): sixteen
+rounds on other windows, with two recipes the first two passes lack, held to the late paths `S` works on (`hotsoon.txt`). The summed risk of those ends may grow
+by 2 for each ALM saved (`NETOPT_REMAP_RISK3`): the last ALMs of `S` buy time back at about 8 each, so a form that costs 2 is worth taking. On NDSPlay108's
+netlist, ALMs of the cells outside the carry chains by the three price lists, risk by `hotsoon.txt`, time with 8 workers on a busy Laptop:
+
+| step | logic cells | ALMs | risk of the ends | time |
+|---|---:|---:|---:|---:|
+| behind `KK` | 28,100 | | | |
+| pass 9: merges | 28,078 | -12 / -10 / -11 | | 2 min |
+| pass 9: simplification | 28,073 | -19 / -8 / -11 | | 19 min |
+| `S` | 28,184 | +114 / +86 / +111 | 20,536 -> 1,754 | 32 min |
+| third pass | 28,003 | -170 / -150 / -197 | 1,856 -> 1,859 | 38 min |
+| repairs by the path check | 28,032 | +18 / +16 / +19 | | 41 min |
+
+The same netlist by `KK` in its old order, with the repair of that day, ended at 28,347 cells: 270, 226 and 286 ALMs more by the price lists, of which
+`pass 9` and the third pass are 201, 168 and 219 and the better repair is the rest. Bus by bus
+(room by `hotsoon.txt`) three buses lost 0.3 ns or more and have less than 1 ns left; in the placed fits #4654 to #4657 each of them would keep 0.4 ns or
+more with that loss taken off.
+
+In front of `S`, held to `hot.txt`, the third pass found 128, 113 and 142: behind it, it also maps anew what `S` has added. At a price of 12 it would find 62, 51 and 71 more
+and raise the risk by an eighth; not taken.
+
+## Optional: cells into the adders (seed letter `y`, with `Z`)
+
+A cell of a carry chain adds two functions of its inputs: pins A, B and C go to both, D to the first only, F to the second only, and the two cells of an ALM
+share A and B. Quartus writes most adders as "net plus net" and leaves the logic in front of them in cells of its own; the steps above don't touch arithmetic
+cells either. `addin.py` runs after `K` and makes three changes:
+
+- **in:** a plain cell that only one cell of a chain reads is written into that cell, where the ALM's two cells still find their pins (`forms`, `partners`).
+- **code:** the same where it fits only with a new code for the stretch's selects. Select states that give every bit the same two operands are one class; two nets tell
+  four classes apart, so an adder with a choice of up to four operand pairs in front needs two selects and no cells of its own per bit. The code nets are one or two new cells.
+- **plain:** an adder of up to 10 bits and the plain cells round it, 40 at most, are mapped again as plain logic with `remap.py`'s recipes, checks and prices. A chain takes whole
+  ALMs in a row and lets nothing else into their adders; a short one is often dearer than its logic.
+
+A stretch is whole ALMs, counted from the chain's first cell; `cover` picks the best stretches of a chain. All 1,740 pairs of adder cells in NDSPlay093's netlist keep the rule
+for the pins as counted here.
+
+- **Time** is judged as in `K`: a change is taken only if the risk of all ends grows by less than 0.2 for each ALM it saves, and no net may be later than `deep.py` allows.
+- **Paths the timing analysis does not hold to one clock.** `in` can't make a sum less known: the cell's output is known wherever all values of its unknown inputs give the same.
+  For `code` the tool tries every mix of 0, 1 and unknown, bit by bit, for the sum and the carry (`asknown`), and leaves the change out if one gets less known. `plain`
+  goes through `remap.py`'s proof for that. `xrob.py` checks the finished netlist as always.
+- **Proof.** `wholeeq.py` over whole cones, adders included, as for `K`, under half a minute. Not decided: the step is left out. A difference stops the build. Planted bugs (`mutants.py`):
+  a mask bit of either operand, two pins of an adder cell exchanged, each code net inverted, a cell of a small adder that is plain logic now inverted.
+
+On NDSPlay094's netlist it takes 88.7 ALMs by the price list (81 to 91 by the three lists over the whole netlist) and the risk of all ends falls from 2,839 to 2,803. Before `K`, with a second run
+after it, gives the same size and a risk of 3,288, so it runs once, after `K`. Figures per adder: `docs/results/room-addin-20261227`.
+
+Settings: `NETOPT_ADDIN_SHORT` (10: the longest adder that may become plain logic), `NETOPT_ADDIN_LEAST` (0.3 ALMs a change must save), `NETOPT_ADDIN_NETS` (13: nets
+a bit's tables may have while cells are taken in).
+
+## Optional: selects as a code (seed letter `x`, with `Z`)
+
+A cell of six or seven inputs is a whole ALM. Two cells of five inputs fit in one if they share two nets, and so do two of four with none in common. A bus of three words, each with
+a select line of its own, is made of six-input cells: three data and three selects a bit. If the selects say only which of three words it is, two nets can say it as well: every bit then
+reads three data and the two code nets, and two bits go in one ALM. Quartus doesn't look for this, and `restruct.py`'s step 2 knows only the case of one new net.
+
+`encode.py` runs behind `S`, before the third mapping:
+
+- **Which cells.** Plain cells of six or seven inputs that have three to five nets S in common, two cells or more. S must choose between few enough functions of the other inputs that
+  some of S as they are and one to three new nets tell them apart.
+- **Which values of S can come.** Counted over the logic up to four levels before S, at most twelve nets wide. A bus whose selects are never on together needs two code nets for three words;
+  if all eight combinations could come it would need three, and nothing would be gained.
+- **Time.** By `sooner.py`'s estimate and the limits of `hotsoon.txt`, as in the mapping's third pass: a cell may be ready no later than before, or only so late that every end behind it
+  keeps 2.7 ns. The whole netlist is then estimated again. A cell on a way that lost room it had not to spare is left as it was, and the step starts anew, until there is none.
+- **Unknown values.** Logic that `resplit.py` keeps for the path check stays, and no code is made of a net that can be unknown there.
+- **Proof.** `obseq.py` (below, letter `n`): every register, RAM pin and output has the same function. Planted bugs (`mutants.py`): a cell that reads a code inverted, a code net inverted, two code nets exchanged;
+  and in `encode.py` itself (`NETOPT_CODE_MUT`) one value of a code wrong in one cell (`value`), and a combination of selects taken for one that never comes (`reach`).
+
+On NDSPlay109's netlist, by the least room an end must keep:
+
+| | cells with five inputs or fewer now | groups | new cells | left as they were for time | ALMs: whole and half / Quartus' / placed prices | time |
+|---|---:|---:|---:|---:|---:|---:|
+| behind the mappings, 2.7 ns | 155 | 37 | 45 | 30 | | 3 min |
+| the same, 2.0 ns | 161 | 46 | 55 | 73 | | 7 min |
+| the same, 1.5 or 1.0 ns | no end after 15 rounds | | | | | |
+| behind `S`, with the third mapping after it | | | | | 38 / 22 / 26 | |
+| behind the third mapping | | | | | 42 / 23 / 16 | |
+| behind `S` and `n` | 141 | 32 | 39 | 28 | 52 / 29 / 22 | 3 min |
+| the same on NDSPlay110's netlist | 135 | 34 | 39 | 54 | 48 / 26 / 20 | 5 min |
+
+A lower margin gives nothing, and the place before the third mapping is better by the placed prices. No fit has measured it.
+
+Settings: `NETOPT_CODE_ROOM` (2.7 ns), `NETOPT_CODE_MIN` (2 cells), `NETOPT_CODE_WINDOW` (`12,4`: nets, levels).
+
 ## Optional: the late net round the logic (seed letter `S`, with `Z`)
 
 Everything above saves room; this step spends some. `sooner.py` takes a net `o` near the end of a long path and a late net `s`
 up to a few cells before it, builds the cells between them twice from what is ready early, once for s = 0 and once for
 s = 1, and lets `s` choose at the end: `o = s ? o1 : o0`. Most of the doubled cells lose inputs, become wires or exist already.
 It also gives a net two readers share its own copy for the late one, and moves a reader to such a copy.
+
+Where two to five nets are late together, no single one can go round. Then (since 2026-12-27) the cells near `o` are taken as one function of up to 11 nets and split again
+so that all late ones go straight into the last cell: `o = top(late nets, h1(early nets), h2(early nets))`. It works where the early nets make at most four
+different functions of the late ones (Ashenhurst and Curtis). The ARM9's instruction tags are the example: the way is picked by four late comparisons, by the way a fill
+goes to and by the valid bit, which is early. Three cells in a row became two.
 
 - **Which nets.** `hot.txt` (`hotlist.py`) lists the registers and the inputs of RAM and DSP blocks that were short of time in placed
   fits of this netlist, each with its limit: how late `late.py`'s estimate may find it before a fit has none to spare. The
@@ -508,10 +708,21 @@ It also gives a net two readers share its own copy for the late one, and moves a
   cells slower: of the ends that failed in nine fits most had 0.1 to 0.3 ns more at 0C, those behind a multiplier without registers
   0.3 to 0.47 less. So every such multiplier on a path counts 0.4 ns more.
 - **Proof.** Each new cell is the old one with `s` at a constant, so what the path check knows does not get worse: where `s` is
-  unknown the old chain knew `o` only if both sides are the same. `seqeq.py` proves the result, and the path check runs after it.
+  unknown the old chain knew `o` only if both sides are the same. The split round several late nets has no such reason: each is tried with every mix of 0, 1 and
+  unknown on the nets that can be unknown, and left out if it knows less than the old cells (`known3`). `seqeq.py` proves the result, and the path check runs after it.
 
 Settings: `NETOPT_SOON_ALMS` (60, by the prices of `resplit.py`), `NETOPT_SOON_WORTH` (0.2: what a change must take off the risk for each
-ALM), `_ROUNDS` (12), `_CELLS` (14 between s and o), `_RISK` (0.65), `_SPREAD` (0.3).
+ALM), `_ROUNDS` (12), `_CELLS` (14 between s and o), `_RISK` (0.65), `_SPREAD` (0.3), `_LAST` (1; 0: without the split round several late nets), `_LEAVES` (11).
+
+The split round several late nets, on NDSPlay093's netlist (risk 2,371 before the step):
+
+| ALMs | 20 | 40 | 60 | inputs with less than 1, 1.5, 2 ns after 60 |
+|---|---|---|---|---|
+| without | 977 | 826 | 731 | 101, 222, 783 |
+| with | 923 | 770 | 676 | 95, 199, 728 |
+
+62 of the 192 changes are of the new kind. By the estimate the tag path's ends come 0.15 ns (queue words 1 and 2, address) to 0.38 ns (halfwords) sooner, word 0 only 0.03: it loses its time
+behind the way pick, in a net with 66 readers and the Thumb decoder.
 
 On the 0.6.0 netlist (that of #4337) the sum of the risks, 1 for an end with 1 ns of room, falls with the ALMs spent as follows; 2,103 is
 2.8 failed ends a fit by the rate above.
@@ -583,6 +794,128 @@ saturating add only), which this step cannot go round. So 60 stay.
 
 **Only fits of netlists close to this one.** A fit counts for a register if its last cell and its controls are the same, but the logic before that may be another. With six
 fits of the 067 cards added, the limit of `nds_video` `w_scr` came out 1.6 ns lower than from these four.
+
+**Since 2026-12-27 `S` has a list of its own, `hotsoon.txt`**, for NDSPlay094's netlist: `hot.txt` mixed with the eleven fits #4567 to #4570, #4574 and #4576 to #4581 (three netlists, each from the step store), 22 buses and ports
+late in them, 701 lines taken. Only two were late twice, the fabric's address and the ARM9's queue words. `K` and `y` stay with `hot.txt`. On 3e9f316b4's netlist, by the new list's limits, `S` with its 60 ALMs each time:
+
+| list for `K` and `y` / for `S` | risk | inputs with less than 0.5, 1, 1.5 ns | ALMs, halves / Quartus / whole |
+|---|---|---|---|
+| old / old | 775 | 17, 87, 249 | 15,942 / 13,444 / 14,894 |
+| old / new (this one) | 678 | 8, 48, 181 | the same |
+| new / new | 645 | 1, 44, 138 | 24, 27 and 28 more |
+
+With the new list `K` keeps more paths as they are, and every stored `K` step would run again.
+
+**2026-12-28:** `hotsoon.txt` mixed with NDSPlay095's four fits (#4588, #4589, #4591, #4593, one netlist), all of which missed, each somewhere else: 7 buses and ports late in them, 337 lines
+taken, 262 of them higher than before. The fabric's `be` and `wdata` are near the top now.
+
+**2026-12-28, evening:** mixed with the DS-speed build's five fits (#4605 to #4609, one netlist: the DS's cache sizes and memory-transfer pace), which
+missed by 0.5 to 0.8 ns, on other paths each time. 20 buses and ports late in them, 597 lines taken, 321 higher than before. By the new limits that netlist starts at a risk of
+15,032 (NDSPlay097's, by its list: 5,797); 60 ALMs leave 1,195, 80: 1,054, 100: 928, 120: 855. `NETOPT_SOON_ALMS` is 120 now, as there is room for it.
+
+**2026-12-29:** mixed with #4615 and #4617 to #4620 (three netlists close to one another), which but for #4615 missed by 0.05 to 0.98 ns, each on another path: 6 buses and ports late in them,
+285 lines taken, 211 higher than before. On #4620's netlist, by the new limits, the first three rounds take the risk from 7,707 to 1,198 (64 ALMs); 160 ALMs instead of 120 give the same.
+
+**2026-12-30:** mixed with #4621 to #4626, #4632 and #4639 (five netlists), which missed by up to 1.64 ns, each on another path: 23 buses and ports late in them, seven of them in the ARM9's
+memory unit; 556 lines taken, 376 higher than before.
+
+**2026-12-30, noon:** made again from the list of 12-29 with the eight fits above and NDSPlay108's eight (#4650 to #4657, one netlist; #4655 passed with 0.004 ns to spare).
+36 buses and ports late in the sixteen, 814 lines taken, 216 higher than before. Three things were wrong in how misses got into the list:
+
+- **Detours of the router.** 32 of the 109 late ends were late only by a wire that takes 2 to 6 ns for a few columns (see below). The list then took the logic in front of them for the cause: `wq_d`
+  missed over a path of 7.5 ns by the estimate, and its limit went onto the clock enable it shares with the whole ARM9. `hotlate.py` reads the reports of the late paths and leaves such
+  ends out. It wants every report the receipt names and stops if one is missing or short.
+- **Late at 0 C only.** The endpoint log is the 85 C corner's. `hotlate.py` puts the misses at 0 C from the timing receipt in (#4632's `shc`, -0.310 there and 0.005 in the log).
+- **One bit in one fit.** A limit is the mean of the three worst fits and mostly of all bits of a bus. With `MISSED=` `hotmix.py` takes a third list, made with `HOT_WORST=1` from the
+  fits of one netlist, and their logs: each bit of a bus that was late in one of them gets the limit its worst fit showed (`sho[15]` 14.88 -> 12.99 ns, `S_WAIT` 13.74 -> 11.10).
+
+And `hotmix.py` never took a block in a generate loop for late, as the timing report writes `lane[2]` as `lane_2`. `test_hotlate.py` and `test_hotmix.py` test all of this.
+
+    hotlate.py FIT/timing_endpoints.log FIT/timing_receipt.txt FIT.log FIT/output_files/negative_SETUP_*.rpt      (each fit)
+    hotlist.py FIT.log=PLACED.pkl ... BEFORE_S.pkl > new.txt;  HOT_WORST=1 hotlist.py (the fits of the newest netlist) BEFORE_S.pkl > worst.txt
+    MISSED="worst.txt LOGS OF THE NEWEST NETLIST" hotmix.py OLD.txt new.txt - ALL LOGS > hotsoon.txt
+
+On NDSPlay108's netlist the late-net step takes the risk from 20,130 to 1,807 with this list (eight rounds, 120 ALMs). Against the netlist that was placed, made with the list before it and
+the same 120 ALMs: inputs past their limit 82 -> 27, with less than 0.5 ns 158 -> 87. Of the 29 ends that were late in #4632 and #4650 to #4657 without a detour 28 are ready sooner, by 0.06
+to 1.51 ns: `S_WAIT` 11.42 -> 10.38 ns, `S_DONE` 13.48 -> 12.54, `f_ic` 10.44 -> 9.50, `temp_base[29]` 15.89 -> 14.38, `win[1]` 12.06 -> 10.71, #4654's write data at `u_dm` 9.75 -> 8.74.
+Four stay past their limits: the ARM7's `shc` by 0.23 ns (15.06 -> 14.91) and `sho[15]` by 0.08 (13.20 -> 13.07), `oh_a[0]` by 0.06, and the light unit's `nd[22]`, which is no sooner, by 0.02.
+By the old list's limits the new netlist is a little worse (risk 891 -> 984).
+
+**2026-12-31:** mixed with NDSPlay109's six (#4684, #4685, #4686, #4691, #4693, #4697, one netlist), which missed by 0.18 to 1.29 ns: 27 buses and ports late in them, 468 lines taken,
+302 higher than before. With the first five of them the step, made again on 109's netlist with the same 120 ALMs, leaves a risk of 1,476 where the netlist that was placed has 1,889
+(by the old list's limits 1,615 and 1,655). Of the 26 buses and ports that were late without a detour 22 are ready sooner, two later. 50 lines carry the names NDSPlay111's synthesis gives:
+nine memories under another hash, the engine's program ROM (`up3mz4d` to `up3mz6d`), the I/O registers' block in its two halves, `nds_video`'s stage.
+
+A line whose name the netlist does not have does nothing and says nothing, so the list goes along with any RTL, but what such a line was about is then neither made sooner nor kept from
+getting later. `hotlost.py hotsoon.txt NET.pkl` names them, those to rename first (a memory's name holds a hash of its parameters). For NDSPlay109 the ARM7 store buffer's block was renamed
+by hand, `g_sb.g_be.lw_rtl_0` to `g_sb.g_be.u_lw|altsyncram:u_ram|altsyncram_a152` (three lines). Ends that are new in it have no line before its first fits.
+
+**Detours.** Single wires that go a long way round have cost fits since 12-23 (#4419, #4451, #4583, #4586, #4595, #4610 and others). Five of NDSPlay108's eight fits had some late, each beside
+other late ends. What the reports say about them:
+
+- What counts as one: more than twice the usual time for the distance (0.45 ns and 0.075 for each column and row), and 1.2 ns more than it. Of the 945 wires in the late paths of the
+  sixteen fits 44 are that slow, 38 of them 2 to 13 columns and rows long. Without the factor long wires count that are only at the slow end: #4654's 3.03 ns over 17 columns, 1.7 times
+  the usual, the last of six long wires. Of the 163 wires of 9 and more 155 take at most twice the usual.
+- NDSPlay109's six fits had the same: 24 of the 80 late ends of the first five were late by a detour alone.
+- It is not a crowded spot: `dbg_wd[13]` to `wq_d[13]` in #4651, two columns and three rows apart, runs over 21 short segments, 11 columns to the left and back: 6.3 ns. The
+  interconnect is used to 47 %.
+- They are mostly where a wire is part of a short path and of a long one. In the late paths of ten fits 98 wires lay on a path of one or two cells, and 19 of them took over 1.5 ns more
+  than their distance asks for; of the 246 others 4. So the likely cause is the delay the router adds for the hold time of the short path (about 4,000 ns in each fit, by the fitter's
+  report). That is not proven, and the detours are far longer than a hold time asks for.
+- Which ends it hits is chance. #4440's placement was routed five times: each time 63 to 114 of the 4,642 ends seen in all five were over 1.5 ns worse than in the best routing, 391 of them
+  in one routing only. Some buses come up again and again: the ARM9's `rf_b` in all five, `wq_d`, `eu.imm` and the RAM addresses in four, the light unit's `vs` and `px_d` too.
+- Smaller margins did not help. The fitter's hold margin of 0.08 ns (H7 in `build_ds.sh`, since 12-22) doubled the added delay inside clk_sys, from 2,100 to 2,400 ns in six fits before it to
+  3,800 to 5,000 ns; half of it while routing (#4451, #4457) made no fewer detours: 91 and 114 against 63 to 113. Nor did more setup margin for all paths (0.30 to 0.60 ns): each of the
+  five routings had one to five such wires late.
+- A fit that missed by detours alone can pass when its placement is routed again (letter `g`), at the risk of another one; a fit with other late ends cannot. `hotlate.py` says which it is.
+
+## Optional: inputs that make no difference (seed letter `n`, with `Z`)
+
+`mfs.py` drops a cell's input when the logic up to three cells before the cell and two behind it shows that the input makes no difference. What makes it so is often further away: the
+register that would take the wrong value doesn't load on that clock, or the memory it goes to isn't written. `obs.cpp` looks at everything between the registers:
+
+- **Seen.** A cell's value counts where a register's next value, `ena ? (sclr ? 0 : sload ? asdata : d) : q`, depends on it, or a memory's, multiplier's or pin's input. What a write port takes in
+  (data, byte enables, the address of a port that only writes) counts only while its write enable is on.
+- **Changes.** An input goes, or two to all of them make way for one net that is there already, up to three cells away. Cells that only this one read go too.
+- **How.** 65,536 random states throw out most candidates. A SAT solver answers for the rest, in a window round the cell; what lies outside the window counts as seen.
+- **Price.** The placed prices (six inputs 0.9 ALM, five 0.65, fewer 0.28): most of the changes turn a cell of five inputs into one of four. By Quartus' own estimate that is worth nothing. In placed chips it is:
+  letter `V`, the same kind of change, was 12 LABs at the same seed (#4250, #4252) where the estimate said 1.
+- **Time.** By `remap.py`'s estimate and the limits of `hotsoon.txt`. Every wire that gets longer and every cell that gets later counts, through all the logic behind it. A change may add 0.2 of the ends' risk for each ALM.
+  No net gets later than `deep.py` allows against the RTL synthesis (`remap.deepest`, as in the mappings): without that limit two ends of NDSPlay110 grew from 8.9 to 12.1 ns and stopped the build.
+- **Proof.** `obseq.py` puts both netlists into one graph and has ABC compare all inputs and next states at once (`&cec`). That takes half a minute, where `seqeq.py` needs over six for this many
+  changes. Planted bugs (`mutants.py`): one place of a table wrong (`obs table`), a wrong net at one input (`obs net`), two data bits of a memory exchanged (`obs port`).
+- **Processes.** `NETOPT_WORKERS` changes only the time: the result is the same for any number.
+
+It runs behind the third mapping and before the path check. On NDSPlay109's netlist:
+
+| | cells written anew | ALMs, placed prices | Quartus' | whole and half | risk of the ends | time |
+|---|---:|---:|---:|---:|---:|---:|
+| behind the third mapping, where it runs | 810 | 219 | 33 | 46 | 1742 to 1704 | 4 min, six processes |
+| the same on NDSPlay110's netlist | 953 | 225 | 45 | 61 | 1887 to 1725 | 3 min, five |
+| the same with `NETOPT_OBS_KEEPX` 1 | 652 | 184 | 26 | 35 | 1742 to 1712 | 3 min |
+| behind `S`, before the third mapping | 850 | 232 | 50 | 66 | 1889 to 1832 | 4 min |
+| what is left of that once the third mapping has run | | 163 | 61 | 69 | 1742 to 1791 | |
+
+In front of the third mapping it gives more at first, but the mapping turns part of the cells back and the late paths end up worse. Behind it there is another advantage: nothing before it changes, so a fit with
+the letter starts from the stored steps of the fit without it, and the two show what the step is worth when placed.
+
+No fit has measured it yet.
+
+The path check finds more to repair behind it: on NDSPlay110's netlist 54 pins that can be unknown where the RTL synthesis has a value, 31 without the step. `restore.py` puts them right in two goes, 68 and 7 cells
+back instead of 66 and 7. What is left after that: 220 ALMs by the placed prices, 42 by Quartus' estimate, 59 whole and half, and the ends' risk 1409 instead of 1426. (`NETOPT_OBS_KEEPX` 1 avoids the extra repairs and costs more than it saves.)
+
+If the program cannot be built or stops, the step is left out and the log says so in capitals; a failed proof stops the build.
+
+It needs 1.2 GB, shared by the processes. Tried and of no use: nets from up to five cells away and 1,200 of them for each cell (796 changes instead of 794), one-input cells and registers with a constant input
+behind the step (none left worth a step of their own). Larger ideas, tried and dropped:
+
+- *Registers that count only with a valid bit* as further don't-cares: at most 33 ALMs more by the placed prices (6,513 registers with such a bit, judged by patterns alone, without the proof), and the
+  proofs of all later steps would no longer hold register by register.
+- *Registers that are never 1 together* (one-hot states and what follows them): 1,071 pairs of 1,021 registers hold from power-up on, proven by induction. With them the step in front of the third mapping gives 286 ALMs in place of 234
+  by the placed prices, 60 to 50 by Quartus' estimate, 80 to 66 whole and half. The proof of the pairs takes 70 minutes for each netlist. Worth another look, with the state machines alone, if a fit confirms the placed prices.
+- *Late inputs out*: on the 2,461 cells on late paths, a late input making way for one or two nets that are there earlier, at no cost in room. Six changes, risk of the ends 1,894 to 1,868.
+
+Settings: `NETOPT_OBS_RISK` (0.2), `NETOPT_OBS_PASSES` (2), `NETOPT_OBS_OFF` (6: inputs one net may replace), `NETOPT_OBS_KEEPX` (0; 1 leaves every cell alone that reads a net the path check can see unknown).
 
 ## The short route: a small change on a finished netlist (seed letter `b`, with `Z` and `Y`)
 
@@ -771,7 +1104,8 @@ against #2978 and #2979, -0.077 and -0.368.
 ## Cost
 
 About 15 minutes on top of synthesis (two passes with 4 processes, the second synthesis, two read-backs), under
-3 GB of memory. `NETOPT_ITER` (2) and `NETOPT_WORKERS` (4) set passes and processes; `NETOPT_RESUB=0` turns
+3 GB of memory. `NETOPT_ITER` (2) sets the passes. `NETOPT_WORKERS` sets the processes; without it `run.sh` takes a third of the machine's
+threads, four to ten, one for each GB that is free beyond 8 (`xrob.py` and `firstedge.py`: two at least, one for each 4 GB, as their processes have taken 3.5 GB each). Their number changes the time alone. `NETOPT_RESUB=0` turns
 resubstitution off, `NETOPT_RESTRUCT=0` the restructuring step (`NETOPT_ABSORB=0`, `NETOPT_SHARE=0`, `NETOPT_REUSE=0` its parts), `NETOPT_WINDOW` sets the window (levels down, levels up, three cell caps, BDD node limit).
 `NETOPT_ITER=0` runs the route with no optimization at all (the netlist as exported, read back and checked): a
 test of the route itself.
@@ -794,3 +1128,31 @@ test of the route itself.
   that one step; another setting repeats from the step that reads it on; one table bit, two exchanged inputs or one inverted
   name in the netlist give another key. The release line (db4aa5191) has the coordinator's simpler form: one entry for all
   passes together, in `~/.cache/nds-netopt`.
+
+## `vpchk.py`: the ARM9's store pacing counter as synthesized (2026-12-29)
+
+NDSPlay098 (fit #4615) passed timing and every simulation and booted no game on the Pocket. Quartus 25.1std had taken
+`arm9_mem`'s counter `vq` for a state machine and built it wrong: `vq` gone ("Stuck at GND" in map.rpt), `vz` ("no time
+left") inverting itself in every idle clock. A simulation reads the RTL and cannot see it, and `wholeeq.py` compares two
+netlists, both made after the fault. `run.sh` now runs `vpchk.py` on the RTL synthesis's netlist before the first step:
+393,216 random states of the counter's logic against the RTL's next state, in five kinds (first word, a block's word,
+counting, idle, answered). #4615's netlist: 354,609 wrong; the fixed source's (`preserve` on both registers, the block's
+nets declared and assigned apart): 0. `tools/ds/prequeue.py --base` also fails on registers that are newly stuck.
+
+`vpchk.py X.vqm [MAP.RPT]` also checks `A9_RDP` bits 25 (VPA, the VRAM port's bus cycle) and 26 (VDW, the display's wait),
+and `nds_vslot` with them. It reads `A9_RDP` from the map report (`run.sh` passes it; without a report it goes by the
+registers it finds) and uses the model for the bits that are on. A register the model needs and the netlist lacks is a FAIL,
+and so is a kind of state with 200 cases or fewer. 393,216 random states, about 21 s. Results (2026-12-29, each source
+synthesized through `prequeue.py --keep`):
+
+| Netlist | Result |
+|---|---|
+| claude/ndsplay105 855659a84, both bits on, the check as it was | FAIL: 28,069 + 2,339 + 14,262 + 2,236 wrong, all false alarms |
+| the same, this check | PASS: 0 wrong in 17 kinds, 20 of 20 registers |
+| 206a5cd55, both bits off | PASS: 0 wrong |
+| 855659a84 with `ARM9M_VPA_MUT` | FAIL: 10,071 (first word) + 966 (answered) + 1,662 (store behind) wrong |
+| 855659a84 with `ARM9M_VDW_MUT` | FAIL: `vt[0]` and `vt[1]` are missing; no wrong state |
+
+Synthesis removes `vt` in the last one because the planted bug leaves it unused, so that row shows the check for missing
+registers, not the comparison of the display's wait. Not compared: `nds_vslot`'s own copies of the display registers (`c8`,
+`n3`, `md`), and anything after synthesis (`wholeeq.py` does that).

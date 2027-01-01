@@ -36,6 +36,9 @@ static Res fin(const Vtx& v, const Vp& p, bool wb, u32 zdl) {                 //
     s32 Z = v.c[2]; bool n = Z < 0; u64 az = n ? (u32)-Z : (u32)Z;
     u32 q = (u32)((az << 14) / W), z = ((q ^ (n ? 0x7FFFFF : 0)) + (n ? 0x4000 : 0x3FFF)) & 0x7FFFFF;
     r.z24 = (z >> 22) & 1 ? 0 : (z >> 15) & 0x7F ? 0xFFFFFF : (z & 0x7FFF) << 9;
+#ifdef VTXZ                                                                    // (the DS's: docs/results/mister-core-20261230)
+    s64 u = (s64)((az << 17) / W); r.z24 = (u32)((((n ? -u : u) + 0x20000) * 0x7FFF) >> 18) << 9;
+#endif
     return r;
 }
 struct Rec { bool vtx; u32 w[4]; };

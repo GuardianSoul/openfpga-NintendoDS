@@ -27,6 +27,9 @@ always @(posedge dut.ds.ss_mode) if (ss_st != 0) begin
     if (ss_st == 1 && $value$plusargs("sscopy_out=%s", sc_f)) begin foreach (scm_in[w]) scm_in[w] = sc_sram(w); $writememh(sc_f, scm_in); end
     if ($test$plusargs("sscopy_stop")) $finish;
 end
+// (a load gives the copies the state's values: the writes before it no longer count. ss_ct: a save asked during the load, tb +ss_cut)
+bit sc_cl = 0;
+always @(negedge dut.ds.ss_mode) if ((ss_st == 2 || ss_ct && !sc_cl) && dut.ds.u_ss.isl == (ss_st == 2)) begin sc_cl = 1; foreach (scv[i]) scv[i] = 0; end
 always @(negedge dut.ds.ss_mode) if (ss_st == 2 && $value$plusargs("sscopy_in=%s", sc_f)) begin
     automatic integer d = 0;
     $readmemh(sc_f, scm_in);

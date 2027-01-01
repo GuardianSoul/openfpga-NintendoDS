@@ -2,10 +2,11 @@
 """gen_wbb.py SEED [BLOCKS] > x.s: random ARM9 store runs for sim/ds/a9fab.sh (the real nds_fabric behind arm9_mem): STMs and
 runs of single stores one behind the other into uncached and cached main RAM, VRAM, palette, OAM and display registers, so the
 write buffer changes its target from word to word, then loads of what was written. r11 is the hash, the exit code."""
-import random, sys
+import os, random, sys
 R = random.Random(int(sys.argv[1])); N = int(sys.argv[2]) if len(sys.argv) > 2 else 120
 # pointer: (base, words). VRAM: bank A in LCDC space; palette and OAM drop byte stores, as VRAM does
 T = {6: (0x02430000, 1024), 7: (0x02040000, 4096), 8: (0x06800000, 1024), 9: (0x07000000, 256), 10: (0x05000000, 256), 12: (0x04000010, 14)}
+if os.environ.get("WBB_IRQ"): T[12] = (0x04000200, 6)         # EXMEMCNT, IME, IE, IF in place of the display's
 WT = (0x02020000, 1024)                                           # r7 in some blocks: the write-through area
 o = print
 o(".syntax unified\n.arm\n.include \"cp15.inc\"\n.global _start\n_start:\n msr cpsr_c, #0xD3\n CP15_REGIONS\n CP15_ENABLE")

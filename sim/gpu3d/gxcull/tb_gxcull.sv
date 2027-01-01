@@ -12,7 +12,12 @@ module tb_gxcull;
 `ifdef CUL1
     wire        w1 = we1 && wa1[10:7] == 4'b0100 && wa1[3:0] < 4'd4, w2 = we2 && wa2[10:7] == 4'b0100 && wa2[3:0] < 4'd4;
     wire [10:0] wa = w2 ? wa2 : wa1;
-    gpu3d_gxcull1 dut (.clk, .rst, .we(w1 || w2), .wa({wa[6:4], wa[1:0]}), .wd(w2 ? wd2 : wd1), .push, .pg, .pa, .land, .dead(owe != 0 || out && jend),
+`ifdef CUF
+    gpu3d_gxcull1 #(.FAST(1'b1)) dut (
+`else
+    gpu3d_gxcull1 dut (
+`endif
+        .clk, .rst, .we(w1 || w2), .wa({wa[6:4], wa[1:0]}), .wd(w2 ? wd2 : wd1), .push, .pg, .pa, .land, .dead(owe != 0 || out && jend),
         .take(v_in || vv && owe != 0), .vv, .rej, .fac);
     initial for (int j = 0; j < 16; j++) dut.u_jq.g_ml.mem[j] = 11'($urandom);          // (a group not queued yet: any, not x)
 `else

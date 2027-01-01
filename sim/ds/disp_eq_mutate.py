@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Deliberate bugs in the docs/archive/space-2d.md changes that the nds_disp lockstep
 (sim/ds/disp_eq.sh, against 669c40c9) must catch: each mutation in a copy of
-the RTL, the release configuration, one seed.
+the RTL, the release configuration, one seed, a reset in about 100,000 clocks.
   disp_eq_mutate.py VERILATOR BUILD_DIR [NAME_SUBSTRING]
 EQ_REF: the version to compare with (default 669c40c9)."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,12 +29,12 @@ MUTATIONS = [
      "else if (q != Q_LOAD) pr_ra = 6'd8;", "else if (q != Q_LOAD) pr_ra = 6'd4;"),
     # item 2
     ("pw_d: the deferred PD half written as 0", "rtl/ds/nds_disp.sv",
-     "pr_wd = {pw_d, pw_d};", "pr_wd = {16'd0, pw_d};"),
+     "pd_s = pw_v ? {pw_d, pw_d} :", "pd_s = pw_v ? {16'd0, pw_d} :"),
     # item 5: halfword reads from the caches
     ("cache: byte lanes swapped", "rtl/gpu2d/gpu2d_cache.sv",
-     "assign q = {48'd0, q1, q0};", "assign q = {48'd0, q0, q1};"),
-    ("cache: a held read takes the new halfword", "rtl/gpu2d/gpu2d_cache.sv",
-     "assign r_half = hold ? q_half : a_half;", "assign r_half = a_half;"),
+     "assign q_c = {48'd0, q1, q0};", "assign q_c = {48'd0, q0, q1};"),
+    ("cache: a held read takes the new address", "rtl/gpu2d/gpu2d_cache.sv",
+     "wire c_ast = hold;", "wire c_ast = 1'b0;"),
     ("BG: the VRAM-display pixel's halfword from the wrong x bits", "rtl/gpu2d/gpu2d_bg.sv",
      "t_ahalf = s3.x[1:0];", "t_ahalf = s3.x[2:1];"),
     ("OBJ: the texel halfword from the wrong address bits", "rtl/gpu2d/gpu2d_obj.sv",
@@ -44,7 +45,7 @@ MUTATIONS = [
     ("WH: state word 13's X bytes swapped", "rtl/ds/nds_disp.sv",
      "{pr_q[7:0], pr_q[15:8]}", "{pr_q[15:8], pr_q[7:0]}"),
     ("WH: u_rb's word 6 not cleared after reset", "rtl/ds/nds_disp.sv",
-     "wire rb_cl = WH && pr_cl > 6'd32;", "wire rb_cl = 1'b0;"),
+     "wire rb_cl = WH && cl_v && cl_a[5] && cl_w;", "wire rb_cl = 1'b0;"),
 ]
 
 
@@ -67,12 +68,13 @@ def main():
             continue
         open(os.path.join(d, path), "w").write(src.replace(old, new))
         env = dict(os.environ, EQ_CFGS="rel", EQ_SEEDS="1", EQ_CYCLES=os.environ.get("EQ_CYCLES", "3000000"),
-                   EQ_ARGS="--rst 300000")
+                   EQ_ARGS="--rst 100000")
         env.pop("NEWREF", None)
         r = subprocess.run(["sim/ds/disp_eq.sh", verilator, os.path.join(d, "obj"), os.environ.get("EQ_REF", "669c40c9"), d],
                            capture_output=True, text=True, env=env)
-        print(f"{'caught   ' if r.returncode else 'SURVIVED '} {name}: {r.stdout.strip()[:160]}", flush=True)
-        survived += r.returncode == 0
+        ok = r.returncode != 0 and re.search(r"cycle \d+: \w+ old", r.stdout)        # (a build that fails is no catch)
+        print(f"{'caught   ' if ok else 'SURVIVED ' if r.returncode == 0 else 'NO RUN   '} {name}: {r.stdout.strip()[:160]}", flush=True)
+        survived += not ok
         shutil.rmtree(d, ignore_errors=True)
     shutil.rmtree(build, ignore_errors=True)
     sys.exit(1 if survived else 0)

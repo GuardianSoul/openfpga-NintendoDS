@@ -1,0 +1,6 @@
+#!/bin/bash
+# Verilator with its C++ compiled by clang. GCC 16 spends minutes to over an hour on the largest function of the whole core
+# (Vtb_ds_pocket___024root__12.cpp: 6.5 minutes for card 110, over 63 for claude/room-112), clang 23 needs 7 seconds.
+#   SIM_TOOLS=$PWD/tools/clang python3 sim/pocket_ds/scenes.py ...
+exec "${VERILATOR_BIN_DIR:-build/tools/oss-cad-suite/bin}/verilator" --compiler clang \
+  -MAKEFLAGS "CXX=clang++ LINK=clang++ CFG_CXXFLAGS_COROUTINES= CFG_CXXFLAGS_STD=-std=gnu++20 CFG_CXXFLAGS_PCH_I=-include-pch CFG_GCH_IF_CLANG=.gch CFG_CXXFLAGS_NO_UNUSED=-Wno-everything" "$@"

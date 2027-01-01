@@ -7,7 +7,8 @@
 //
 // LN: the scroll is taken once per line, as engine A's BG job starts (nds_disp l3d_go), as every other register of the
 // line is: an HBlank handler's write counts from the next line (R166). 0: as written, so it moves the line being drawn
-module nds_l3d_xscroll #(parameter bit LN = 0) (
+// LQ: the scroll goes out to nds_disp (xo), which takes it with each line's other registers, and the line being drawn brings its own back (xi)
+module nds_l3d_xscroll #(parameter bit LN = 0, parameter bit LQ = 0) (
     input  logic        clk,
     input  logic        rst,
     input  logic        rend_en,        // POWCNT1 bit 2
@@ -19,6 +20,8 @@ module nds_l3d_xscroll #(parameter bit LN = 0) (
     input  logic [3:0]  io_be,
     input  logic [23:2] io_addr,
     input  logic [31:0] io_wdata,
+    output logic [8:0]  xo,             // LQ
+    input  logic [8:0]  xi,
     // the 2D engine's side
     input  logic [7:0]  raddr,
     output logic [31:0] rdata,
@@ -35,8 +38,12 @@ module nds_l3d_xscroll #(parameter bit LN = 0) (
             if (io_be[1]) xpos[8] <= io_wdata[8];
         end
 
+    assign xo = LQ ? xpos : 9'd0;
+
     logic [8:0] xl;                     // LN: this line's
-    generate if (LN) begin : g_ln
+    generate if (LQ) begin : g_lq
+        assign xl = xi;
+    end else if (LN) begin : g_ln
         always_ff @(posedge clk)
             if (rst) xl <= 9'd0;
 `ifdef L3X_MUT

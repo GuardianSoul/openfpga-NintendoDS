@@ -66,7 +66,9 @@ def made(name, new, out, old='z0.pkl', base='xr', show=12, **env):
     L = listed(out + '.txt'); X, Y, Z = NL(at(new)), NL(at(out + '.pkl')), NL(at(base + '.pkl')); d = apart(X, Y, L); was = apart(X, Z, [e for e in L if e[0] in Z.cells])
     told(name, rc2 == 0 and rc3 == 0 and 'RESULT PASS' in q[-1] and not d, o[-1] + '\n' + ' ' * 18 + q[-1] + '\n' + ' ' * 18 + 'simulated, 4,096 random values: %d of the %d listed inputs differ from the new RTL (in the base %d did)' % (len(d), len(L), len(was))); return rc3 == 0
 FH = '|nds_fetch_hold:u_fhold|'
-N = NL(at('z0.pkl')); t = lambda k: next(b for b in (c['ports']['q'][0] for c in N.cells.values() if c['type'] == 'dffeas') if b.endswith(FH + 't[%d]' % k))
+# (core_top_ds T19: the counter is tc, t's bits from 19 up)
+N = NL(at('z0.pkl')); Q = [c['ports']['q'][0] for c in N.cells.values() if c['type'] == 'dffeas']; T19 = any(b.endswith(FH + 'tc[0]') for b in Q)
+t = lambda k: next(b for b in (c['ports']['q'][0] for c in N.cells.values() if c['type'] == 'dffeas') if b.endswith(FH + ('tc[%d]' % (k - 19 if k >= 19 else k // 2) if T19 else 't[%d]' % k)))
 arith = lambda c: any(p in c['ports'] for p in ('sumout', 'cout', 'cin'))
 only = os.environ.get('GRAFT_CASES', 'bit,chain,names,tight,alive,dead,many,open,short,bugs').split(',')
 # bit

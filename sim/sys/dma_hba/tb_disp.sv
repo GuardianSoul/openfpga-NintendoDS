@@ -10,7 +10,7 @@ module tb_disp_dma;
   logic req = 0; logic [12:2] ad = 0; logic [31:0] wd = 0; wire vr_req, hbl, hbw; blk_t blk; logic vr_rv = 0; wire [8:0] vc;
   int n = 0, lat = 8; logic [2:0] b = 0; wire ack = vr_req && n == 0 && b == 0;
   always @(posedge clk) begin vr_rv <= 0; if (rst) begin n <= 0; b <= 0; end else if (ack) begin n <= lat; b <= 4; end else if (n != 0) n <= n - 1; else if (b != 0) begin vr_rv <= 1; b <= b - 1; end end
-  nds_disp #(.HBD(1), .TEX_IDXW(7), .OTEX_IDXW(8)) d (.clk, .rst, .vram_wr(1'b0), .w_v(1'b0), .w_arm7(1'b0), .w_vbl(1'b0), .w_chg(1'b0), .w_view(3'd0), .vw_v(1'b0), .vw_blk(18'd0),
+  nds_disp #(.HBD(1), .TEX_IDXW(7), .OTEX_IDXW(8)) d (.clk, .rst, .vram_wr(1'b0), .w_v(1'b0), .w_vis(6'd0), .w_arm7(1'b0), .w_vbl(1'b0), .w_chg(1'b0), .w_view(3'd0), .vw_v(1'b0), .vw_blk(18'd0),
     .l3d_go(), .l3d_line(), .l3d_raddr(), .l3d_rdata(32'd0), .io_req(req), .io_cpu(1'b0), .io_we(1'b1), .io_be(4'hF), .io_addr(ad), .io_wdata(wd), .io_rdata(),
     .powcnt1(16'h0203), .lcdc_ab(4'd0), .vcount(vc), .line_start(), .irq_vblank(), .irq_hblank(), .irq_vcount(), .dma_vblank(), .dma_hblank(hbl), .dma_hb_wait(hbw), .dma_dstart(), .dma_dstop(), .dma_mmstop(), .frame_start(),
     .vr_req, .vr_blk(blk), .vr_word(), .vr_ack(ack), .vr_rvalid(vr_rv), .vr_rdata(64'h0011_0022_0033_0044 + {4{16'(blk)}}),

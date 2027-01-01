@@ -56,6 +56,9 @@ module tb; logic clk = 0; always #5 clk = !clk;
     end
 endmodule
 '''
+# nds_top's names outside the block, for a source that has them: the I/O words' OR bus (RDZ), the boot loader's count (LDS)
+OUT = (('RDZ', '    localparam bit RDZ = 0; wire wf_on = 1; logic [1:0] wf_vr;\n'),
+       ('LDS', '    localparam bit LDS = 0; wire ld_st = 0, ld_z = 0; logic [12:1] wl_pa;\n'))
 def accesses():
     L = []
     for l in open(ROOT / 'sim/ds/wifi_hg.txt'):
@@ -81,7 +84,7 @@ def parse(t):
     return f"{t[0]} {t[1]} {b} {t[3] if len(t) > 3 else '0'}"
 def run(src, d):
     m = re.search(r"begin : g_wifi_store\n(.*?)\n    end else begin : g_wifi_none", src, re.S)
-    d.mkdir(); (d / 'tb.sv').write_text(TB.replace('@@', m.group(1))); (d / 'acc.txt').write_text('\n'.join(ACC) + '\n')
+    d.mkdir(); (d / 'tb.sv').write_text(TB.replace('@@', ''.join(d for k, d in OUT if k in m.group(1)) + m.group(1))); (d / 'acc.txt').write_text('\n'.join(ACC) + '\n')
     r = subprocess.run([V, '--binary', '--timing', '-j', '2', '-Wno-fatal', '-Wno-lint', '--top-module', 'tb', 'tb.sv'], cwd=d, capture_output=True, text=True)
     if r.returncode: return 'BUILD FAILED\n' + r.stderr[-1500:]
     return subprocess.run(['obj_dir/Vtb'], cwd=d, capture_output=True, text=True, timeout=300).stdout

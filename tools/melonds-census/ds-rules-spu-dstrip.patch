@@ -1,0 +1,192 @@
+# Apply after ds-rules-spu-hold.patch: the DS's answers of 2026-12-30 (dstrip). DS_RULE_SPU_SHORT: a PCM8 or PCM16 loop of 1 to 3 words
+# plays (R423). DS_RULE_SPU_LAST: a one-shot's busy bit goes off when its last sample begins, and that sample plays for its time (R424).
+# DS_RULE_SPU_HOLD 2: the hold bit keeps the level of any stop, after the volume; without the bit it is gone for good (R416).
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -359,9 +359,17 @@
+ {
+ }
+ 
++#if !defined(MELONDS_STOCK) && (defined(DS_RULE_SPU_SHORT) || defined(DS_RULE_SPU_LAST) || DS_RULE_SPU_HOLD + 0 == 2)
++#define DS_RULE_SPU_DSTRIP 1
++static bool LastPlays[16];     // R424: a one-shot's last sample plays, busy is off
++static s32 HeldLevel[16];      // R416: the level after the volume, of the last step the channel played in
++#endif
+ void SPUChannel::Reset()
+ {
+     KeyOn = false;
++#ifdef DS_RULE_SPU_DSTRIP
++    LastPlays[Num] = false; HeldLevel[Num] = 0;
++#endif
+ 
+     SetCnt(0);
+     SrcAddr = 0;
+@@ -468,6 +476,9 @@
+ void SPUChannel::Start()
+ {
+     Timer = TimerReload;
++#ifdef DS_RULE_SPU_DSTRIP
++    LastPlays[Num] = false;
++#endif
+ 
+     if (((Cnt >> 29) & 0x3) == 3)
+         Pos = -1;
+@@ -493,10 +504,26 @@
+     }
+ }
+ 
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++#define SPU_HOLDS (Cnt & (1<<15))
++#else
++#define SPU_HOLDS 0
++#endif
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_LAST)
++#define SPU_BUSY ((Cnt & (1<<31)) || LastPlays[Num])
++// after Pos++: a one-shot's last sample begins with it (n samples in all), or was playing and is over
++#define SPU_LAST(n) \
++    if (LastPlays[Num]) { LastPlays[Num] = false; if (!SPU_HOLDS) CurSample = 0; return; } \
++    if ((Cnt >> 27 & 3) == 2 && (s64)Pos == (s64)(n) - 1) { LastPlays[Num] = true; Cnt &= ~(1<<31); }
++#else
++#define SPU_BUSY (Cnt & (1<<31))
++#define SPU_LAST(n)
++#endif
+ void SPUChannel::NextSample_PCM8()
+ {
+     Pos++;
+     if (Pos < 0) return;
++    SPU_LAST(LoopPos + Length)
+     if (Pos >= (LoopPos + Length))
+     {
+         u32 repeat = (Cnt >> 27) & 0x3;
+@@ -523,6 +550,7 @@
+ {
+     Pos++;
+     if (Pos < 0) return;
++    SPU_LAST((LoopPos + Length) >> 1)
+     if ((Pos<<1) >= (LoopPos + Length))
+     {
+         u32 repeat = (Cnt >> 27) & 0x3;
+@@ -565,6 +593,7 @@
+         return;
+     }
+ 
++    SPU_LAST((LoopPos + Length) << 1)
+     if ((Pos>>1) >= (LoopPos + Length))
+     {
+         u32 repeat = (Cnt >> 27) & 0x3;
+@@ -646,21 +675,37 @@
+ #if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
+ static u32 HoldUnit[16];       // nibbles a sample of the format each channel last ran in (what Pos counts)
+ #endif
++#if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_SHORT)
++// R423: a PCM loop of 1 to 3 words plays
++#define SPU_SHORT ((Length+LoopPos) < 16 && !(type < 2 && (Cnt & (1<<27)) && Length != 0))
++#else
++#define SPU_SHORT ((Length+LoopPos) < 16)
++#endif
+ template<u32 type>
+ s32 SPUChannel::Run(u32 cycles)
+ {
+ #if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
+-    if ((Cnt & (1<<15)) && (!(Cnt & (1<<31)) || ((type < 3) && ((Length+LoopPos) < 16)))
+-        && (DS_RULE_SPU_HOLD == 2 || (type < 3 && (Cnt >> 27 & 3) == 2 && Pos >= 0 && (u64)Pos * HoldUnit[Num] >= 2 * (LoopPos + Length))))
++#if DS_RULE_SPU_HOLD == 2
++    if (!SPU_BUSY || ((type < 3) && (Cnt & (1<<31)) && SPU_SHORT))
++    {
++        // busy but too short to play (not asked on the DS): silent, or with the bit the sample left there by the present volume
++        if (Cnt & (1<<31)) { HeldLevel[Num] = ((s32)CurSample << VolumeShift) * (s32)Volume; return (Cnt & (1<<15)) ? HeldLevel[Num] : 0; }
++        if (!(Cnt & (1<<15))) { CurSample = 0; HeldLevel[Num] = 0; }        // without the bit the level is gone for good
++        return HeldLevel[Num];
++    }
++#endif
++    if ((Cnt & (1<<15)) && (!SPU_BUSY || ((type < 3) && (Cnt & (1<<31)) && SPU_SHORT))
++        && ( (type < 3 && (Cnt >> 27 & 3) == 2 && Pos >= 0 && (u64)Pos * HoldUnit[Num] >= 2 * (LoopPos + Length))))
+         return ((s32)CurSample << VolumeShift) * (s32)Volume;
+ #endif
+-    if (!(Cnt & (1<<31))) return 0;
++    if (!SPU_BUSY) return 0;
++
++    if ((type < 3) && (Cnt & (1<<31)) && SPU_SHORT) return 0;
+ #if !defined(MELONDS_STOCK) && defined(DS_RULE_SPU_HOLD)
++    // (only where the channel plays: a one-shot too short to play keeps the position, and so its unit, of the sound before it)
+     HoldUnit[Num] = type == 0 ? 2 : type == 1 ? 4 : 1;
+ #endif
+ 
+-    if ((type < 3) && ((Length+LoopPos) < 16)) return 0;
+-
+     if (KeyOn)
+     {
+         Start();
+@@ -694,7 +739,7 @@
+         case 4: NextSample_Noise(); break;
+         }
+ 
+-        if (!(Cnt & (1<<31))) break;
++        if (!SPU_BUSY) break;
+     }
+ 
+     s32 val = (s32)CurSample;
+@@ -743,6 +788,9 @@
+ 
+     val <<= VolumeShift;
+     val *= Volume;
++#ifdef DS_RULE_SPU_DSTRIP
++    HeldLevel[Num] = val;
++#endif
+     return val;
+ }
+ 
+@@ -883,6 +931,14 @@
+ 
+     if (Cnt & (1<<15))
+     {
++#if defined(DS_RULE_SPU_DSTRIP)
++        for (int i = 0; i < 8; i++) if ((Channels[i].Cnt >> 29 & 3) == 3)       // PSG there is no sound: silent while busy, nothing held after
++        {
++            SPUChannel& c = Channels[i];
++            if (c.Cnt & (1<<31)) HeldLevel[i] = ((s32)c.CurSample << c.VolumeShift) * (s32)c.Volume;
++            else { c.CurSample = 0; HeldLevel[i] = 0; }
++        }
++#endif
+         s32 ch0 = Channels[0].DoRun(spucycles);
+         s32 ch1 = Channels[1].DoRun(spucycles);
+         s32 ch2 = Channels[2].DoRun(spucycles);
+@@ -1357,7 +1413,11 @@
+         case 0x0: chan->SetCnt((chan->Cnt & 0xFFFFFF00) | val); return;
+         case 0x1: chan->SetCnt((chan->Cnt & 0xFFFF00FF) | (val << 8)); return;
+         case 0x2: chan->SetCnt((chan->Cnt & 0xFF00FFFF) | (val << 16)); return;
+-        case 0x3: chan->SetCnt((chan->Cnt & 0x00FFFFFF) | (val << 24)); return;
++        case 0x3:
++#ifdef DS_RULE_SPU_DSTRIP
++            if (!(val >> 7 & 1)) LastPlays[chan->Num] = false;      // a stop by hand ends the last sample
++#endif
++            chan->SetCnt((chan->Cnt & 0x00FFFFFF) | (val << 24)); return;
+         }
+     }
+     else
+@@ -1396,7 +1456,11 @@
+         switch (addr & 0xF)
+         {
+         case 0x0: chan->SetCnt((chan->Cnt & 0xFFFF0000) | val); return;
+-        case 0x2: chan->SetCnt((chan->Cnt & 0x0000FFFF) | (val << 16)); return;
++        case 0x2:
++#ifdef DS_RULE_SPU_DSTRIP
++            if (!(val >> 15 & 1)) LastPlays[chan->Num] = false;      // a stop by hand ends the last sample
++#endif
++            chan->SetCnt((chan->Cnt & 0x0000FFFF) | (val << 16)); return;
+         case 0x8:
+             chan->SetTimerReload(val);
+             if      ((addr & 0xF0) == 0x10) Capture[0].SetTimerReload(val);
+@@ -1444,7 +1508,11 @@
+ 
+         switch (addr & 0xF)
+         {
+-        case 0x0: chan->SetCnt(val); return;
++        case 0x0:
++#ifdef DS_RULE_SPU_DSTRIP
++            if (!(val >> 31 & 1)) LastPlays[chan->Num] = false;      // a stop by hand ends the last sample
++#endif
++            chan->SetCnt(val); return;
+         case 0x4: chan->SetSrcAddr(val); return;
+         case 0x8:
+             chan->SetLoopPos(val >> 16);

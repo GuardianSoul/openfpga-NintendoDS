@@ -733,6 +733,8 @@ class Prog:
             idx.append({v: i for i, v in enumerate(u)})
             I.append(max(1, (len(u) - 1).bit_length()))
             T.append((len(tk) - 1).bit_length())
+        if os.environ.get("GX_DICT"):
+            print("dictionaries:", [len(u) for u in tabs], "values, index bits", I, "at jump targets", [len({key(g, Ws[t]) for t in tg}) for g in range(G)])
         off = [sum(I[:g]) for g in range(G)]
         toff = [sum(T[:g]) for g in range(G)]
         DW, TW = sum(I), sum(T)

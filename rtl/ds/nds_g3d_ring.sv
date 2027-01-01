@@ -83,12 +83,15 @@ module nds_g3d_ring #(
     input  logic         clk,
     input  logic         rst,
     input  logic         frame_go,      // a frame starts: the last one's lines are dropped
+    input  logic         l230,          // the frame has 230 lines and not 192 (Fill Screen), a clock after frame_go
+    input  logic         again,         // none starts at line 215: the lines are shown again, the needed line is line 0
     input  logic         l3d_go,        // the 2D engine starts composing l3d_line
     input  logic [7:0]   l3d_line,
     input  logic [7:0]   l3d_raddr,     // the pixel it reads (registered RAM: data next clock)
     output logic [22:0]  l3d_rdata,
     output logic [8:0]   y_lim,         // the last line the store may stream now
     output logic         l3d_have,      // the read buffer holds line l3d_line (nds_gpu3d: else the line shows the rear plane)
+    output wire          l3d_next,      // ... and the line needed after it, whole (a frame's first before its first composition; Fast Forward)
     output logic [3:0]   st_busy,       // staging slot holds a line not yet written out
     // LLR: the raster's front line, its final pass, and the slot read
     input  logic [8:0]   r_go,          // lines 0 .. r_go-1 started this frame
@@ -117,18 +120,24 @@ module nds_g3d_ring #(
     input  logic         rg_rack,
     input  logic         rg_rvalid,
     input  logic [31:0]  rg_rdata,
+    input  logic [8:0]   lv_fin,        // lines of this frame finished (nds_gpu3d: set with a line's last pixel, 0 at a frame start)
     input  logic [8:0]   rg_wfill,      // FENCE: that FIFO's words written and not popped, and words popped, mod 512 (both
     input  logic [8:0]   rg_wpcnt,      //   from one view of the pops, so their sum is the words written); a 256-word FIFO
     input  logic         rg_wdrained    // every word written so far has reached SDRAM (lags; drops after a write)
 );
     // ---- the display side: d is the line being composed (as nds_gpu3d's dline)
     // (l3d_line follows l3d_go by a clock: nds_disp registers it then)
+`ifdef RING_F230_MUT
+    wire  [7:0]  y_num = 8'd192;                                             // (mutant: the last 38 are not fetched)
+`else
+    wire  [7:0]  y_num = l230 ? 8'd230 : 8'd192;                             // the frame's lines
+`endif
     logic [7:0]  dline;
     logic        d_on;              // a line of this frame has been composed
     logic        go_q;
     always_ff @(posedge clk) begin
         go_q <= !rst && l3d_go;
-        if (rst || frame_go) begin dline <= 8'd0; d_on <= 1'b0; end
+        if (rst || frame_go || again) begin dline <= 8'd0; d_on <= 1'b0; end
         else if (go_q) begin dline <= l3d_line; d_on <= 1'b1; end
     end
 
@@ -144,12 +153,13 @@ module nds_g3d_ring #(
     // three lines past the last one written (with 2 lines and one, the raster
     // waited on the writes: KH plaza 284-318K clocks a frame)
     logic [3:0]  st_full;           // staging slot holds a finished line
-    // staging slot s holds line {st_t[s], s}: only y[7:2] is kept (the slot is y[1:0])
-    logic [5:0]  st_t [4];
+    // staging slot s holds the last finished line y with y[1:0] = s. Lines finish in order, so which line that is follows from lv_fin, and the
+    // line a write takes out is wdone's: no line number is kept a slot (st_t below is the check of that)
+    logic [5:0]  w_y;               // the line of the write in progress, [7:2]: a frame start's dropped block still ends at its own address
     logic [3:0]  st_pres;           // ... still holds it (finished, not yet overwritten), written out or not
     wire  [8:0]  lead_lim = {1'b0, dline} + 9'(LEAD);
-    // LEAD >= 192 (a whole frame ahead): lead_lim is 192 or more, past every line the store asks y_lim about (0-191,
-    // {0, fy} <= y_lim), so the limit is the written lines' alone: the same answer for every line, no compare
+    // LEAD >= 192, a whole frame ahead: the limit is the written lines' alone, no compare. A frame's lines, 192 or Fill Screen's 230, all fit in
+    // the ring's 256, so none is written over another of its frame
 `ifdef RING_YLIM_MUT
     assign y_lim = wdone + 9'(2 + YLAG);                                         // (mutant: one line short)
 `else
@@ -200,7 +210,7 @@ module nds_g3d_ring #(
     generate if (NDQ) begin : g_ndq
         logic [7:0] need_r = 8'd0;      // (dline and d_on change only here too)
         always_ff @(posedge clk)
-            if (rst || frame_go) need_r <= 8'd0;
+            if (rst || frame_go || again) need_r <= 8'd0;
 `ifdef RING_NDQ_MUT
             else if (go_q) need_r <= l3d_line + {7'd0, d_on};       // (mutant: the frame's first composition not counted)
 `else
@@ -293,23 +303,30 @@ module nds_g3d_ring #(
     always_ff @(posedge clk) if (go_q) d3 <= l3_s;   // (unused before the frame's first composition: need_s 0)
     wire  [1:0]  need_s = RING3 ? (d_on ? inc3(d3) : 2'd0) : rs(need);
     wire         rb_full_need = rb_v[need_s] && rb_y[need_s] == need && !rb_p[need_s];
+    assign       l3d_next = rb_full_need;
     // NX2: the line read or copied next: the needed one, or once it is in and
     // the composed line swept, dline+2 (same slot as dline)
     logic        sw_done;           // the composed line's 256 reads are done
     always_ff @(posedge clk)
-        if (rst || frame_go || go_q) sw_done <= 1'b0;
+        if (rst || frame_go || again || go_q) sw_done <= 1'b0;
         else if (d_on && l3d_raddr == 8'd255) sw_done <= 1'b1;
     wire  [7:0]  need2 = dline + 8'd2;
-    wire         nx2_on = NX2 && d_on && sw_done && rb_full_need && dline < 8'd190;
+    wire         nx2_on = NX2 && d_on && sw_done && rb_full_need && dline < (l230 ? 8'd228 : 8'd190);
     // RING3: the line after the needed one once that is in (its slot is the
     // composed line's predecessor's)
     wire         r3_on = RING3 && rb_full_need;   // (need 191: tgt 192 is not read)
     wire  [7:0]  tgt = r3_on ? need + 8'd1 : nx2_on ? need2 : need;
     wire  [1:0]  tgt_s = RING3 ? (r3_on ? inc3(need_s) : need_s) : rs(tgt);
     wire         rb_full_tgt = rb_v[tgt_s] && rb_y[tgt_s] == tgt && !rb_p[tgt_s];
-    wire         rd_ok = tgt < 8'd192 && {1'b0, tgt} < wsafe && !rb_full_tgt &&
+    wire         rd_ok = tgt < y_num && {1'b0, tgt} < wsafe && !rb_full_tgt &&
                          !(dir && px_y == tgt);
-    wire         cp_ok = tgt < 8'd192 && st_pres[tgt[1:0]] && st_t[tgt[1:0]] == tgt[7:2] &&
+    // tgt is among the last four finished lines: 0 <= lv_fin - 1 - tgt <= 3 (lv_fin 0 to 230, tgt below 230: no wrap reaches 0 to 3)
+`ifdef G3D_STT_MUT
+    wire  [7:0]  st_age = lv_fin[7:0] - tgt;            // (mutant: one line short)
+`else
+    wire  [7:0]  st_age = lv_fin[7:0] + ~tgt;
+`endif
+    wire         cp_ok = tgt < y_num && st_pres[tgt[1:0]] && st_age[7:2] == 6'd0 &&
                          !rb_full_tgt && !(dir && px_y == tgt);
     // LLR: the needed line not available otherwise, started by the raster and
     // still the newest line in its slot (one of the last four started), not
@@ -329,7 +346,7 @@ module nds_g3d_ring #(
         if (rst || frame_go) fp_d <= 9'd0;
         else if (fp_act_q && !fp_act) fp_d <= {1'b0, fp_line} + 9'd1;
     end
-    wire         lc_ok = LLR && need < 8'd192 && !(rb_v[need_s] && rb_y[need_s] == need) && !cp_ok && !rd_ok &&
+    wire         lc_ok = LLR && need < y_num && !(rb_v[need_s] && rb_y[need_s] == need) && !cp_ok && !rd_ok &&
                          !(rd_on && rd_y == need) && !(dir && px_y == need) && {1'b0, need} < r_go && {1'b0, need} + (TR3 ? 9'd3 : 9'd4) >= r_go &&
                          {1'b0, need} >= fp_d && (!fp_act || {1'b0, fp_line} + 9'd1 < {1'b0, need}) && !fp_wait;
 
@@ -361,7 +378,7 @@ module nds_g3d_ring #(
     wire         r_pend = RING3 ? ((rd_on && !drop && rd_y == need) || ((cp_ok || rd_ok) && !r3_on))
                                 : ((rd_on && !drop) || cp_ok || rd_ok);
     assign rg_wreq  = est == E_WDAT;
-    assign rg_waddr = BASEW + {8'd0, st_t[w_slot], w_slot, blk, w};
+    assign rg_waddr = BASEW + {8'd0, w_y, w_slot, blk, w};
     assign rg_wdata = {9'd0, st_q};
     assign rg_rreq  = est == E_RREQ || (RA && ah_q);
     logic [11:0] rh_n;              // RH_AT: clocks since the last line's composition began
@@ -417,9 +434,14 @@ module nds_g3d_ring #(
             if (px_valid && px_x == 8'd0) dir <= dir_now;
             if (px_valid && px_x == 8'd0) st_pres[px_y[1:0]] <= 1'b0;   // the slot's new line begins
             if (px_valid && px_x == 8'hFF) begin
-                st_full[px_y[1:0]] <= 1'b1; st_t[px_y[1:0]] <= px_y[7:2]; st_pres[px_y[1:0]] <= 1'b1;
+                st_full[px_y[1:0]] <= 1'b1; st_pres[px_y[1:0]] <= 1'b1;
                 if (dir_now) begin rb_v[rs(px_y)] <= 1'b1; rb_y[rs(px_y)] <= px_y; rb_p[rs(px_y)] <= 1'b0; end
             end
+`ifdef G3D_WY_MUT
+            w_y <= wdone[7:2];                               // (mutant: not held, a dropped block goes to line 0 to 3)
+`else
+            if (est == E_IDLE) w_y <= wdone[7:2];
+`endif
             case (est)
                 // writes first (a full staging stops the raster; the read has
                 // the rest of the line), and a read gives way after each block
@@ -460,7 +482,7 @@ module nds_g3d_ring #(
                         blk <= sr_a1[7:3];
                         if (drop) begin drop <= 1'b0; est <= E_IDLE; end
                         else if (blk == 5'd31) begin
-                            st_full[w_slot] <= 1'b0; wdone <= {1'b0, st_t[w_slot], w_slot} + 9'd1; est <= E_IDLE;
+                            st_full[w_slot] <= 1'b0; wdone <= wdone + 9'd1; est <= E_IDLE;
                         end else if (WYLD && RPRI && r_pend) begin est <= E_IDLE; w_mid <= 1'b1; end
                     end
                 end
@@ -531,6 +553,16 @@ module nds_g3d_ring #(
             end
         end
     end
+    // synthesis translate_off
+    logic [5:0]  st_t [4];          // the line of each staging slot, [7:2]
+    always_ff @(posedge clk) if (px_valid && px_x == 8'hFF) st_t[px_y[1:0]] <= px_y[7:2];
+    always_ff @(posedge clk) if (!rst) begin
+        if (tgt < 8'd192 && st_pres[tgt[1:0]] && (st_t[tgt[1:0]] == tgt[7:2]) != (st_age[7:2] == 6'd0))
+            $error("nds_g3d_ring: line %0d, its slot holds %0d, %0d lines finished", tgt, {st_t[tgt[1:0]], tgt[1:0]}, lv_fin);
+        if (est == E_WDAT && !drop && (w_y != st_t[w_slot] || wdone != {1'b0, st_t[w_slot], w_slot}))
+            $error("nds_g3d_ring: the write's line %0d, wdone %0d, its slot holds %0d", {w_y, w_slot}, wdone, {st_t[w_slot], w_slot});
+    end
+    // synthesis translate_on
 `ifdef G3D_RING_WHY
     // S2c step 0 (simulation only, no design signal driven): why a line is not in
     // the read buffer at its composition. Per line of the current frame:
@@ -576,7 +608,7 @@ module nds_g3d_ring #(
                 wy_cw[i] = 0; wy_crq[i] = 0; wy_crd[i] = 0; wy_ccp[i] = 0; wy_coth[i] = 0; wy_cidle[i] = 0; wy_lost[i] = 0; wy_blk[i] = 0; end
         end else begin
             if (px_valid && px_x == 8'hFF) wy_fin[px_y] = wy_cyc;
-            while (wy_sdp < 192 && 9'(wy_sdp) < wsafe) begin wy_sd[wy_sdp] = wy_cyc; wy_sdp++; end
+            while (wy_sdp < (l230 ? 230 : 192) && 9'(wy_sdp) < wsafe) begin wy_sd[wy_sdp] = wy_cyc; wy_sdp++; end
             if (wy_need[need] < 0) wy_need[need] = wy_cyc;
             if (go_q) wy_go[l3d_line] = wy_cyc;
             for (int s = 0; s < 3; s++) if (rb_v[s] && !rb_p[s]) begin
@@ -622,10 +654,12 @@ module nds_g3d_ring #(
     end
 `endif
 `ifndef SYNTHESIS
+    // synthesis translate_off
 `ifndef G3D_ABL_RING   // (S2b ideal ring: this ring is cut off, its staging never drains)
     always_ff @(posedge clk) if (!rst && px_valid && px_x == 8'd0 && st_full[px_y[1:0]])
         $error("nds_g3d_ring: staging slot %0d still holds line %0d (line %0d)", px_y[1:0], {st_t[px_y[1:0]], px_y[1:0]}, px_y);
 `endif
+    // synthesis translate_on
 `endif
 `ifndef ALTERA_RESERVED_QIS
     // simulation: every word the write side hands the SDRAM is the staged pixel at its {slot, x}

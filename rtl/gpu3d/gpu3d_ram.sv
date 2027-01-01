@@ -500,6 +500,59 @@ module gpu3d_ram_be40 #(
     assign rdata = col ? ~m[ra_q] : m[ra_q];
 `endif
 endmodule
+// The same, 20 bits wide with two byte enables (gpu3d_raster's u_stencil with the translucent IDs)
+module gpu3d_ram_be20 #(
+    parameter int AW = 9
+) (
+    input  logic          clk,
+    input  logic [1:0]    be,             // bytes [9:0], [19:10]
+    input  logic [AW-1:0] waddr,
+    input  logic [19:0]   wdata,
+    input  logic [AW-1:0] raddr,          // registered in the block: rdata is its word from the next clock
+    output logic [19:0]   rdata
+);
+`ifdef ALTERA_RESERVED_QIS
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (20),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (20),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .width_byteena_a                    (2),
+        .byte_size                          (10),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .rdcontrol_reg_b                    ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .read_during_write_mode_mixed_ports ("DONT_CARE"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0    (clk),
+        .wren_a    (|be),
+        .address_a (waddr),
+        .data_a    (wdata),
+        .byteena_a (be),
+        .address_b (raddr),
+        .q_b       (rdata)
+    );
+`else
+    logic [19:0]   m [0:(1<<AW)-1];
+    logic [AW-1:0] ra_q;
+    logic          col;
+    always_ff @(posedge clk) begin
+        for (int k = 0; k < 2; k++) if (be[k]) m[waddr][10*k +: 10] <= wdata[10*k +: 10];
+        ra_q <= raddr;
+        col  <= be != 2'd0 && waddr == raddr;
+    end
+    assign rdata = col ? ~m[ra_q] : m[ra_q];
+`endif
+endmodule
 // Four W-bit tables (W <= 10) written at one address by separate enables and
 // read together at one address, in one M10K: quarters of a 40-bit word with
 // byte enables (10-bit bytes; nds_lcache_n's four ways). Registered read; a
@@ -1259,8 +1312,8 @@ module gpu3d_lchain (
     input  logic [31:0]      w,
     input  logic [3:0]       ew,
     input  logic             en, ac,
-    output logic [43:0]      m,
-    output logic [16:0]      x
+    output logic [45:0]      m,       // (bits 44, 45, and x's 17, 18: right where w is a number of 17 bits, gpu3d_gxeng F230R)
+    output logic [18:0]      x
 );
 `ifdef ALTERA_RESERVED_QIS
     wire [17:0] wh = {{13{w[31]}}, w[31:27]};
@@ -1301,20 +1354,20 @@ module gpu3d_lchain (
                    .accumulate(k == 3 && ac), .negate(1'b0), .loadconst(1'b0), .chainout(cx[k]), .resulta(qx[k]));
         end
     end endgenerate
-    assign m = qm[3][43:0];
-    assign x = qx[3][16:0];
+    assign m = qm[3][45:0];
+    assign x = qx[3][18:0];
 `else
     logic [31:0] v_r [4], w_r [4];
-    logic [43:0] sm [4];
-    logic [16:0] sx [4];
+    logic [45:0] sm [4];
+    logic [18:0] sx [4];
     always_ff @(posedge clk)
         for (int k = 0; k < 4; k++) begin
             v_r[k] <= v[k];
             if (ew[k]) w_r[k] <= w;
             if (k != 3 || en) begin
-                sm[k] <= {17'd0, v_r[k][26:0]} * {17'd0, w_r[k][26:0]} + (k == 0 ? 44'd0 : sm[(k + 3) % 4]) + (k == 3 && ac ? sm[3] : 44'd0);
-                sx[k] <= {{12{v_r[k][31]}}, v_r[k][31:27]} * w_r[k][16:0] + v_r[k][16:0] * {{12{w_r[k][31]}}, w_r[k][31:27]}
-                         + (k == 0 ? 17'd0 : sx[(k + 3) % 4]) + (k == 3 && ac ? sx[3] : 17'd0);
+                sm[k] <= {19'd0, v_r[k][26:0]} * {19'd0, w_r[k][26:0]} + (k == 0 ? 46'd0 : sm[(k + 3) % 4]) + (k == 3 && ac ? sm[3] : 46'd0);
+                sx[k] <= {{14{v_r[k][31]}}, v_r[k][31:27]} * {2'd0, w_r[k][16:0]} + {2'd0, v_r[k][16:0]} * {{14{w_r[k][31]}}, w_r[k][31:27]}
+                         + (k == 0 ? 19'd0 : sx[(k + 3) % 4]) + (k == 3 && ac ? sx[3] : 19'd0);
             end
         end
     assign m = sm[3];

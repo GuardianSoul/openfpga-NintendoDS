@@ -297,6 +297,21 @@ std::vector<Segment> builtin_scenes()
         }
         add(b);
     }
+    // a bitmap turned by 90 degrees on one engine: a line walks down one column of it, a block a row (gpu2d_cache HASH 5)
+    for (u32 k = 0; k < 12; k++)
+    {
+        static const u16 shape[] = {0x0080, 0x0084, 0x4080, 0x4084, 0xC080, 0xC084};   // 128, 256 and 512 wide, 256 and 32K colors
+        u32 c = k / 2, e = k & 1;
+        B b("rot90-" + std::to_string(c) + "-" + std::to_string(e), 46 + k);
+        b.memory();
+        b.w32(e ^ 1, 0, disp(0, 0));
+        b.w32(e, 0, disp(3, 0x8));
+        b.w16(e, 0x00E, shape[c] | 0x2000);
+        b.w16(e, 0x030, 0); b.w16(e, 0x032, c < 2 ? -0x80 : -0x100);
+        b.w16(e, 0x034, c < 2 ? 0x80 : 0x100); b.w16(e, 0x036, 0);
+        b.w32(e, 0x038, c < 2 ? 0x6F80 : 0xDF00); b.w32(e, 0x03C, 0);
+        add(b);
+    }
     // large bitmap (mode 6) with the 3D layer
     for (u32 seed = 0; seed < 2; seed++)
     {
@@ -389,6 +404,48 @@ std::vector<Segment> builtin_scenes()
             b.perline = [](u32 y, B& b) { if (y % 40 == 7) b.w16(b.rng.r(2), 0x04C, b.rng.r(65536)); };
             add(b);
         }
+    // 64-wide OBJs whose tiles lie 8 to 128 KB apart (gpu2d_obj OHASH): on every line of both engines two groups, 4 KB apart, of four OBJs
+    // `d` KB apart (repeating at the end of the engine's OBJ space), 16 or 256 colors, over two text layers
+    for (u32 c8 = 0; c8 < 2; c8++)
+        for (u32 d = 8; d <= 128; d *= 2)
+        {
+            B b(std::string(c8 ? "wide64-256c-" : "wide64-16c-") + std::to_string(d), 1000 + d + c8);
+            b.memory(); b.text_maps(0); b.text_maps(1);
+            for (int e = 0; e < 2; e++)
+            {
+                u32 bs = e ? 2 : 3;                                  // 1D tiles, 128 or 256 bytes a number: all of 128 or 256 KB
+                b.w32(e, 0, disp(0, 0x13, 1u << 4 | bs << 20));
+                for (int bg = 0; bg < 2; bg++) b.bgcnt_rand(e, bg, true);
+                u16* o = (u16*)&b.m->oam[e ? 0x400 : 0];
+                for (int n = 0; n < 128; n++)
+                {
+                    u32 i = n % 8, y = n / 8 * 64, at = ((i & 3) * d * 1024 + (i >> 2) * 4096) & (e ? 0x1FFFF : 0x3FFFF);
+                    o[n * 4] = n < 24 ? y | c8 << 13 : 2 << 8;
+                    o[n * 4 + 1] = ((i & 3) * 64 + (i >> 2) * 24) % 256 | 3 << 14;
+                    o[n * 4 + 2] = at >> (e ? 7 : 8) | (i & 3) << 10 | n % 16 << 12;
+                }
+            }
+            add(b);
+        }
+    // bitmap OBJs turned by 90 degrees: a line goes down 64 rows, 256 or 512 bytes apart
+    for (u32 wd = 0; wd < 2; wd++)
+    {
+        B b("wide64-turned-" + std::to_string(wd), 1200 + wd);
+        b.memory();
+        for (int e = 0; e < 2; e++)
+        {
+            b.w32(e, 0, disp(0, 0x10, 1u << 4 | wd << 5));
+            u16* o = (u16*)&b.m->oam[e ? 0x400 : 0];
+            for (int n = 0; n < 128; n++)
+            {
+                o[n * 4] = n < 3 ? n * 64 | 1 << 8 | 3 << 10 : 2 << 8;
+                o[n * 4 + 1] = 96 | 3 << 14;
+                o[n * 4 + 2] = 0xF << 12;
+                o[n * 4 + 3] = n == 1 ? 0x100 : n == 2 ? (u16)-0x100 : 0;
+            }
+        }
+        add(b);
+    }
     // VRAM, ext palettes, palette and OAM rewritten between lines: a cache or
     // buffer that kept data across lines would show stale pixels
     for (u32 seed = 0; seed < 2; seed++)
@@ -549,6 +606,60 @@ std::vector<Segment> builtin_scenes()
         Segment s2 = b.build();
         s1.steps.insert(s1.steps.end(), s2.steps.begin(), s2.steps.end());
         out.push_back(s1);
+    }
+    // gpu2d_bg VRL (when a volatile engine starts and ends), six frames of the wsplit scenes' picture with BG0-3 on and a
+    // VRAM write to each engine's tiles in every VBlank. vol-none: nothing else. vol-once-b, -a: one write to B's or A's in
+    // the visible lines of frame 2 (these and vol-rand use tiles 0-3 only, so a stale copy stays cached). vol-few: two written lines in every frame, A's and B's. vol-stream: B's written in every line of
+    // frames 2-4. vol-rand-N: 0-6 or 192 written lines a frame, any view, a third of them while the line's jobs run (then
+    // only row (line + 1) % 8 of the tiles: this line does not show it, the next one must)
+    for (int v = 0; v < 13; v++)
+    {
+        static const char* nm[] = {"vol-none", "vol-once-b", "vol-few", "vol-stream", "vol-once-a"};
+        B b(v < 5 ? nm[v] : "vol-rand-" + std::to_string(v - 5), 960 + v);
+        b.memory();
+        for (int e = 0; e < 2; e++)
+        {
+            u8* bg = e ? b.m->bbg : b.m->abg;
+            for (int l = 0; l < 4; l++)
+                for (int i = 0; i < 0x800; i += 2) { u16 t = (v == 0 || v == 2 || v == 3 ? b.rng.r(64) + 64 * l : b.rng.r(4)) | b.rng.r(16) << 12; bg[l * 0x800 + i] = t; bg[l * 0x800 + i + 1] = t >> 8; }
+            b.w32(e, 0, disp(0, 15));
+            for (int l = 0; l < 4; l++) { b.w16(e, 0x008 + l * 2, l | 1 << 2 | l << 8); b.w16(e, 0x010 + l * 4, 0); b.w16(e, 0x012 + l * 4, 0); }
+            b.w16(e, 0x050, 0);
+        }
+        Segment all;
+        for (int f = 0; f < 6; f++)
+        {
+            std::vector<int> wl;
+            if (v >= 5) { int n = b.rng.r(7); if (b.rng.p(20)) for (int y = 0; y < 192; y++) wl.push_back(y); else for (int i = 0; i < n; i++) wl.push_back(b.rng.r(192)); }
+            if (f && (v < 5 || b.rng.p(70)))
+                for (int e = 0; e < 2; e++) if (v < 5 || b.rng.p(60)) b.poke((e ? b.m->bbg : b.m->abg) + 0x4000 + 32 * b.rng.r(4), 32, v < 5 || b.rng.p(80) ? -1 : b.rng.p(50) ? 4 : -2);
+            b.perline = [v, f, wl](u32 y, B& b) {
+                auto tile = [&](int e) { return (e ? b.m->bbg : b.m->abg) + 0x4000 + 32 * b.rng.r(4); };
+                if ((v == 1 || v == 4) && f == 1 && y == 60) b.poke(tile(v == 1), 32);
+                if (v == 2 && (y == 60 || y == 61)) { b.poke(tile(0), 32); b.poke(tile(1), 32); }
+                if (v == 3 && f >= 1 && f <= 3) b.poke(tile(1), 32);
+                if (v < 5) return;
+                for (int w : wl) if (w == (int)y)
+                {
+                    int e = b.rng.r(2);
+                    if (b.rng.p(33))
+                        for (int k = 0, at = b.rng.r(2500); k < 4; k++)
+                        { b.poke((e ? b.m->bbg : b.m->abg) + 0x4000 + 32 * k + (y + 1) % 8 * 4, 4); b.pending.back().at = at + k; }
+                    else if (b.rng.p(20))   // a map row: tiles 0-3, no flips (the writes above must not show on their own line)
+                    {
+                        b.poke((e ? b.m->bbg : b.m->abg) + 0x800 * b.rng.r(4) + (y / 8) * 64 + 64 * b.rng.r(2), 64);
+                        auto& d = b.pending.back().data;
+                        for (size_t i = 0; i < d.size(); i += 2) { d[i] &= 3; d[i + 1] &= 0xF0; }
+                    }
+                    else b.poke(tile(e), 32, b.rng.p(80) ? -1 : b.rng.p(50) ? 4 : -2);
+                }
+            };
+            b.seg.steps.clear();
+            Segment s = b.build();
+            all.steps.insert(all.steps.end(), s.steps.begin(), s.steps.end());
+            all.name = s.name; all.mem0 = s.mem0;
+        }
+        out.push_back(all);
     }
     // ext palettes (gpu2d_bg EHASH): four 8bpp text layers a side with their palettes in slots 0-3. ext-twin: slot 2
     // palette 14 and slot 3 palette 15 alone (the same places under HASH 2). ext-all: every palette. Mid-frame: the

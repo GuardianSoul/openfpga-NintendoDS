@@ -27,8 +27,12 @@ MUT = [("wire dp_go = |dpc && !dpc_q;", "wire dp_go = |dpc;"), ("pip_on && !pip_
        ("pip_pos <= 3'd1; pip_alpha <= 0;", "pip_pos <= 3'd0; pip_alpha <= 0;")]
 D = ROOT / 'build/pip_ctl'; good = (ROOT / 'rtl/pocket/nds_controls.sv').read_text(); pad = (ROOT / 'rtl/pocket/psx_pocket_pad_combo.sv').read_text()
 # ... in the pad: the soft reset kept from the game, by one shoulder let through; START given to the game when SELECT comes up first; a tap of SELECT after it
-PAD = [("keys_cpu[L1]&keys_cpu[R1]", "1'b0"), ("keys_cpu[L1]&keys_cpu[R1]", "(keys_cpu[L1]|keys_cpu[R1])"), ("(dpad_held|start_kept);\n            keys", "1'b0;\n            keys"), ("(|keys_cpu[3:0]|start)", "(|keys_cpu[3:0])"),
-       ("start_pass=start&(!dpad_combo_enable|", "start_pass=start&(1'b1|")]
+PAD = [("keys_cpu[L1]&keys_cpu[R1]", "1'b0"), ("keys_cpu[L1]&keys_cpu[R1]", "(keys_cpu[L1]|keys_cpu[R1])"), ("(st_held|start_kept);\n            keys", "1'b0;\n            keys"), ("|(start&st_en)|y_combo;", "|y_combo;"),
+       ("start_pass=start&(!st_en|", "start_pass=start&(1'b1|"),
+       # held from before SELECT: taken from the game; a combo all the same; for good, also when pressed anew; at once, not from a DS frame on
+       ("(!held_back[3]|early[3])", "!held_back[3]"), ("{4{!dpad_held}}|early_d", "{4{!dpad_held}}"), ("wire [5:0] keys_c=keys&~early;", "wire [5:0] keys_c=keys;"), ("dpad_c=keys_cpu[3:0]&~early_d;", "dpad_c=keys_cpu[3:0];"),
+       ("early_f<=keys_cpu[Y:A]&(early_f|", "early_f<=(keys_cpu[Y:A]|early_f)&(early_f|"), ("early_d<=keys_cpu[3:0]&(early_d|", "early_d<=(keys_cpu[3:0]|early_d)&(early_d|"),
+       ("early_f|{4{!select&tick}}", "early_f|{4{!select}}"), ("early_f|{4{!select&tick}}", "{4{!select&tick}}"), ("early_d|{4{!select&tick}}", "{4{!select&tick}}"), ("early_f|{4{!select&tick}}", "early_f|{4{tick}}"), ("early_d|{4{!select&tick}}", "early_d|{4{tick}}")]
 
 
 def run(src, n, p=pad):
@@ -36,7 +40,7 @@ def run(src, n, p=pad):
     r = subprocess.run([str(ROOT / 'tools/verilator-locked'), '--binary', '--timing', '-Wno-fatal', '-Wno-lint', '-Wno-style', '-j', '4', '--top-module', 'tb_pip_ctl', '--Mdir', str(d / 'obj'),
                         *[str(ROOT / f) for f in ('rtl/pocket/nds_cdc.sv', 'sim/pocket_ds/tb_pip_ctl.sv')], str(d / 'p.sv'), str(d / 'c.sv')], capture_output=True, text=True)
     if r.returncode: sys.exit('build failed: ' + (r.stdout + r.stderr)[-2500:])
-    return subprocess.run([str(d / 'obj/Vtb_pip_ctl')], capture_output=True, text=True, timeout=120).stdout
+    o = subprocess.run([str(d / 'obj/Vtb_pip_ctl')], capture_output=True, text=True, timeout=600).stdout; subprocess.run(['rm', '-rf', str(d)]); return o     # (160 MB each)
 
 
 o = run(good, 'good'); print(o[:1500]); bad = 'PIPCTL PASS' not in o; n = 0

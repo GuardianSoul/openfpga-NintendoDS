@@ -11,6 +11,7 @@
 //   +fabric=P     the fabric asks P % of its free clocks (default 40): word writes, 16-byte and 32-byte reads
 //   +fill5        a color's low nibble is the same everywhere: ones unless its five bits are 0, as the engine makes it
 //   +vw4          a vertex record's words in four clocks, 0, 1, 3 and 2, the last with its push (as gpu3d_gxfin)
+//   VTX_RG 1      with VTX_FIN: lines 2 and 3 the other way round
 //   VTX_FIN 1     the vertex records in gpu3d_gxfin's layout; the beats must be the same ones (sim/ds/store_vfin_eq.sh)
 //   +seed=N, +beatlog=FILE (every beat), +hashlog=FILE (each frame's beat count and a hash of its beats: the stream's
 //   frames are ~80K beats each)
@@ -19,9 +20,10 @@
 `default_nettype none
 module tb_g3d_store_bw #(parameter bit WBLK = 1'b0, parameter bit LBLK = 1'b0, parameter integer BW_EARLY = 0,
                          parameter int SL = 9, parameter int CL = 10, parameter bit DROP = 1'b1, parameter int WQ_AW = 6,
-                         parameter bit URG = 1'b1, parameter integer SBW = 0, parameter bit VTX_FIN = 1'b0,
+                         parameter bit URG = 1'b1, parameter integer SBW = 0, parameter bit VTX_FIN = 1'b0, parameter bit VTX_RG = 1'b0,
                          parameter bit FLINK = 1'b0, parameter bit ORDX = 1'b0,
-                         parameter integer SBW_LC = 6, parameter integer SBW_EARLY = 0, parameter bit FG = 1'b0, parameter bit B16 = 1'b0);
+                         parameter integer SBW_LC = 6, parameter integer SBW_EARLY = 0, parameter bit FG = 1'b0, parameter bit B16 = 1'b0,
+                         parameter integer BWM = 0);
     reg clk_mem = 0, clk_sys = 0, clk_cram = 0;
     always #4973 clk_mem = !clk_mem;
     initial begin #14919; forever begin clk_sys = 1; #7460; clk_sys = 0; #7459; end end
@@ -48,9 +50,9 @@ module tb_g3d_store_bw #(parameter bit WBLK = 1'b0, parameter bit LBLK = 1'b0, p
     logic         g_req, g_we, g_ack, g_rvalid, g_urg, g_n8, g_w4, g_wnext;
     logic [22:2]  g_addr;
     logic [31:0]  g_wdata, mr_rdata;
-    nds_g3d_store #(.SL(SL), .CL(CL), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG), .VTX_RGB_PACK(1'b1), .VTX_FIN(VTX_FIN), .WBLK(WBLK), .LBLK(LBLK), .FLINK(FLINK), .ORDX(ORDX)) dut (
+    nds_g3d_store #(.SL(SL), .CL(CL), .DROP(DROP), .WQ_AW(WQ_AW), .URG(URG), .VTX_RGB_PACK(1'b1), .VTX_FIN(VTX_FIN), .VTX_RG(VTX_RG), .WBLK(WBLK), .LBLK(LBLK), .FLINK(FLINK), .ORDX(ORDX)) dut (
         .clk, .rst, .po_valid, .po_ready, .po_type, .po_data(128'd0), .po_index, .po_wv, .po_wk, .po_wd,
-        .so_we, .so_pos, .so_idx, .so_done, .so_count, .drawing, .lists_bld, .frame_go, .abort(1'b0), .diag_ld,
+        .so_we, .so_pos, .so_idx, .so_done, .l230(1'b0), .so_count, .drawing, .lists_bld, .frame_go, .abort(1'b0), .diag_ld,
         .ps_line_req, .ps_line_y, .y_lim(9'd255), .ps_valid, .ps_ready, .ps_type, .ps_data, .ps_vdata,
         .p_req(g_req), .p_we(g_we), .p_addr(g_addr), .p_wdata(g_wdata), .p_n8(g_n8), .p_w4(g_w4), .p_wnext(g_wnext),
         .p_ack(g_ack), .p_rvalid(g_rvalid), .p_rdata(mr_rdata), .p_wdrained(1'b1), .p_urg(g_urg));
@@ -75,7 +77,7 @@ module tb_g3d_store_bw #(parameter bit WBLK = 1'b0, parameter bit LBLK = 1'b0, p
     wire init, cke;
     wire [21:16] n0a, n1a; wire [15:0] n0dq, n1dq; wire n0w, n1w;
     wire n0adv, n1adv, n0cre, n1cre, n0ce0, n0ce1, n1ce0, n1ce1, n0oe, n1oe, n0we, n1we, n0ub, n0lb, n1ub, n1lb;
-    nds_psram #(.T_INIT(200), .B8(1), .BW(WBLK), .BW_EARLY(BW_EARLY), .STREAM(1), .CWF(1), .FE_RD(1), .SBW(SBW), .SBW_LC(SBW_LC), .SBW_EARLY(SBW_EARLY), .B16(B16)) psram (.clk_sys, .clk_mem,
+    nds_psram #(.T_INIT(200), .B8(1), .BW(WBLK), .BW_EARLY(BW_EARLY), .STREAM(1), .CWF(1), .FE_RD(1), .SBW(SBW), .SBW_LC(SBW_LC), .SBW_EARLY(SBW_EARLY), .B16(B16), .BWM(BWM)) psram (.clk_sys, .clk_mem,
         .reset_sys(rst_sys), .reset_mem(rst_mem), .initialized(init),
         .s_req(mr_req), .s_we(mr_we), .s_addr({3'd0, mr_addr}), .s_wdata(mr_wdata), .s_be(mr_be), .s_ack(mr_ack),
         .s_rvalid(mr_rvalid), .s_rdata(mr_rdata), .s_n8(mr_n8), .s_n16(mr_n16), .s_w4(mr_w4), .s_wnext(mr_wnext),
@@ -196,6 +198,7 @@ module tb_g3d_store_bw #(parameter bit WBLK = 1'b0, parameter bit LBLK = 1'b0, p
         logic [31:0] j;
         {t, s, b, g, r, f, z, y8, x9} = v;
         jx ^= jx << 13; jx ^= jx >> 17; jx ^= jx << 5; j = jx;
+        if (VTX_RG) return {r[0], r[8:4], j[19:10], s, g[0], g[8:4], j[9:0], t, z[23:10], y8, z[9], x9, b[0], b[8:4], z[8:0], j[20], f};
         return {g[0], g[8:4], j[9:0], t, r[0], r[8:4], j[19:10], s, z[23:10], y8, z[9], x9, b[0], b[8:4], z[8:0], j[20], f};
     endfunction
     bit vw4 = 0;

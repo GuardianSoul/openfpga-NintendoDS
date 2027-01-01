@@ -19,6 +19,13 @@ void con_clear(int scr)
 void con_init(void)
 {
     POWCNT1 = 0x8203;            /* LCDs, 2D A, 2D B, engine A on top */
+    /* what the DS menu leaves behind (nothing after a direct boot): the other banks, scroll, windows, blending, and its fade to white */
+    for (int i = 0; i < 10; i++) if (i != 7) R8(0x04000240 + i) = 0;                    /* (7: WRAMCNT) */
+    for (u32 e = 0x04000000; e < 0x04002000; e += 0x1000) {
+        for (int i = 0x10; i < 0x20; i += 2) R16(e + i) = 0;
+        for (int i = 0x40; i < 0x56; i += 2) R16(e + i) = 0;
+        R16(e + 0x6C) = 0;
+    }
     VRAMCNT(0) = 0x81;           /* A -> engine A BG 0x06000000 */
     VRAMCNT(2) = 0x84;           /* C -> engine B BG 0x06200000 */
     for (int scr = 0; scr < 2; scr++) {

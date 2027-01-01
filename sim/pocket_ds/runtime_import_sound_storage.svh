@@ -16,6 +16,7 @@ task automatic import_sound_storage(
         `RUNTIME_SOUND.u_cpu.mem[a]=config_words[a];
         `RUNTIME_SOUND.u_fifo.mem[a]={6'd0,fifo_tags[a],fifo_words[a]};
     end
+    if($size(`RUNTIME_SOUND.u_run.mem)==256)$fatal(1,"sound import: not with RUN1, whose rows are a quarter of an entry's");
     for(int a=0;a<32;a++)`RUNTIME_SOUND.u_run.mem[a]=runtime_rows[a];
     for(int a=0;a<8;a++)`RUNTIME_SOUND.u_cb.mem[a]=capture_words[a];
     `RUNTIME_SOUND.soundcnt=meta[0][15:0]; `RUNTIME_SOUND.bias=meta[1][15:0];

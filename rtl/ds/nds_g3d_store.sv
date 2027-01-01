@@ -76,6 +76,11 @@ module nds_g3d_store #(
     // goes on without that polygon. Polygons go in render order, so the ones lost are the later ones, as the DS keeps
     // the first 2,047 of a line. 0: the stall (the frame abandoned)
     parameter bit DROP = 1'b0,
+    // PARK (docs/game-faults.md, Dawn of Sorrow's golem): a raster restart clears the pool (f_clr) only once the loader is
+    // idle, but the loader, loading the stopped frame's lines ahead, could be waiting for room in L_HREQ / L_ROOM for good
+    // (the reset fetcher frees none): every frame then drew nothing until the next swap. 1: while the clear is pending the
+    // loader goes to L_IDLE from any state with no PSRAM read in flight (L_HDAT / L_VDAT finish theirs). 0: the trap
+    parameter bit PARK = 1'b1,
     // FF/VFIN final colors use a replicated low nibble. Store one copy of
     // each bit in the resident pool and leave the PSRAM record format alone.
     parameter bit VTX_RGB_PACK = 1'b0,
@@ -84,6 +89,7 @@ module nds_g3d_store #(
     //  0 {fB, B5, z[8:0], -, F16}   1 {z[23:10], y8, z[9], x9}   3 {fG, G5, -, T16}   2 {fR, R5, -, S16}
     // (f: a color is not 0, its low nibble's copies). Read back as the same 116 bits. Needs the packed lanes
     parameter bit VTX_FIN = 1'b0,
+    parameter bit VTX_RG = 1'b0,        // VTX_FIN with lines 2 and 3 the other way round (gpu3d_gxfin LFR): 3 {fR, R5, -, S16}, 2 {fG, G5, -, T16}
     parameter bit BUCKET_PREPEND = 1'b1, // build backward so playback needs only the bucket head
     // WBLK: the writer's records as block writes (p_n8, p_w4, p_wnext; nds_mr_arb B_BLK, nds_psram BW): a record
     // as 4 words, a polygon's vertex records 2k and 2k+1 as one 8-word block. Needs WORDS, WQ_M10K and WQ_PACK
@@ -123,6 +129,7 @@ module nds_g3d_store #(
     input  logic [10:0]  so_pos,
     input  logic [10:0]  so_idx,
     input  logic         so_done,
+    input  logic         l230,           // the list of so_done has 230 lines and not 192 (Fill Screen, docs/results/fill-230-20261231)
     input  logic [11:0]  so_count,
     // rasterizer
     output logic         drawing,        // a frame is drawn from the on-chip lists (f_live): a swap's sort output must wait
@@ -400,26 +407,35 @@ module nds_g3d_store #(
     assign lists_bld = building;
     typedef enum logic [2:0] { B_IDLE, B_CLR, B_DRAIN, B_ORD, B_YT, B_BK, B_LINK } bst_t;
     bst_t        bst;
+    logic        lf;                     // l230, the list's that is built and drawn (a frame drawn at so_done is given up)
+    always_ff @(posedge clk) if (rst) lf <= 1'b0; else if (so_done) lf <= l230;
+    wire  [7:0]  y_end = lf ? 8'd229 : 8'd191;                               // its last line
     logic [10:0] bpos;   // (191..0, then rcount - 1..0: at most 2,047, as so_count <= 2,048; aa-grind: 11 bits)
     // BUCKET_PREPEND: one decrement for the walk's step and B_DRAIN's start rcount - 1 (its operand selected in B_DRAIN)
     wire  [10:0] bpos_dec = (bst == B_DRAIN ? rcount[10:0] : bpos) - 11'd1;
     wire  [10:0] bpos_nx  = BUCKET_PREPEND ? bpos_dec : bpos + 11'd1;
     wire  [7:0]  b_ytop = yt_q[15:8];
-    wire         b_take = bst == B_LINK && !yt_q[16] && b_ytop < 8'd192;
+    wire         b_take = bst == B_LINK && !yt_q[16] && b_ytop <= y_end;
     always_ff @(posedge clk) begin
         if (rst) begin
             bst <= B_IDLE; building <= 1'b0; tag <= 1'b0; ready <= 1'b0; rb <= 1'b1; rcount <= 12'd0;
         end else case (bst)
             B_IDLE: if (so_done) begin
                 building <= 1'b1; ready <= 1'b0; rb <= wb; rcount <= so_count; tag <= !tag;
-                bpos <= BUCKET_PREPEND ? 11'd191 : 11'd0;
+                bpos <= BUCKET_PREPEND ?
+`ifdef STORE_F230_MUT
+                    11'd191                                                  // (mutant: the 38 more buckets keep the list before)
+`else
+                    (l230 ? 11'd229 : 11'd191)
+`endif
+                    : 11'd0;
                 bst <= B_CLR;
             end
             // every bucket starts empty: a bucket this frame doesn't write
             // would otherwise keep a tag that matches every second frame
             B_CLR: begin
                 bpos <= bpos_nx;
-                if (bpos == (BUCKET_PREPEND ? 11'd0 : 11'd191)) begin bpos <= 11'd0; bst <= B_DRAIN; end
+                if (bpos == (BUCKET_PREPEND ? 11'd0 : {3'd0, y_end})) begin bpos <= 11'd0; bst <= B_DRAIN; end
             end
             B_DRAIN: if (wq_n == '0 && !(p_busy && !p_own_l) && p_wdrained) begin
                 if (rcount == 12'd0) begin building <= 1'b0; ready <= 1'b1; bst <= B_IDLE; end
@@ -552,7 +568,9 @@ module nds_g3d_store #(
             gpu3d_ram_re #(.W(27), .AW(CL)) u_word2 (.clk, .we(vl_we[2]), .waddr(vl_wa), .wdata({w23, spill}),
                 .re(ch_re), .raddr(ch_ra), .rdata(q2));
             // {T, S, B9, G9, R9, F16, z24, y8, x9}
-            assign ch_q = {q3[18:3], q2[20:5], q0[29:25], {4{q1[0]}}, q2[3:0], q3[19], {4{q2[4]}}, q2[25:21], {4{q2[26]}},
+            wire  [24:0] l3 = {q2[3:0], q3[19], {4{q2[4]}}, q3[18:3]}, l2 = {q2[25:21], {4{q2[26]}}, q2[20:5]};       // {color, coordinate}
+            wire  [24:0] rs9 = VTX_RG ? l3 : l2, gt9 = VTX_RG ? l2 : l3;
+            assign ch_q = {gt9[15:0], rs9[15:0], q0[29:25], {4{q1[0]}}, gt9[24:16], rs9[24:16],
                            q0[15:0], q3[2:0], q1[29:19], q1[10], q0[24:16], q1[18:11], q1[9:1]};
         end else if (VTX_LANE_PACK && VTX_RGB_PACK && CL == 10) begin : g_vpack
             wire [28:0] red = {p_rdata[31:29], p_rdata[25:0]};
@@ -636,7 +654,7 @@ module nds_g3d_store #(
     typedef enum logic [3:0] { L_IDLE, L_LINE, L_LINE2, L_POS, L_POS2, L_HREQ, L_HDAT, L_ROOM,
                                L_VREQ, L_VDAT, L_SLOT, L_LINK, L_DONE } lst_t;
     lst_t          lst;
-    logic [8:0]    ly;                   // line whose arrivals load next; 192 = all loaded
+    logic [8:0]    ly;                   // line whose arrivals load next; 256 = all loaded
     logic          lgo;                  // this bank's loading has started
     // the loader started on this bank while no frame was drawing, and no frame has started since: when the
     // next swap comes first (nds_gpu3d SWPC: a late sort, then the next VBlank's), its slots and chunks come back
@@ -734,14 +752,15 @@ module nds_g3d_store #(
         if (l_beat && lst == L_HDAT && lw_w != 2'd3) hl_we[lw_w] = 1'b1;
         if (l_beat && lst == L_VDAT) vl_we[lw_w] = 1'b1;
     end
+    wire           l_park = PARK && f_clr && lst != L_IDLE && lst != L_HDAT && lst != L_VDAT;
     always_ff @(posedge clk) begin
         sh_we <= 1'b0; cn_we <= 1'b0; sp_we <= 1'b0;
         if (rst || so_done) begin
-            lst <= L_IDLE; ly <= 9'd192; l_req <= 1'b0; lgo <= 1'b0; l_n8 <= 1'b0; l_sec <= 1'b0;
-        end else if (l_re && (lst == L_IDLE || lst == L_LINE || lst == L_DONE)) begin
+            lst <= L_IDLE; ly <= 9'd256; l_req <= 1'b0; lgo <= 1'b0; l_n8 <= 1'b0; l_sec <= 1'b0;
+        end else if (l_park || l_re && (lst == L_IDLE || lst == L_LINE || lst == L_DONE)) begin
             // the bank is drawn again (no swap since its last frame): load it again from line 0, at a
             // state that holds no slot or chunk
-            lst <= L_IDLE; ly <= 9'd192; lgo <= 1'b0;
+            lst <= L_IDLE; ly <= 9'd256; lgo <= 1'b0;
         end else case (lst)
             L_IDLE: if (ready && !lgo && !f_clr) begin lgo <= 1'b1; ly <= 9'd0; lst <= L_LINE; end
             L_LINE: lst <= L_LINE2;                                  // bucket[ly]
@@ -800,7 +819,7 @@ module nds_g3d_store #(
             L_LINK: if (BUCKET_PREPEND ? lk_q[LINK_W-1] : lpos == ltail) lst <= L_DONE;
                     else begin lpos <= lk_q[10:0]; lst <= L_POS; end
             default: begin                                           // L_DONE
-                if (ly == 9'd191) begin ly <= 9'd192; lst <= L_IDLE; end
+                if (ly == {1'b0, y_end}) begin ly <= 9'd256; lst <= L_IDLE; end
                 else begin ly <= ly + 9'd1; lst <= L_LINE; end
             end
         endcase
@@ -887,7 +906,7 @@ module nds_g3d_store #(
         if (rst) begin f_live <= 1'b0; f_dead <= 1'b0; f_clr <= 1'b0; end
         else begin
             if (frame_go) begin f_live <= 1'b1; f_dead <= 1'b0; end
-            else if (fst == F_END && !fquiet && out_free && fy == 8'd191) f_live <= 1'b0;
+            else if (fst == F_END && !fquiet && out_free && fy == y_end) f_live <= 1'b0;
             if ((so_we || so_done) && f_live && !frame_go) begin f_live <= 1'b0; f_dead <= 1'b1; end
             if (so_done && (f_dead || f_live || l_undrawn)) f_clr <= 1'b1;
             else if (f_clr_go) f_clr <= 1'b0;
@@ -899,8 +918,8 @@ module nds_g3d_store #(
         end
     end
 `ifndef ALTERA_RESERVED_QIS
-    // y_lim is asked about lines 0-191 only (nds_g3d_ring with LEAD >= 192 gives the written lines' limit alone)
-    always_ff @(posedge clk) if (!rst && fst == F_WAIT && fy > 8'd191) $error("nds_g3d_store: line %0d waits on y_lim", fy);
+    // y_lim is asked about the picture's lines only (nds_g3d_ring with LEAD >= 192 gives the written lines' limit alone)
+    always_ff @(posedge clk) if (!rst && fst == F_WAIT && fy > y_end) $error("nds_g3d_store: line %0d waits on y_lim", fy);
     int ab_n = 0;           // abandoned frames (the first ones are logged)
     always_ff @(posedge clk)
         if (!rst && (so_we || so_done) && f_live && !frame_go) begin

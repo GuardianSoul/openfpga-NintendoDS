@@ -13,6 +13,7 @@
 //      when the core quits; its size goes into data-table word 3.
 `default_nettype none
 module core_top (
+    input wire [18:0] cnt74,   // apf_top's count (core_top_ds's; not used here)
     input wire clk_74a,
     input wire clk_74b,
     inout  wire [7:0] cart_tran_bank2,

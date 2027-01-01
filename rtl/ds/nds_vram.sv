@@ -211,6 +211,9 @@ module nds_vram
     input  logic        vm_ack,
     input  logic        vm_rvalid,
     input  logic [31:0] vm_rdata,
+    // nds_top LDS: the boot loader's word waits in w1, which rests until the DS runs (else 0)
+    input  logic        ld_we,
+    input  logic [31:0] ld_d,
     // ARM7 VRAMSTAT: bank C / D mapped to the ARM7
     output logic [1:0]  vramstat,
     // VR_WB: acked writes still wait in the buffer, the queue or the half stage (nds_io holds a VRAMCNT write meanwhile)
@@ -855,6 +858,11 @@ module nds_vram
             if (!bw_odd) w0 <= vm_rdata;
             else begin g_rvalid <= 1'b1; w1 <= vm_rdata; end
         end
+`ifdef LDS_W_MUT
+        if (ld_we) w0 <= ld_d;                                     // (mutant: into the other word)
+`else
+        if (ld_we) w1 <= ld_d;
+`endif
         if (st == S_IDLE) res_q <= res;
         if (bw_acc) begin bt[0] <= va[19:5]; for (int i = 1; i < VR_BF; i++) bt[i] <= bt[i - 1]; end
         if (hit0) begin c_ack <= 1'b1; r_q <= rb_h; end

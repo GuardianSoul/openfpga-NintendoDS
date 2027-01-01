@@ -1,0 +1,23 @@
+# Fill Screen 230 with the DS's values for a game's POS_TEST and clip matrix reads, the reference for gpu3d_gxeng F230R. patch -p1 after fill230.patch.
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -1784,7 +1784,8 @@
+ 
+     UpdateClipMatrix();
+     PosTestResult[0] = (vertex[0]*ClipMatrix[0] + vertex[1]*ClipMatrix[4] + vertex[2]*ClipMatrix[8] + vertex[3]*ClipMatrix[12]) >> 12;
+-    PosTestResult[1] = (vertex[0]*ClipMatrix[1] + vertex[1]*ClipMatrix[5] + vertex[2]*ClipMatrix[9] + vertex[3]*ClipMatrix[13]) >> 12;
++    s32 ds[16]; memcpy(ds, ProjMatrix, 16*4); MatrixMult4x4(ds, PosMatrix);      // (without the 192/230: a game reads the DS's value)
++    PosTestResult[1] = (vertex[0]*ds[1] + vertex[1]*ds[5] + vertex[2]*ds[9] + vertex[3]*ds[13]) >> 12;
+     PosTestResult[2] = (vertex[0]*ClipMatrix[2] + vertex[1]*ClipMatrix[6] + vertex[2]*ClipMatrix[10] + vertex[3]*ClipMatrix[14]) >> 12;
+     PosTestResult[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
+ 
+@@ -2895,7 +2896,8 @@
+     if (addr >= 0x04000640 && addr < 0x04000680)
+     {
+         UpdateClipMatrix();
+-        return ClipMatrix[(addr & 0x3C) >> 2];
++        s32 ds[16]; memcpy(ds, ProjMatrix, 16*4); MatrixMult4x4(ds, PosMatrix);
++        return ds[(addr & 0x3C) >> 2];
+     }
+ 
+     //printf("unknown GPU3D read32 %08X\n", addr);

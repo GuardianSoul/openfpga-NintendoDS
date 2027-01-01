@@ -101,6 +101,9 @@ evict:
     mov     r7, #0
 5:  ldr     r5, [r6, r7, lsl #5]
     add     r7, r7, #1
+    tst     r7, #31                         @ one more line each 32: the DS's one round-robin counter for all sets would
+    addeq   r5, r6, #0x10000                @ otherwise give each set the same way on every pass (R95)
+    ldreq   r5, [r5, r7, lsl #5]
     cmp     r7, #2048
     bne     5b
     bx      lr

@@ -1,0 +1,35 @@
+# Fill Screen, the reference for gpu3d_gxeng FILL (docs/results/fill-screen-20261231): the clip matrix's y column times 3413/4096 under a projection
+# with a perspective; g_fill_opt (tb_geom --fill, or env FILL3D=1) counts from the next swap. patch -p1 after cliptu.patch.
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -725,6 +725,13 @@
+     m[15] += ((s64)s[0]*m[3] + (s64)s[1]*m[7] + (s64)s[2]*m[11]) >> 12;
+ }
+ 
++}
++// Fill Screen: the caller's wish, and as the last swap found it
++int g_fill_opt = getenv("FILL3D") ? atoi(getenv("FILL3D")) : 0;
++namespace melonDS
++{
++static bool FillOn = false;
++
+ void GPU3D::UpdateClipMatrix() noexcept
+ {
+     if (!ClipMatrixDirty) return;
+@@ -732,6 +739,8 @@
+ 
+     memcpy(ClipMatrix, ProjMatrix, 16*4);
+     MatrixMult4x4(ClipMatrix, PosMatrix);
++    if (FillOn && (ProjMatrix[3] | ProjMatrix[7] | ProjMatrix[11]))          // a perspective: y times 5/6
++        for (int i = 1; i < 16; i += 4) ClipMatrix[i] = (s32)(((s64)ClipMatrix[i] * 3413) >> 12);
+ }
+ 
+ 
+@@ -2696,6 +2705,7 @@
+             NumOpaquePolygons = 0;
+ 
+             FlushRequest = 0;
++            if (FillOn != (g_fill_opt != 0)) { FillOn = g_fill_opt != 0; ClipMatrixDirty = true; }
+         }
+     }
+ }

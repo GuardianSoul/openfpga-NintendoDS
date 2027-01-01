@@ -44,13 +44,19 @@
 // first read sees a parameter written at the start. Like the RAM, the parameter keeps its value through rst (power-on 0).
 // The dividend and divisor share two M10Ks: setup consumes the dividend and
 // all iterations consume the divisor.
+// DVD (with SQD): both units start with the DS's bus cycle. The DS's CPU goes on when its store is done and the unit starts then; here the store's
+// word comes 3 or 4 clocks before the CPU goes on (arm9_mem VPS), so the unit waits for the second clock with ph after it (3 or 4 clocks) and a
+// program sees 27, 59 and 17 NOPs (R413) in either phase. INT_MIN / -1 leaves the remainder 0, as on the DS.
 module sys_math #(
+    parameter bit SQD = 0,              // the root's busy time is the DS's (R413: 10 clocks less than a 32-bit division's, whatever the operand)
+    parameter bit DVD = 0,              // the units' start as the DS's, its overflow (above)
     parameter bit PUMP = 0              // u_res double-pumped on clk2 (sys_ram64p)
 ) (
     input  logic        clk,
     input  logic        clk2,
     input  logic        rst,
     input  logic        tick,
+    input  logic        ph,         // DVD: the second clock of a bus cycle
     input  logic        we,
     input  logic [3:0]  be,
     input  logic [3:0]  wa,         // word index from 0x280
@@ -72,7 +78,7 @@ module sys_math #(
     wire sqrt_start = we && ((wa == 4'd12 && cnt16) || (wa[3:1] == 3'b111 && w32));
 
     // ---- divider
-    typedef enum logic [1:0] {D_IDLE, D_SETUP, D_ITER, D_WAIT} dstate_t;
+    typedef enum logic [2:0] {D_IDLE, D_SETUP, D_ITER, D_WAIT, D_H1, D_H2} dstate_t;
     dstate_t     dst;
     // the iterations left after this one (dit - 1 of the count it replaces: 31 or 63 at D_SETUP, D_ITER's last at 0);
     // read only in D_ITER
@@ -94,7 +100,7 @@ module sys_math #(
 `ifdef SYS_MATH_KREM_MUT
     wire         keep_rem = n_min && d_m1;                  // (mutant: the 64-bit modes too)
 `else
-    wire         keep_rem = m0 && n_min && d_m1;
+    wire         keep_rem = !DVD && m0 && n_min && d_m1;
 `endif
     // ... and DEN = 0 (DIVCNT bit 14) likewise from d_zl and d_zh, which only a write to DEN changes
 `ifdef SYS_MATH_DEN0_MUT
@@ -110,8 +116,9 @@ module sys_math #(
     wire write_hi = w32e && wa[3:2] == 2'b01 && wa[0];
     logic [1:0] num_valid, num_fwd;
     logic [31:0] data_lo, data_hi;
-    wire [1:0] lo_addr = div_start ? (num_valid[0] ? 2'd0 : 2'd2) : (d_zl ? 2'd2 : 2'd1);
-    wire [1:0] hi_addr = div_start ? (num_valid[1] ? 2'd0 : 2'd2) : (d_zh ? 2'd2 : 2'd1);
+    wire       d_num = div_start || DVD && (dst == D_H1 || dst == D_H2);
+    wire [1:0] lo_addr = d_num ? (num_valid[0] ? 2'd0 : 2'd2) : (d_zl ? 2'd2 : 2'd1);
+    wire [1:0] hi_addr = d_num ? (num_valid[1] ? 2'd0 : 2'd2) : (d_zh ? 2'd2 : 2'd1);
     sys_ram #(.W(32), .AW(2)) u_op_lo (.clk, .we(write_lo), .waddr({1'b0, wa[1]}), .wdata,
         .raddr(lo_addr), .rdata(data_lo));
     sys_ram #(.W(32), .AW(2)) u_op_hi (.clk, .we(write_hi), .waddr({1'b0, wa[1]}), .wdata,
@@ -178,10 +185,23 @@ module sys_math #(
     logic [31:0] sacc;
     // (the divider's quotient and remainder writes take the RAM first: s_free)
     wire         s_free = !(dst == D_ITER && dim == 6'd0) && dst != D_WAIT;
+    // SQD: 23 clocks from the start until the root may be there: it waits in S_WAIT, written again and again
+    logic [4:0]  s_n;
+`ifdef SYS_MATH_DVD_MUT
+    wire         d_go = 1'b1;                               // (mutant: the phase not waited for)
+`else
+    wire         d_go = ph;
+`endif
+    always_ff @(posedge clk) if (!SQD || rst) s_n <= 5'd0; else if (sqrt_start) s_n <= DVD ? 5'd26 : 5'd23; else if (s_n != 5'd0) s_n <= s_n - 5'd1;
+`ifdef SYS_MATH_SQD_MUT
+    wire         s_due = 1'b1;                              // (mutant: not waited for)
+`else
+    wire         s_due = s_n == 5'd0 && (!DVD || d_go);
+`endif
 `ifdef SQRT_FIN_MUT
     wire         s_fin = sst == S_ITER && sit == 4'd0 && !sqrt_start;   // busy clears before the root is written
 `else
-    wire         s_fin = sst == S_WAIT && s_free && !sqrt_start;
+    wire         s_fin = sst == S_WAIT && s_free && !sqrt_start && s_due;
 `endif
     // SQRT_PARAM's two words, read a nibble at a time ({word, nibble}): the read is the next cycle's nibble, sit in
     // S_PRE and sit - 1 in S_ITER (sit_n, also S_ITER's next sit), so the RAM's output is the nibble an S_ITER cycle
@@ -243,6 +263,8 @@ module sys_math #(
             else if (d_iter) wr_ <= ge ? sum[63:0] : rp[63:0];
             // divider
             case (dst)
+                D_H1: if (ph) dst <= D_H2;
+                D_H2: if (d_go) dst <= D_SETUP;
                 D_SETUP: begin
                     wq  <= absn;
                     dim <= m0 ? 6'd31 : 6'd63;
@@ -295,7 +317,7 @@ module sys_math #(
                 if (wa == 4'd12 && cnt16) sqrtcnt <= wdata[15:0] | 16'h8000;
                 if (wa[3:1] == 3'b111 && w32) sqrtcnt[15] <= 1'b1;
             end
-            if (div_start) dst <= D_SETUP;
+            if (div_start) dst <= DVD ? D_H1 : D_SETUP;
             if (sqrt_start) begin
                 sst  <= S_PRE;
                 sit  <= (wa == 4'd12 ? wdata[0] : sqrtcnt[0]) ? 4'd15 : 4'd7;
@@ -363,9 +385,23 @@ endmodule
 //  - A quotient read is (Q ^ sign) + carry: -Q = ~Q + 1, -(Q + 1) = ~Q, Q + 1. The low word's carry out is known from its bits (eq).
 //  - The divisor's sign extension, zero (after a reset) and the 1 are words of the divisor's RAMs.
 //  - Every RAM that a read does not want reads a row of zeros, so the read path is an OR in front of one 32-bit adder; without re it gives 0.
-module sys_math1 (
+module sys_math1 #(
+    parameter bit SQD = 0,              // the root's busy time is the DS's (sys_math)
+    parameter bit DVD = 0,              // (sys_math)
+    // RM1: the remainder's two words go into the root's RAM, one clock after the other, and need no block of their own (six M10K). With DVD the start
+    // waits for the bus cycle's second clock twice; the second wait is always one clock, and that clock goes to the end: same commit, same root
+    parameter bit RM1 = 0,
+    // NP1: NUM and SQRT_PARAM in one RAM (a block less; with DVD). NUM's bits come out four at a time, once in four clks, and wait in three registers; the root
+    // stands still in the clk behind each of those reads. They are three clks apart or more whatever restarts the divider, so at most nine of the 25 clks
+    // before the root is due (s_n) are lost, and its nibbles are 16
+    parameter bit NP1 = 0,
+    // DN1: DEN's halves in one RAM (a block less; with RM1). The high one is read while the start waits and stands in a register, the low one stays at the RAM's
+    // output; D_ONE adds 1 for either sign of D
+    parameter bit DN1 = 0
+) (
     input  logic        clk,
     input  logic        rst,
+    input  logic        ph,         // DVD: the second clock of a bus cycle
     input  logic        we,
     input  logic [3:0]  be,
     input  logic [3:0]  wa,         // word index from 0x280
@@ -404,29 +440,89 @@ module sys_math1 (
     wire         dneg = m2 ? d_sh : d_sl;       // D < 0
     wire         sgq  = neg ^ dneg;
     // 32-bit INT_MIN / -1 keeps the remainder (melonDS)
-    wire         keep_rem = m0 && n_min && d_m1;
+    wire         keep_rem = !DVD && m0 && n_min && d_m1;
 
+    // the root's state (below)
+    typedef enum logic [1:0] {S_IDLE, S_ITER, S_WAIT, S_PRE} sstate_t;
+    sstate_t     sst;
+    logic [4:0]  s_n;
     // ---- divider
-    typedef enum logic [2:0] {D_IDLE, D_SETUP, D_ITER, D_FIX, D_WAIT, D_ONE} dstate_t;
+    typedef enum logic [2:0] {D_IDLE, D_SETUP, D_ITER, D_FIX, D_WAIT, D_ONE, D_H1, D_H2} dstate_t;
     dstate_t     dst;
+`ifdef SYS_MATH_DVD_MUT
+    wire         d_go = 1'b1;                               // (mutant: the phase not waited for)
+`else
+    wire         d_go = ph;
+`endif
     wire         it    = dst == D_ITER;
-    wire         d_fin = dst == D_WAIT && !div_start;
+    logic        wh;                            // RM1: D_WAIT's second clock (the first writes the remainder's high word)
+    wire         w_lo  = !RM1 || wh;
+    wire         d_fin = dst == D_WAIT && w_lo && !div_start;
+    always_ff @(posedge clk) wh <= RM1 && dst == D_WAIT && !wh;
     // the bit in the adder, {word, bit}; NUM's RAM is read for the next one
     logic        ih;
     logic [4:0]  il;
     wire  [5:0]  ic = {dst == D_SETUP ? !m0 : ih, il};
     wire  [5:0]  ix = ic - 6'd1;
     logic        nbit;
-    sys_ram_mix #(.WW(32), .WR(1), .AB(6)) u_num (.clk, .we(w32e && wa[3:1] == 3'b010), .waddr(wa[0]), .wdata, .raddr(ix), .rdata(nbit));
+    logic        nf;                            // NP1: the RAM's nibble is NUM's (else the root's)
+    logic [3:0]  npq, sit_n;                    // the nibble; the root's next
+    generate if (NP1) begin : g_np1
+        logic [2:0] nh;                         // NUM's next bits
+`ifdef SYS_MATH1_NPF_MUT
+        wire        ntk = it && il[1:0] == 2'd0;            // (mutant: no first nibble)
+`else
+        wire        ntk = dst == D_SETUP || it && il[1:0] == 2'd0;
+`endif
+        sys_ram_w32r4 #(.AW(2)) u_np (.clk, .we(w32e && (wa[3:1] == 3'b010 || wa[3:1] == 3'b111)), .waddr({wa[3], wa[0]}), .wdata,
+            .raddr(ntk ? {1'b0, ix[5:2]} : {1'b1, sit_n}), .rdata(npq));
+        always_ff @(posedge clk) begin
+            nf <= ntk;
+            nh <= {nf ? (il[0] ? npq[2:1] : npq[1:0]) : nh[1:0], npq[0]};       // (nh[0] counts behind nf only)
+        end
+        assign nbit = nf ? (il[0] ? npq[3] : npq[2]) : nh[2];   // (the first nibble's top bit is D_SETUP's: three are left)
+        // synthesis translate_off
+        initial if (!DVD || !SQD) $error("sys_math1: NP1 needs SQD and DVD");
+        always_ff @(posedge clk) if (!rst && s_n == 5'd0 && (sst == S_PRE || sst == S_ITER)) $error("sys_math1 NP1: a root is due and not there");
+        // synthesis translate_on
+    end else begin : g_np2
+        sys_ram_mix #(.WW(32), .WR(1), .AB(6)) u_num (.clk, .we(w32e && wa[3:1] == 3'b010), .waddr(wa[0]), .wdata, .raddr(ix), .rdata(nbit));
+        sys_ram_w32r4 #(.AW(1)) u_par (.clk, .we(w32e && wa[3:1] == 3'b111), .waddr(wa[0]), .wdata, .raddr(sit_n), .rdata(npq));
+        assign nf = 1'b0;
+    end endgenerate
     wire         nb = ((ih ? n_vh : n_vl) && nbit) ^ neg;
     // the divisor's halves. Low: 0 the 1, 1 DEN, 2 zero, 3 ones; high: 1 DEN, 2 zero, 3 ones
     // (ones written out: Quartus Standard gives a parameter '1 as the one bit 1, simulators as all ones. #4440's divisions by a negative number
     // were wrong for it, with it every projection matrix, and the Pocket showed no 3D)
     logic [31:0] den_l, den_h;
-    wire  [1:0]  dl_a = dst == D_WAIT ? {2{dneg}} : {d_zl, !d_zl};
-    wire  [1:0]  dh_a = dst == D_WAIT ? {1'b1, dneg} : m2 ? {d_zh, !d_zh} : {1'b1, d_sl};
-    sys_ram4i #(.I0(32'd1), .I3(32'hFFFF_FFFF)) u_den_l (.clk, .we(w32e && wa == 4'd6), .waddr(2'd1), .wdata, .raddr(dl_a), .rdata(den_l));
-    sys_ram4i #(.I3(32'hFFFF_FFFF))             u_den_h (.clk, .we(w32e && wa == 4'd7), .waddr(2'd1), .wdata, .raddr(dh_a), .rdata(den_h));
+`ifdef SYS_MATH1_RMD_MUT
+    wire         d_one = dst == D_WAIT;                     // (mutant: the 1 a clock early, the low word is not the remainder's)
+`else
+    wire         d_one = dst == D_WAIT && w_lo;             // D_ONE's divisor next: 1 or -1
+`endif
+    wire  [1:0]  dl_a = d_one ? {2{dneg}} : {d_zl, !d_zl};
+    wire  [1:0]  dh_a = d_one ? {1'b1, dneg} : m2 ? {d_zh, !d_zh} : {1'b1, d_sl};
+    generate if (DN1) begin : g_dn1
+        // the RAM's words: 0 the 1, 1 DEN's low half, 2 zero, 3 ones, 5 its high half. D_H1 asks for the high word, D_H2 has it and asks for the low one
+        wire  [2:0]  d_a = d_one ? 3'd0 : dst == D_H1 ? (m2 ? {!d_zh, d_zh, !d_zh} : {2'b01, d_sl}) : {1'b0, d_zl, !d_zl};
+        sys_ram8i u_den (.clk, .we(w32e && wa[3:1] == 3'b011), .waddr({wa[0], 2'b01}), .wdata, .raddr(d_a), .rdata(den_l));
+`ifdef SYS_MATH1_DNR_MUT
+        wire         d_cap = dst == D_H1;                   // (mutant: a clock early)
+`else
+        wire         d_cap = dst == D_H2;
+`endif
+        always_ff @(posedge clk)
+`ifndef SYS_MATH1_DNC_MUT                                   // (mutant: the high half stays for D_ONE's 1)
+            if (d_one) den_h <= 32'd0; else
+`endif
+            if (d_cap) den_h <= den_l;
+        // synthesis translate_off
+        initial if (!DVD || !RM1) $error("sys_math1: DN1 needs DVD and RM1");
+        // synthesis translate_on
+    end else begin : g_dn2
+        sys_ram4i #(.I0(32'd1), .I3(32'hFFFF_FFFF)) u_den_l (.clk, .we(w32e && wa == 4'd6), .waddr(2'd1), .wdata, .raddr(dl_a), .rdata(den_l));
+        sys_ram4i #(.I3(32'hFFFF_FFFF))             u_den_h (.clk, .we(w32e && wa == 4'd7), .waddr(2'd1), .wdata, .raddr(dh_a), .rdata(den_h));
+    end endgenerate
     logic [63:0] r;                             // the partial remainder, signed
     logic        flip;                          // the divisor's word is subtracted: r >= 0 and D >= 0, or r < 0 and D < 0
     wire  [63:0] ra_op = it ? {r[62:0], nb} : r;
@@ -436,14 +532,19 @@ module sys_math1 (
     always_ff @(posedge clk) begin
         if (div_start) r <= '0;
         else if (r_en) r <= sum;
-        flip <= (r_en ? sum[63] : r[63]) == dneg;
+`ifdef SYS_MATH1_DNF_MUT
+        flip <= (r_en ? sum[63] : r[63]) == dneg;           // (mutant: D_ONE takes the 1 off for a negative D)
+`else
+        if (DN1 && d_one) flip <= 1'b0; else flip <= (r_en ? sum[63] : r[63]) == dneg;
+`endif
     end
     // the quotient's bits; the top one is 1 for a divisor of 0
     wire         q    = !sum[63];
 `ifdef SYS_MATH1_TOP_MUT
     wire         q_d  = q;                                  // (mutant: a divisor of 0 not looked at)
 `else
-    wire         q_d  = dst == D_SETUP ? d_zl && (d_zh || !m2) : q;
+    // (DVD: D_SETUP comes at least two clks behind the start, the divisor and flip are there, and 0 - |D| has the sign that says it)
+    wire         q_d  = dst == D_SETUP && !DVD ? d_zl && (d_zh || !m2) : q;
 `endif
     logic        eq;                            // the low word's bits so far (without the top one of a 32-bit quotient) are all the sign's opposite
     always_ff @(posedge clk) eq <= it ? ih || eq && q != sgq : dst == D_SETUP || eq;
@@ -458,32 +559,47 @@ module sys_math1 (
         if (div_start) il <= 5'd31;
         else if (it || dst == D_SETUP) {ih, il} <= ix;
         if (rst) dst <= D_IDLE;
-        else if (div_start) dst <= D_SETUP;
+        else if (div_start) dst <= DVD ? D_H1 : D_SETUP;
         else case (dst)
+            D_H1:    if (ph) dst <= D_H2;
+`ifdef SYS_MATH1_RMW_MUT
+            D_H2:    if (d_go) dst <= D_SETUP;              // (mutant: the wait not given up, everything a clock late)
+`else
+            D_H2:    if (RM1 || d_go) dst <= D_SETUP;
+`endif
             D_SETUP: dst <= D_ITER;
             D_ITER:  if (ic == 6'd0) dst <= D_FIX;
             D_FIX:   dst <= D_WAIT;
-            D_WAIT:  dst <= D_ONE;
+            D_WAIT:  if (w_lo) dst <= D_ONE;
             default: dst <= D_IDLE;
         endcase
     end
 
     // ---- square root (sys_math's own)
-    typedef enum logic [1:0] {S_IDLE, S_ITER, S_WAIT, S_PRE} sstate_t;
-    sstate_t     sst;
     logic [3:0]  sit;                           // index of the next parameter nibble
     logic [33:0] srem;                          // partial remainder, signed
     logic [31:0] sacc;
+    // SQD: 23 clocks from the start until the root may be there: it waits in S_WAIT, written again and again
+    always_ff @(posedge clk) if (!SQD || rst) s_n <= 5'd0; else if (sqrt_start) s_n <= DVD ? 5'd26 : 5'd23; else if (s_n != 5'd0) s_n <= s_n - 5'd1;
+`ifdef SYS_MATH_SQD_MUT
+    wire         s_due = 1'b1;                              // (mutant: not waited for)
+`else
+    wire         s_due = s_n == 5'd0 && (!DVD || d_go);
+`endif
     // (the root waits for the two clks in which the divider's results went to the RAM of sys_math)
 `ifdef SYS_MATH1_SFREE_MUT
     wire         s_free = dst != D_WAIT;                    // (mutant: for the remainder's alone)
 `else
-    wire         s_free = dst != D_FIX && dst != D_WAIT;
+    wire         s_free = (RM1 || dst != D_FIX) && dst != D_WAIT;       // (RM1: D_WAIT is both clks)
 `endif
-    wire         s_fin = sst == S_WAIT && s_free && !sqrt_start;
-    logic [3:0]  nib;
-    wire  [3:0]  sit_n = sst == S_ITER ? sit - 4'd1 : sit;
-    sys_ram_w32r4 #(.AW(1)) u_par (.clk, .we(w32e && wa[3:1] == 3'b111), .waddr(wa[0]), .wdata, .raddr(sit_n), .rdata(nib));
+    wire         s_fin = sst == S_WAIT && s_free && !sqrt_start && s_due;
+`ifdef SYS_MATH1_NPS_MUT
+    wire         s_it = sst == S_ITER;                      // (mutant: a nibble of NUM's taken)
+`else
+    wire         s_it = sst == S_ITER && !nf;
+`endif
+    wire  [3:0]  nib = npq;
+    assign       sit_n = s_it ? sit - 4'd1 : sit;
     function automatic logic [33:0] sq_step(input logic [33:0] rr, input logic [31:0] qq, input logic [1:0] pair);
         logic [33:0] op;
         op = rr[33] ? {qq, 2'b11} : ~{qq, 2'b01};
@@ -494,7 +610,7 @@ module sys_math1 (
     wire  [33:0] r2 = sq_step(r1, q1, nib[1:0]);
     always_ff @(posedge clk)
         if (sqrt_start) begin srem <= '0; sacc <= '0; end
-        else if (sst == S_ITER) begin srem <= r2; sacc <= {q1[30:0], !r2[33]}; end
+        else if (s_it) begin srem <= r2; sacc <= {q1[30:0], !r2[33]}; end
 
     // ---- the committed results: which bank, whether 0, and what the read adds
     logic        bq, br, bs, cq, cr, cs;        // bank and "reads 0" of the quotient, the remainder, the root
@@ -518,7 +634,7 @@ module sys_math1 (
             end
             case (sst)
                 S_PRE: sst <= S_ITER;
-                S_ITER: begin sit <= sit_n; if (sit == 4'd0) sst <= S_WAIT; end
+                S_ITER: begin sit <= sit_n; if (s_it && sit == 4'd0) sst <= S_WAIT; end
                 default: ;
             endcase
             if (s_fin) begin bs <= !bs; cs <= 1'b0; sqrtcnt[15] <= 1'b0; sst <= S_IDLE; end
@@ -539,9 +655,19 @@ module sys_math1 (
     logic [31:0] qw, lw, hw;
     sys_ram_mix #(.WW(1), .WR(32), .AB(8)) u_quo (.clk, .we(it || dst == D_SETUP), .waddr({1'b0, !bq, ic}), .wdata(q_d),
         .raddr({!(rq && !(ra[0] && q_m0)), bq, rq && ra[0]}), .rdata(qw));      // (without a read no RAM's address follows ra)
-    sys_ram #(.W(32), .AW(3)) u_res_l (.clk, .we(dst == D_WAIT || sst == S_WAIT), .waddr(dst == D_WAIT ? {2'b00, !br} : {2'b01, !bs}),
-        .wdata(dst == D_WAIT ? sum[31:0] : sacc), .raddr({!(rs || rr && !ra[0]), rs, rs ? bs : br}), .rdata(lw));
-    sys_ram #(.W(32), .AW(2)) u_res_h (.clk, .we(dst == D_WAIT), .waddr({1'b0, !br}), .wdata(sum[63:32]), .raddr({!(rr && ra[0]), br}), .rdata(hw));
+    generate if (RM1) begin : g_rm1
+        // {0, root, high word, bank}; {1, ...}: zeros
+        sys_ram #(.W(32), .AW(4)) u_res (.clk, .we(dst == D_WAIT || sst == S_WAIT), .waddr(dst == D_WAIT ? {2'b00, !wh, !br} : {3'b010, !bs}),
+            .wdata(dst != D_WAIT ? sacc : wh ? sum[31:0] : sum[63:32]), .raddr({!(rs || rr), rs, rr && ra[0], rs ? bs : br}), .rdata(lw));
+        assign hw = 32'd0;
+        // synthesis translate_off
+        initial if (!DVD) $error("sys_math1: RM1 needs DVD");
+        // synthesis translate_on
+    end else begin : g_rm2
+        sys_ram #(.W(32), .AW(3)) u_res_l (.clk, .we(dst == D_WAIT || sst == S_WAIT), .waddr(dst == D_WAIT ? {2'b00, !br} : {2'b01, !bs}),
+            .wdata(dst == D_WAIT ? sum[31:0] : sacc), .raddr({!(rs || rr && !ra[0]), rs, rs ? bs : br}), .rdata(lw));
+        sys_ram #(.W(32), .AW(2)) u_res_h (.clk, .we(dst == D_WAIT), .waddr({1'b0, !br}), .wdata(sum[63:32]), .raddr({!(rr && ra[0]), br}), .rdata(hw));
+    end endgenerate
 
     // the read's adder: P the words, U the two on the first operand inverted, H the high half inverted, Z nothing
     typedef enum logic [1:0] {R_Z, R_P, R_U, R_H} rsel_t;
@@ -555,7 +681,7 @@ module sys_math1 (
 `endif
     wire         c_lo = q_neg ^ q1n;
     always_ff @(posedge clk) begin
-        sel <= !(rq && !cq || rr && !r0n || rs && !cs) ? R_Z : rr && ra[0] && r_neg ? R_H : rq && q_neg || rr && r_neg ? R_U : R_P;
+        sel <= !(rq && !cq || rr && !r0n || rs && !cs) ? R_Z : !RM1 && rr && ra[0] && r_neg ? R_H : rq && q_neg || rr && r_neg ? R_U : R_P;
         cin <= rq && !cq && c_lo && (!ra[0] || q_eq);
     end
     wire  [31:0] o1 = sel == R_P ? qw | lw : sel == R_U ? ~(qw | lw) : 32'd0;

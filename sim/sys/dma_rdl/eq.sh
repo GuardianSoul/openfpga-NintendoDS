@@ -2,6 +2,8 @@
 # sim/sys/dma_rdl/eq.sh [OLD_REF]   sys_dma RDL (the count's decrement in logic) against the DSP block's version, register by register
 # (yosys, unbounded: equiv_simple / equiv_induct), with the card's parameters and with 16-bit pairs on; RDL 0 against OLD_REF's file;
 # then DMA_RDL_MUT, which must leave points unproven.
+# Stale since 4a1835f02: OLD has no port hb_run, so every case stops with "Can't match gate port". sim/ds/addreg_eq.py dma dma-inv proves the present
+# form of the count (one adder for the row's count, too) against the source before it.
 set -u; cd "$(dirname "$0")/../../.."; O=build/dma_rdl; mkdir -p $O; old=${1:-7cd92426b}
 Y=${YOSYS:-build/tools/oss-cad-suite/bin/yosys}; dep="rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv rtl/ds/nds_ram.sv rtl/sys/sys_ram.sv"
 git show "$old:rtl/sys/sys_dma.sv" > $O/old.sv; cp rtl/sys/sys_dma.sv $O/new.sv; bad=0

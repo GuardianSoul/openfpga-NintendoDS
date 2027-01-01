@@ -71,7 +71,7 @@ module tb_cmd_eq;
         code = pick();
         write(32'hF800_1000, {16'h6F6B, 13'd0, code}); read(32'hF800_1000); n_tgt = n_tgt + 1;
     endtask
-    static reg [15:0] cmds [0:11] = '{16'h0000, 16'h0010, 16'h0011, 16'h0080, 16'h0082, 16'h008A, 16'h008F, 16'h0090, 16'h00A0, 16'h00A4, 16'h00B0, 16'h1234};
+    static reg [15:0] cmds [0:13] = '{16'h0000, 16'h0010, 16'h0011, 16'h0080, 16'h0082, 16'h008A, 16'h008F, 16'h0090, 16'h00A0, 16'h00A4, 16'h00B0, 16'h00B1, 16'h00B2, 16'h1234};
     initial begin #400ms; $display("FAIL: timeout, %0d host, %0d target, %0d differing", n_cmd, n_tgt, bad); $finish; end
     initial begin
         if (!$value$plusargs("seed=%d", seed)) seed = 1;
@@ -81,7 +81,7 @@ module tb_cmd_eq;
         setup_done = 1; answer(); setup_done = 0;
         repeat (3000) begin
             case (pick() % 8)
-                0, 1, 2, 3: host(cmds[pick() % 12]);
+                0, 1, 2, 3: host(cmds[pick() % 14]);
                 4: begin tgt_off = pick(); tgt_bridge = pick(); tgt_len = pick(); tgt_read = 1; repeat (2) @(negedge clk); tgt_read = 0; answer(); end
                 5: begin read(32'hF800_0000 | ((pick() % 20) << 2)); read(32'hF800_1000 | ((pick() % 20) << 2)); end
                 6: begin write(32'hF800_2000 | ((pick() % 256) << 2), pick()); read(32'hF800_2000 | ((pick() % 256) << 2)); end

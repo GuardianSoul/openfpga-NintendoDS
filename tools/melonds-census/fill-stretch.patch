@@ -1,0 +1,34 @@
+# Fill + Stretch, the reference for gpu3d_gxeng F230S (docs/results/fill-stretch-20261231): the DS's 192 lines, 192/230 in the clip matrix alone, while
+# g_fills_opt (tb_geom --fills, or env FILLS=1) is on beside g_fill_opt. patch -p1 after fill230-reads.patch.
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -727,10 +727,12 @@
+ 
+ }
+ // Fill Screen: the caller's wish, and as the last swap found it
++int g_fills_opt = getenv("FILLS") ? atoi(getenv("FILLS")) : 0;       // Fill + Stretch: the DS's 192 lines, 192/230 in the matrix alone
+ int g_fill_opt = getenv("FILL3D") ? atoi(getenv("FILL3D")) : 0;
+ namespace melonDS
+ {
+ static bool FillOn = false;                      // as the last swap found it: the lists' lines are the DS's + 19
++static bool FillS = false;
+ static bool FillB = false, FillBGo = false;      // as the last BEGIN found it, and that its corners' y is 192/230 of the DS's
+ 
+ static bool FillGo(const s32* p, const u32* v)
+@@ -2264,7 +2266,7 @@
+             NumConsecutivePolygons = 0;
+             LastStripPolygon = NULL;
+             CurPolygonAttr = PolygonAttr;
+-            FillB = FillOn; FillBGo = FillGo(ProjMatrix, Viewport);
++            FillB = FillOn && !FillS; FillBGo = !FillS && FillGo(ProjMatrix, Viewport);
+             break;
+ 
+         case 0x41: // end polygons
+@@ -2714,6 +2716,7 @@
+             NumOpaquePolygons = 0;
+ 
+             FlushRequest = 0;
++            FillS = g_fills_opt != 0;
+             if (FillOn != (g_fill_opt != 0)) { FillOn = g_fill_opt != 0; ClipMatrixDirty = true; }
+         }
+     }

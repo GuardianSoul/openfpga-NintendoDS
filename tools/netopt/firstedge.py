@@ -18,7 +18,7 @@ in which a witness says that none of them changed at the edge before are left ou
 value, a pin must be known (a write port's data and address only where its enable is not known 0).
 A register that is a launch register of the constraint itself, and keeps its value through a cell or two in front of its own input, is
 known there when only its own output is unknown: that way is some nanoseconds long at most. The check counts its cells (SHORT).
-FACTS lists the states that settle.py cannot prove by itself and that a reading of the RTL shows to be settled as well, each with the reason.
+FACTS lists the states that settle.py cannot prove by itself and that are settled as well, each with the reason; facts.py proves them.
 ONE names state machines with one register a state: that at most one state is on is proven here first (by induction, ABC), and then the states
 with two on, which would need no answer, are left out.
 IDLE names registers that load in every clock, asked or not, and may take anything at such an edge because nothing reads them then. That is not
@@ -38,26 +38,63 @@ def bdd(lim):
     """a BDD whose cache is held to six million entries, about 1 GB: BDD's own limit, eight for each node, let a worker grow to 4 GB"""
     B = BDD(lim); B.mlimit = min(B.mlimit, 6000000); return B
 FAB = r'\|u_fab\|(addr|be|wdata|we|cpu)\b'
-FACTS = [                                                                 # launch registers, state, why they stood still at the edge before
-    (FAB, {'u_fab|st.S_DONE': 1, 'u_fab|mst.00': 0}, "a DMA unit's access in S_DONE: its request loaded on the way into S_GO at the latest (only an "
-     "ARM9 block read of palette or OAM, nds_fabric bs_po, moves addr on the way into S_DONE)"),
-    (FAB, {'u_io|vc_wait': 1}, "a write of VRAMCNT that nds_io holds until the VRAM's write buffer is empty: the fabric waits for the answer in S_WAIT"),
-    (FAB, {'u_io|snd_wait': 1}, "nds_io waits for the sound unit's or the WiFi block's answer, and the fabric for nds_io's in S_WAIT"),
-    (FAB, {'u_io|gx_wait': 1, 'u_fab|pk': 0}, "nds_io waits for the 3D engine's answer, and the fabric for nds_io's in S_WAIT (pk: a parked read, which it does not wait for)"),
-    (r'\|u_front\|(ep_sx|ep_neg|ps_neg|ps_ylen|ps_xlen)\b', {'u_front|g_dsep.u_epdiv|busy': 1}, "the coverage divider runs: its operands were taken two clocks "
+FACTS = [                                                                 # launch registers, state (by each set of names it can have; the first that is there), why they stood still at the edge before
+    (FAB, [{'u_fab|st.S_DONE': 1, 'u_fab|mst.00': 0}, {'u_fab|st.S_DONE': 1, 'u_fab|mst[1]': 0, 'u_fab|mst[0]': 0}], "a DMA unit's access in S_DONE: its request loaded on the way into S_GO at the latest (only a "
+     "CPU's block read of palette or OAM, nds_fabric bs_po, moves addr on the way into S_DONE)"),
+    (FAB, [{'u_io|vc_wait': 1}], "a write of VRAMCNT that nds_io holds until the VRAM's write buffer is empty: the fabric waits for the answer in S_WAIT"),
+    (FAB, [{'u_io|snd_wait': 1}], "nds_io waits for the sound unit's or the WiFi block's answer, and the fabric for nds_io's in S_WAIT"),
+    (FAB, [{'u_io|gx_wait': 1, 'u_fab|pk': 0}], "nds_io waits for the 3D engine's answer, and the fabric for nds_io's in S_WAIT (pk: a parked read, which it does not wait for)"),
+    (r'\|u_front\|(ep_sx|ep_neg|ep_sub|ep_ylen|ed_den|ps_neg|ps_ylen|ps_xlen)\b', [{'u_front|g_dsep.%su_epdiv|busy' % x: 1} for x in ('', 'g_epd.', 'g_epc.')], "the coverage divider runs: its operands were taken two clocks "
      "ago or more and hold until it is done (twoclock.py proves it in every netlist build)"),
-    (FAB, {'u_vram|st.S_CRES': 1}, "the VRAM unit works on a CPU's or a DMA unit's request: the fabric waits for its answer in S_WAIT"),
-    (FAB, {'g_wifi_store.wl_busy': 1}, "a WiFi access is on its way to its words behind the VRAM's port: the fabric waits for its answer in S_WAIT"),
-    (FAB, {'g_gba.u_gba|st.G_SV': 1}, "a GBA slot access is on its way to the save behind the VRAM's port: the fabric waits for its answer in S_WAIT"),
-    (FAB, {'g_gba.u_gba|st.G_ER': 1}, "the slot's flash erases a sector of that save: the fabric waits for its answer in S_WAIT"),
+    (FAB, [{'u_vram|st.S_CRES': 1}], "the VRAM unit works on a CPU's or a DMA unit's request: the fabric waits for its answer in S_WAIT"),
+    (FAB, [{'g_wifi_store.wl_busy': 1}], "a WiFi access is on its way to its words behind the VRAM's port: the fabric waits for its answer in S_WAIT"),
+    (FAB, [{'g_gba.u_gba|st.G_SV': 1}], "a GBA slot access is on its way to the save behind the VRAM's port: the fabric waits for its answer in S_WAIT"),
+    (FAB, [{'g_gba.u_gba|st.G_ER': 1}], "the slot's flash erases a sector of that save: the fabric waits for its answer in S_WAIT"),
 ]
-ONE = [('u_vram|st.', 'S_IDLE'), ('u_fab|st.', 'S_IDLE')]                                         # state machines (their registers' prefix, the state stored inverted), proven below
+ONE = [('u_vram|st.', 'S_IDLE'), ('u_fab|st.', 'S_IDLE'), ('g_gba.u_gba|st.', 'G_IDLE'), ('g_gba.u_gba|fs.', 'F_IDLE')]                                         # state machines (their registers' prefix, the state stored inverted), proven below
 IDLE = [                                                                  # registers, block outputs, the states in which they are read, why
     (r'\|u_vram\|(res_q|rb_col)\b', r'\|u_vram\|rb_rtl_0\|', ('u_vram|st.S_GRES', 'u_vram|st.S_CRES', 'u_vram|st.S_WRES', 'u_vram|st.S_POST', 'u_vram|st.S_RBLK', 'u_vram|st.S_RFIL'),
      "the VRAM's address resolver and the read line's word load in every clock of S_IDLE, asked or not"),
     (r'\|u_sys\|(ff_or|lane_q|rw_g)\b', None, ('u_io|io_ack',), "nds_sys loads its read word in every clock, asked or not"),
 ]
 def plain(n): return short(n)
+def shortnames(N):
+    """{short name: output net} of every register"""
+    return {re.sub(r'~I$', '', plain(n)): N.res(c['ports']['q'][0])[0] for n, c in N.cells.items() if c['type'] == 'dffeas'}
+def net(named, t):
+    """the output net of the one register whose name ends in t"""
+    x = [q for n, q in named.items() if n == t or n.endswith('|' + t)]; return x[0] if len(x) == 1 else None
+class Still:
+    """no launch register is changing"""
+    def unknown(self, S, b, sig): return False
+def onestate(R, named, t0):
+    """the state machines of ONE of which at most one state is on, proven from power-up on: [{register: its value when on}]. All are assumed before an edge
+    and each is looked at after it (the GBA slot's goes by its flash's state); one that fails is taken off and the rest is asked again"""
+    N = R.N; got = []; cells = {N.res(c['ports']['q'][0])[0]: n for n, c in N.cells.items() if c['type'] == 'dffeas'}
+    for pre, r0 in ONE:
+        G = {q: 0 if n.endswith('|' + pre + r0) else 1 for n, q in named.items() if ('|' + n).rsplit('|' + pre, 1)[0] != '|' + n and '|' not in ('|' + n).rsplit('|' + pre, 1)[1]}
+        if len(G) < 2 or list(G.values()).count(0) != 1: print('  (no state machine %s in this netlist)' % pre); continue
+        clear = {tuple(N.res(N.cells[cells[q]]['ports'][p][0]) for p in ASYNC_PORTS['dffeas'] if p in N.cells[cells[q]]['ports'] and N.res(N.cells[cells[q]]['ports'][p][0])[0] not in CONST) for q in G}
+        got.append((pre, G, len(clear) == 1 and {N.cells[cells[q]]['params'].get('power_up', 'low') for q in G} <= {'low'}))
+    good = [(pre, G) for pre, G, ok in got if ok]
+    while good:
+        A = AIG(); e = Eval(R, Still(), None, A, {}, frozenset(), frozenset(), False, None, None); f = 1; bad = []
+        def pairs(x): return [(x[i], x[j]) for i in range(len(x)) for j in range(i)]
+        for pre, G in good:
+            for a, b in pairs([e.var(q)[0 if v else 1] for q, v in G.items()]): f = A.AND(f, A.NOT(A.AND(a, b)))
+        for pre, G in good:
+            two = 0
+            for a, b in pairs([whole(e, R, cells[q])[0 if v else 1] for q, v in G.items()]): two = A.OR(two, A.AND(a, b))
+            g = A.AND(f, two)
+            if g != 0 and cec(A, g, 0, 300) is not True: bad.append(pre)
+        if not bad: break
+        good = [x for x in good if x[0] not in bad]
+    for pre, G, ok in got: print('  %s: %d states, at most one of them on: %s, %.0fs' % (pre, len(G), 'proven' if pre in dict(good) else 'NOT proven', time.time() - t0), flush=True)
+    return [G for pre, G in good]
+def names():
+    """what the check goes by, for names.py: (text, the sets of registers of which one must be there: ends of names)"""
+    return [('state: ' + why.split(':')[0], [list(cube) for cube in cubes]) for rx, cubes, why in FACTS] + [('state machine', [[pre + r0]]) for pre, r0 in ONE] + \
+           [('reading states: ' + why, [list(st)]) for rx, bl, st, why in IDLE]
 def model(A, f):
     """values of the variables that make f 1, found by ABC's SAT solver, without those that f does not need then: {variable's literal: 0 or 1}"""
     ins = sorted(A.support(f)); st = [f >> 1]; seen = set(); order = []
@@ -99,35 +136,12 @@ def main(argv):
         if not own: continue
         key = (sig, k[0]) if N.cells[k[0]]['type'] == 'dffeas' else (sig, None, N.res(s), offnet(R, k[0], k[1]))
         units.setdefault(key, set()).update(own); at.setdefault(key, []).append(k)
-    named = {}                                                            # short name -> net, for the facts
-    for n, c in N.cells.items():
-        if c['type'] == 'dffeas': q = N.res(c['ports']['q'][0])[0]; named[re.sub(r'~I$', '', plain(n))] = q
-    def netof(t):
-        x = [q for n, q in named.items() if n == t or n.endswith('|' + t)]; return x[0] if len(x) == 1 else None
-    class Still:
-        """no launch register is changing"""
-        def unknown(self, S, b, sig): return False
-    one = []                                                              # state machines of which at most one state is on: [{register: its value when on}]
-    for pre, r0 in ONE:
-        G = {q: 0 if n.endswith('|' + pre + r0) else 1 for n, q in named.items() if ('|' + n).rsplit('|' + pre, 1)[0] != '|' + n and '|' not in ('|' + n).rsplit('|' + pre, 1)[1]}
-        cells = {N.res(c['ports']['q'][0])[0]: n for n, c in N.cells.items() if c['type'] == 'dffeas'}
-        if len(G) < 2 or list(G.values()).count(0) != 1: print('  (no state machine %s in this netlist)' % pre); continue
-        clear = {tuple(N.res(N.cells[cells[q]]['ports'][p][0]) for p in ASYNC_PORTS['dffeas'] if p in N.cells[cells[q]]['ports'] and N.res(N.cells[cells[q]]['ports'][p][0])[0] not in CONST) for q in G}
-        up = {N.cells[cells[q]]['params'].get('power_up', 'low') for q in G}
-        A = AIG(); vid = {}; e = Eval(R, Still(), None, A, vid, frozenset(), frozenset(), False, None, None); f = 1
-        for G2 in (list(G.items()),):
-            on = [e.var(q)[0 if v else 1] for q, v in G2]; nx = [whole(e, R, cells[q])[0 if v else 1] for q, v in G2]; two = 0
-            for i in range(len(G2)):
-                for j in range(i): f = A.AND(f, A.NOT(A.AND(on[i], on[j]))); two = A.OR(two, A.AND(nx[i], nx[j]))
-            f = A.AND(f, two)
-        ok = len(clear) == 1 and up <= {'low'} and (f == 0 or cec(A, f, 0, 300) is True)
-        print('  %s: %d states, at most one of them on: %s, %.0fs' % (pre, len(G), 'proven' if ok else 'NOT proven', time.time() - t0), flush=True)
-        if ok: one.append(G)
+    named = shortnames(N); netof = lambda t: net(named, t); one = onestate(R, named, t0)
     facts = []
-    for rx, cube, why in FACTS:
-        c = {netof(t): v for t, v in cube.items()}
-        if None in c: print('  (not in this netlist: %s)' % ', '.join(cube)); continue
-        facts.append((re.compile(rx), c))
+    for rx, cubes, why in FACTS:
+        got = [c for c in ({netof(t): v for t, v in cube.items()} for cube in cubes) if None not in c]
+        if not got: print('  (not in this netlist: %s)' % ' or '.join(', '.join(cube) for cube in cubes)); continue
+        facts.append((re.compile(rx), got[0]))
     def case(key):
         """(the witnesses all off, the cubes of the facts that hold for all its launch registers, its own output if that is one of them)"""
         U = units[key]; q = N.res(N.cells[key[1]]['ports']['q'][0])[0] if len(key) == 2 else None; V = [b for b in U if b != q]
@@ -205,7 +219,9 @@ def main(argv):
         if more is None: return key, None
         for lim, bo in ((LIM, False), (LIM, True), (0, False), (10 * LIM, False), (10 * LIM, True)):
             if not lim:                                                   # ABC, before ten times the size
-                A = AIG(); vid = {}; e = ev(key, cs, A, vid, False, more); f = unk(e, key, A, cs[1]); r = True if f == 0 else cec(A, f, 0, 120)
+                A = AIG(); vid = {}
+                try: e = ev(key, cs, A, vid, False, more); f = unk(e, key, A, cs[1]); r = True if f == 0 else cec(A, f, 0, 120)
+                except MemoryError: why = 'not decided: over the memory limit'; A.free(); continue          # (it ended the whole run, and the message said a path had failed)
                 if r or (r is False and len(key) == 2 and cs[0] and notread(key, cs)): return key, None
                 if r is False:
                     names = {A.vars[v]: n for n, v in vid.items() if v in A.vars}; m = model(A, f); out = ['%s=%d' % (plain(g)[-46:], v) for g, v in sorted(dict(more).items())]

@@ -358,6 +358,7 @@ core_top ic (
 
     // physical connections
     //
+    .cnt74                  ( count[18:0] ),
     .clk_74a                ( clk_74a ),
     .clk_74b                ( clk_74b ),
 

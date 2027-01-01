@@ -69,7 +69,7 @@ module tb_ring_wait #(parameter integer W0 = 0, RA = 0, HOTR = 0, CAPF = 0, WF_H
   // ---- the ring, a raster (a line every +rast clocks at most, 6 clocks a pixel at least) and a display
   logic frame_go = 0, l3d_go = 0, px_valid = 0; logic [7:0] l3d_line = 0, l3d_raddr = 0, px_x = 0, px_y = 0; logic [22:0] px_color = 0; wire [22:0] l3d_rdata; wire [8:0] y_lim; wire l3d_have; wire [3:0] st_busy;
   function automatic logic [22:0] pix(input int f, input int y, input int x); logic [31:0] h = 32'(f) * 32'h9E3779B1 ^ 32'(y) * 32'h85EBCA6B ^ 32'(x) * 32'hC2B2AE35; return h[22:0] ^ h[31:9]; endfunction
-  nds_g3d_ring #(.LEAD(192), .YLAG(2), .RPRI(1), .WYLD(1), .FENCE(1), .COPY_SHARE(1), .RH_AT(2800)) dut (.clk(clk_sys), .rst, .frame_go, .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata, .y_lim, .l3d_have, .st_busy,
+  nds_g3d_ring #(.LEAD(192), .YLAG(2), .RPRI(1), .WYLD(1), .FENCE(1), .COPY_SHARE(1), .RH_AT(2800)) dut (.clk(clk_sys), .rst, .frame_go, .again(1'b0), .l3d_go, .l3d_line, .l3d_raddr, .l3d_rdata, .y_lim, .l3d_have, .st_busy,
     .r_go(9'd0), .fp_line(8'd0), .fp_act(1'b0), .ll_rd(), .ll_slot(), .ll_x(), .ll_ack(1'b0), .ll_q(23'd0), .px_valid, .px_x, .px_y, .px_color, .rg_wreq, .rg_waddr, .rg_wdata, .rg_wack(rg_go),
     .rg_rreq, .rg_hurry, .rg_raddr, .rg_rack, .rg_rvalid, .rg_rdata(ws_d), .rg_wfill(bw_fill), .rg_wpcnt(9'(bw_pcnt_x)), .rg_wdrained(bw_empty));
   integer ry = 192, rx = 0, rt = 0; logic rgap = 0;       // the raster's line and pixel

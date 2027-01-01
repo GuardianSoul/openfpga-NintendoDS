@@ -32,11 +32,26 @@ module tb_snd_eq;
 `else
     localparam bit PW0 = 1'b0;
 `endif
-    sound #(.CAPTURE(CAP), .CAP_DS(CDS), .PAN_W0(PW0)) u_new (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
+`ifdef SND_EQ_RUN1
+    localparam bit R1 = 1'b1;    // SND_DEFS=SND_EQ_RUN1: the new engine alone with RUN1 (the run state in one M10K)
+`else
+    localparam bit R1 = 1'b0;
+`endif
+`ifdef SND_EQ_CARD               // SND_DEFS=SND_EQ_CARD: both engines as the Pocket build has them (core_top_ds SND_*, GL_CUT 8, NO_MIR 8)
+    sound #(.NM(1'b1), .TM(63), .BUSY_RAM(1'b1), .CAPTURE(1'b1), .CAP_DS(1'b1), .HOLD_DS(2), .SHORT_DS(1'b1), .LAST_DS(1'b1), .PAN_W0(1'b1), .RUN1(R1)) u_new (
+`else
+    sound #(.CAPTURE(CAP), .CAP_DS(CDS), .PAN_W0(PW0), .RUN1(R1)) u_new (
+`endif
+        .clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
         .reg_ack(n_reg_ack), .reg_rdata(n_reg_rdata), .mem_req(n_mem_req), .mem_we(n_mem_we), .mem_addr(n_mem_addr),
         .mem_wdata(n_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(n_out_valid), .out_pre(n_out_pre), .out_l(n_out_l),
         .out_r(n_out_r), .dac_l(n_dac_l), .dac_r(n_dac_r), .overrun(n_overrun), .late(n_late));
-    old_sound #(.CAPTURE(CAP), .CAP_DS(CDS)) u_old (.clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
+`ifdef SND_EQ_CARD
+    old_sound #(.NM(1'b1), .TM(63), .BUSY_RAM(1'b1), .CAPTURE(1'b1), .CAP_DS(1'b1), .HOLD_DS(2), .SHORT_DS(1'b1), .LAST_DS(1'b1), .PAN_W0(1'b1)) u_old (
+`else
+    old_sound #(.CAPTURE(CAP), .CAP_DS(CDS)) u_old (
+`endif
+        .clk, .ce, .rst, .tick, .power(1'b1), .reg_req, .reg_we, .reg_size, .reg_addr, .reg_wdata,
         .reg_ack(o_reg_ack), .reg_rdata(o_reg_rdata), .mem_req(o_mem_req), .mem_we(o_mem_we), .mem_addr(o_mem_addr),
         .mem_wdata(o_mem_wdata), .mem_ack, .mem_rvalid, .mem_rdata, .out_valid(o_out_valid), .out_pre(o_out_pre), .out_l(o_out_l),
         .out_r(o_out_r), .dac_l(o_dac_l), .dac_r(o_dac_r), .overrun(o_overrun), .late(o_late));
@@ -55,7 +70,12 @@ module tb_snd_eq;
             2'd0: begin                     // SOUNDxCNT: formats 0-3, repeat modes, start often
                 v[31] = ($urandom % 3) != 0; v[28:27] = $urandom % 4; v[30:29] = ($urandom % 2) ? 2'd2 : $urandom % 4;
             end
-            2'd1: v = {7'd0, 6'($urandom), 17'($urandom), 2'd0};   // SAD in a small window
+            2'd1: begin
+                v = {7'd0, 6'($urandom), 17'($urandom), 2'd0};   // SAD in a small window
+`ifdef SND_EQ_CARD
+                v[25] = ($urandom % 8) != 0;                     // (in main RAM: below it NM plays silence)
+`endif
+            end
             2'd2: v = {$urandom % 16'd24, 16'hF000 | 16'($urandom)};   // PNT small, fast timer
             default: v = ($urandom % 8 == 0) ? 32'd0 : ($urandom % 8 == 0) ? $urandom % (1 << 21) : $urandom % 512;   // LEN: sometimes 0 or full width
         endcase
@@ -73,6 +93,8 @@ module tb_snd_eq;
     end
 
     int unsigned cyc = 0, tcnt = 0, gap = 0;
+    logic w_all, w_mix;
+    logic [36:0] w_nib;
     always @(negedge clk) begin
         cyc++;
         // outputs, compared before every edge
@@ -87,8 +109,13 @@ module tb_snd_eq;
         end
         // the engine state too (the outputs alone hide a sample's low bits behind the mixer's >> 10 and the
         // master volume's >> 15): state, entry, the working set's live fields and the mixer, every cycle
-        if (!rst && (u_new.st !== u_old.st || u_new.ent !== u_old.ent || u_new.w4[31:0] !== u_old.w4[31:0] ||
-            u_new.w5[38:0] !== u_old.w5[38:0] || u_new.w6[36:0] !== u_old.w6[36:0] || u_new.w7[23:0] !== u_old.w7[23:0] ||
+        // (RUN1: the words from the load's end to the store's first clock, w7 and the sample in S_MIX too; elsewhere they are on their way. w6[31:29],
+        // which only RUN1 loads, in S_ITC, their one reader)
+        w_all = !R1 || (u_old.st inside {u_old.S_CH, u_old.S_RETAG, u_old.S_FILL, u_old.S_ITA, u_old.S_ITB, u_old.S_ITC, u_old.S_CAP, u_old.S_CAPA, u_old.S_CFL, u_old.S_STORE});
+        w_mix = w_all || u_old.st == u_old.S_MIX;
+        w_nib = !R1 || u_old.st == u_old.S_ITC ? '0 : 37'(3'd7) << 29;
+        if (!rst && (u_new.st !== u_old.st || u_new.ent !== u_old.ent || (w_mix && u_new.w4[31:16] !== u_old.w4[31:16]) || (w_all && (u_new.w4[15:0] !== u_old.w4[15:0] ||
+            u_new.w5[38:0] !== u_old.w5[38:0] || ((u_new.w6[36:0] ^ u_old.w6[36:0]) & ~w_nib) !== '0)) || (w_mix && u_new.w7[23:0] !== u_old.w7[23:0]) ||
             u_new.accl !== u_old.accl || u_new.accr !== u_old.accr)) begin
             bad++; nint++;
             if (nint <= 3) $display("cycle %0d: engine state differs: st %0d/%0d ent %0d/%0d w4 %h/%h w5 %h/%h w6 %h/%h w7 %h/%h",

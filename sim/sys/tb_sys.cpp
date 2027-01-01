@@ -1,6 +1,7 @@
 // System blocks test bench (docs/system-blocks.md): nds_sys in Verilator
 // against the melonDS-derived golden model (golden_sys.h).
-//   Vnds_sys [--seed N] [--only div,sqrt,timers,ipc,irq,dma] [--scale K]
+//   Vnds_sys [--seed N] [--only div,sqrt,timers,ipc,irq,dma] [--scale K] [--sqd] [--dvd] [--ipc-ds] [--ipc-rows CSV]
+// --ipc-rows: the DS's ipcsnd_ipc.csv (sw/hwref/ipcsnd): its steps again here, and every word and IPCFIFOCNT as in its rows
 // Every register read is compared on the cycle it is made. Timer, IPC and
 // IRQ runs also compare both IRQ lines every cycle. DMA runs compare the
 // memory written (per address, in order), every channel's registers and IF.
@@ -10,8 +11,11 @@
 #include "golden_sys.h"
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 
@@ -61,7 +65,7 @@ static int mem_lat_max = 2;
 static u32 ext9 = 0, ext7 = 0;
 
 static void eval_edge() {
-    top->tick = cyc & 1;
+    top->tick = cyc & 1; top->ph = cyc & 1;
     top->irq_ext9 = ext9; top->irq_ext7 = ext7;
     top->clk = 0; top->eval();
     top->clk = 1; top->eval();
@@ -130,7 +134,7 @@ static void step(bool req = false, u32 cpu = 0, bool we = false, u32 be = 0, u32
     }
     if (!io_by_dma) {
         top->io_req = req; top->io_pre = req; top->io_tmr = req && ((addr >> 12) & 0x1FF) == 0 && ((addr >> 4) & 0xFF) == 0x10; top->io_cpu = cpu; top->tmr_oh = (req && we && ((addr >> 12) & 0x1FF) == 0 && ((addr >> 4) & 0xFF) == 0x10) ? 1u << ((cpu << 2) | ((addr >> 2) & 3)) : 0; top->io_we = we; top->io_be = be;
-        top->io_addr = addr >> 2; top->io_wdata = wd;
+        top->io_addr = addr >> 2; if (req) top->io_wdata = wd;      // (held after a write: nds_fabric S_WAIT)
     }
     eval_edge();
     if (io_by_dma) { fill_pending = true; fill_data = top->io_rdata; }
@@ -149,6 +153,7 @@ static u32 io(u32 cpu, u32 addr, bool we, u32 be = 0xF, u32 wd = 0, bool check =
     if (we && addr >= 0x100 && addr < 0x110) tmr_wcyc[cpu * 4 + (addr - 0x100) / 4] = n;
     step(true, cpu, we, be, addr, wd);
     u32 r = top->io_rdata;
+    if (we && (addr & 0xFFF) >= 0x290 && (addr & 0xFFF) < 0x298) step();       // (no two requests on two clocks running: the divider takes NUM a clock later)
     if (!we && check) CHECK(r == g, "ARM%d read %07x: rtl %08x gold %08x", cpu ? 7 : 9, addr, r, g);
     return r;
 }
@@ -196,7 +201,7 @@ static void test_sqrt(int n) {
     io(0, 0x2B0, true, 0x3, 1);
     io(0, 0x2B8, true, 0xF, 1);
     io(0, 0x2BC, true, 0xF, 0x40000000);
-    idle(28);
+    idle(G.dvd ? 32 : 28);
     u32 boundary_root = io(0, 0x2B4, false);
     CHECK(boundary_root == 0x80000000u, "64-bit sqrt trial overflow: %08x", boundary_root);
     for (int i = 0; i < n; i++) {
@@ -227,7 +232,7 @@ static void test_sqrt(int n) {
             // In 32-bit mode, the high parameter word must be ignored.
             io(0, 0x2B8, true, 0xF, (u32)v);
             io(0, 0x2BC, true, 0xF, mode ? (u32)(v >> 32) : 0xA5A5A5A5u);
-            idle(26);
+            idle(G.dvd ? 30 : 26);
             u32 root = io(0, 0x2B4, false);
             // Independent of the RTL and golden recurrence: the root must
             // bracket v between consecutive squares. The next square is
@@ -370,6 +375,49 @@ static void test_ipc(int n) {
         idle(rnd(3));
     }
     cmp_irq = false;
+}
+
+// ipcsnd's part ipc (sw/hwref/ipcsnd/main.c ipc(), fifo_op()): the same register accesses, against the rows of a run on the DS
+static void ipc_rows(const char* file) {
+    phase = "ipc rows"; int rows = 0;
+    std::map<std::string, std::string> want;
+    std::ifstream f(file); std::string l;
+    while (std::getline(f, l)) if (l.size() > 2 && isdigit(l[0])) {
+        std::vector<std::string> c; std::stringstream ss(l); std::string x; while (std::getline(ss, x, ',')) c.push_back(x);
+        want[c[0] + "," + c[1] + "," + c[2]] = c[4] + "," + c[5] + "," + c[6] + "," + c[7];
+    }
+    static const char* const name[] = { "fill", "w1", "w3", "w17", "full17", "clr", "w3_clr", "unread_clr", "clr_w1", "off" };
+    for (u32 tx : { 0u, 1u }) {
+        const u32 rx = tx ^ 1; u32 r[24] = {};
+        auto cnt = [&](u32 c, u32 v) { io(c, 0x184, true, 0x3, v); idle(9); };
+        auto push = [&](u32 n, u32 v) { for (u32 i = 0; i < n; i++) { io(tx, 0x188, true, 0xF, v + i); idle(9); } };
+        auto take = [&](u32 n) { for (u32 i = 0; i < n; i++) { r[i] = io(rx, 0x100000, false); idle(9); } };
+        cnt(0, 0xC008); cnt(1, 0xC008);
+        for (u32 rep = 0; rep < 2; rep++) for (u32 c = 0; c < 10; c++) {
+            const u32 v = 0xA0000000u | (tx ? 7u : 9u) << 24 | (rep + 1) << 16 | c << 8;
+            cnt(tx, 0xC008); cnt(rx, 0xC000);
+            push(16, v | 0xF0); take(16);
+            switch (c) {
+                case 1: push(1, v); take(1); break;
+                case 2: push(3, v); take(3); break;
+                case 3: for (int i = 0; i < 17; i++) { push(1, v + i); take(1); } break;
+                case 4: push(17, v); take(16); break;
+                case 5: cnt(tx, 0xC008); break;
+                case 6: push(3, v); take(3); cnt(tx, 0xC008); break;
+                case 7: push(3, v); take(2); cnt(tx, 0xC008); break;
+                case 8: push(3, v); take(3); cnt(tx, 0xC008); push(1, v + 8); take(1); break;
+                case 9: push(3, v); take(1); cnt(rx, 0x4000); break;
+            }
+            take(3);
+            u32 n = io(rx, 0x184, false) & 0xFFFF;
+            char got[64]; snprintf(got, sizeof got, "%08x,%08x,%08x,%04x", r[0], r[1], r[2], n);
+            char key[32]; snprintf(key, sizeof key, "%d,%s,%u", tx ? 7 : 9, name[c], rep);
+            CHECK(want.count(key) && want[key] == got, "%s: %s, the DS %s", key, got, want.count(key) ? want[key].c_str() : "has no such row");
+            rows++;
+            if (c == 9) { cnt(rx, 0xC000); take(2); CHECK(r[0] == v + 1 && r[1] == v + 2, "%s: words lost while off", key); }
+        }
+    }
+    printf("ipc rows: %d compared with %s\n", rows, file);
 }
 
 // ================================================================ IRQ controller
@@ -623,17 +671,23 @@ static void test_dma_random(int n) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    u64 seed = 1; std::string only; int scale = 1;
+    u64 seed = 1; std::string only, rows; int scale = 1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        if (a == "--sqd") G.sqd = true;
+        if (a == "--dvd") G.dvd = true;
+        if (a == "--ipc-ds") gold::ipc_ds = true;
+        if (a == "--ipc-rows" && i + 1 < argc) rows = argv[++i];
         if (a == "--seed" && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 0);
         else if (a == "--only" && i + 1 < argc) only = argv[++i];
         else if (a == "--scale" && i + 1 < argc) scale = atoi(argv[++i]);
     }
     rng.seed(seed);
     top = new Vnds_sys;
+    top->mx_mk = 0xFFFFFFFF;                          // (RG1: the mirror port, unused here)
     top->rst = 1; idle(16); top->rst = 0; idle(2);
     auto want = [&](const char* t) { return only.empty() || only.find(t) != std::string::npos; };
+    if (!rows.empty()) { ipc_rows(rows.c_str()); only = "-"; }
     if (want("div"))    test_div(3000 * scale);
     if (want("sqrt"))   test_sqrt(3000 * scale);
     if (want("div") || want("sqrt")) { test_mathmix(1500 * scale); printf("mathmix: %d roots started on aim\n", mix_hit); }

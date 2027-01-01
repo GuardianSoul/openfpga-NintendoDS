@@ -66,9 +66,28 @@ using namespace melonDS;
 // --swsold: melonDS as it is (the engine's image with GX_SWS_OLD). The counts say how many lists the rule orders differently
 static bool g_swsold = false;
 static u64 g_sws_change = 0, g_sws_order = 0;
+static u32 g_sws_prev = 0;                 // (the last swap's parameter: 0 for a new machine)
+// --fill N: Fill Screen (gpu3d_gxeng FILL; the reference: tools/melonds-census/fill3d.patch, which takes g_fill_opt at a swap as the engine does):
+// 0 off, 1 on, 2 on or off at random before each swap. --ssload: a state made with N 1: on, 0: off, loaded with the other
+__attribute__((weak)) int g_fill_opt;       // (not weak in a reference that has the rule)
+static int g_fill = 0;
+// --fills N: the same for Fill + Stretch (gpu3d_gxeng F230S; its reference: tools/melonds-census/fill-stretch.patch on fill230.patch)
+__attribute__((weak)) int g_fills_opt;
+static int g_fills = 0;
+static bool g_fillss = false;
+static bool g_fillmid = false;             // --fillmid: between two swaps the engine is shown the opposite of both settings; it must not look
+static u32 g_fseed = 77;
+static u64 g_fill_n[2] = {};
+static int fill_next()
+{
+    g_fseed = g_fseed * 1103515245u + 12345u;
+    const int f = g_fill == 2 ? g_fseed >> 16 & 1 : g_fill;
+    g_fill_n[f]++; g_fill_opt = f; return f;
+}
+static int fills_next() { const int f = g_fills == 2 ? g_fseed >> 21 & 1 : g_fills; g_fills_opt = f; return f; }
 static void ds_vblank(GPU3D* g)
 {
-    static u32 prev = 0;
+    u32& prev = g_sws_prev;
     const u32 now = g->FlushAttributes;
     if (!g->FlushRequest) { g->VBlank(); return; }
     if (!g_swsold) g->FlushAttributes = (now & ~1u) | (prev & 1);
@@ -142,7 +161,7 @@ struct Rtl
     struct Rec { u32 h[4]; std::vector<std::array<u32, 4>> v; };
     std::map<int, Rec> recs;
     int cur = -1;
-    std::vector<int> order;            // render position -> polygon index
+    std::vector<int> order = std::vector<int>(2048, -1);            // render position -> polygon index
     bool swapped = false, ovf = false;
     int so_n = 0;
     u64 sort_t0 = 0;
@@ -152,7 +171,11 @@ struct Rtl
     std::vector<Entry> fed;
     u64 n_exec = 0, bad_hd = 0, n_pop = 0, dbg_from = ~0ull, dbg_to = 0;
 
-    ~Rtl() { m->final(); }             // (the RTL's own counts, printed at the end)
+    ~Rtl()
+    {
+        m->final();
+        if (pk_n) printf("PKREAD %llu reads, mean %llu, longest %llu clocks (%08X)\n", (unsigned long long)pk_n, (unsigned long long)(pk_sum / pk_n), (unsigned long long)pk_max, pk_at);
+    }             // (the RTL's own counts, printed at the end)
     Rtl()
     {
         m = std::make_unique<Vgpu3d_geom>();
@@ -168,9 +191,20 @@ struct Rtl
     int po_stall = 0, po_pct = 0, po_hold = 0;
     u32 hseed = 11;
     u32 pseed = 7;
+    int box_sum = 0;                     // --boxtime: the sums the engine handed to the timing model, and when
+    u64 box_at = 0;
     u64 last_po = 0;                     // the clock of the last polygon's header
+    u32 vb_per = 0;                         // a VBlank every so many clocks (--ssload)
     void cycle()
     {
+        const bool vb_own = vb_per && cyc % vb_per == 0;
+        if (vb_own) m->vblank = 1;
+        cycle1();
+        if (vb_own) m->vblank = 0;
+    }
+    void cycle1()
+    {
+        if (m->rootp->gpu3d_geom__DOT__box_end) { box_sum += m->rootp->gpu3d_geom__DOT__box_cyc + 4; box_at = cyc; }
         m->tick = cyc & 1;
         if (po_busy) { pseed = pseed * 1103515245u + 12345u; m->po_ready = (int)((pseed >> 16) % 100) >= po_busy; }
         // --postall N P: after P% of the headers taken the store refuses every record for N to 2N clocks (its list build, a full queue)
@@ -394,10 +428,26 @@ struct Rtl
     }
     // --gap G: 0..G idle clocks after each write (the FIFO's writers are not flat out on the DS)
     int gap = 0;
-    u32 gseed = 1;
+    u32 gseed = 1, pkseed = 7, pk_at = 0; bool pk_swap = false; u64 pk_n = 0, pk_sum = 0, pk_max = 0, pk_vb = 0;
     void write(u32 addr, u32 val)
     {
         write1(addr, val);
+        // GEOM_PKREAD=N: about every Nth write a read of the clip or vector matrix or a test result, whatever still waits (nds_fabric's parked
+        // read, pk: how long the engine lets the ARM9 wait). Not behind a SWAP_BUFFERS: that read waits for the VBlank, which comes later here
+        static const char* pe = getenv("GEOM_PKREAD"); static const int pkr = pe ? atoi(pe) : 0;
+        if (pkr)
+        {
+            if (addr == 0x04000540) pk_swap = true;
+            if (addr < 0x04000440) for (int k = 0; k < 4; k++) if (((val >> (8 * k)) & 0xFF) == 0x50) pk_swap = true;
+            if (!m->dbg_flush && !pk_swap && ((pkseed = pkseed * 1103515245u + 12345u) >> 16) % (u32)pkr == 0)
+            {
+                static const u32 at[4] = { 0x04000640, 0x04000680, 0x04000620, 0x04000630 };
+                u32 a = at[(pkseed >> 8) & 3]; u64 c0 = cyc; u32 v = read(a); u64 d = cyc - c0; pk_n++;
+                static FILE* pl = getenv("GEOM_PKLOG") ? fopen(getenv("GEOM_PKLOG"), "w") : nullptr;      // (each such read: address, value, clocks)
+                if (pl) fprintf(pl, "%08X %08X %llu\n", a, v, (unsigned long long)d);
+                pk_sum += d; if (d > pk_max) { pk_max = d; pk_at = a; }
+            }
+        }
         if (gap) { gseed = gseed * 1103515245u + 12345u; for (u32 n = (gseed >> 16) % (u32)(gap + 1); n; n--) cycle(); }
     }
     void write1(u32 addr, u32 val)
@@ -419,13 +469,14 @@ struct Rtl
         m->io_req = 1; m->io_we = 0; m->io_be = 0xF; m->io_addr = (addr >> 2) & 0xFF;
         cycle();
         m->io_req = 0;
-        for (int i = 0; i < 100000; i++)
+        for (int i = 0; i < 4000000; i++)
         {
             m->clk = 0; m->tick = cyc & 1; m->eval();
             if (m->io_ack) { u32 v = m->io_rdata; cycle(); return v; }
+            if (pk_vb && cyc == pk_vb) { m->vblank = 1; cycle(); m->vblank = 0; continue; }
             cycle();
         }
-        fprintf(stderr, "read %08X timed out\n", addr);
+        fprintf(stderr, "read %08X timed out after %llu reads\n", addr, (unsigned long long)pk_n);
         exit(3);
     }
     // --packed: each command through GXFIFO (0x04000400) as a packed word of its own, then its parameters,
@@ -636,7 +687,20 @@ bool compare_frame(Golden& gd, Rtl& rtl, int frame, bool verbose)
             auto chk = [&](const char* f, long a, long bv) { if (a != bv) { snprintf(what, sizeof what, "v%u %s", j, f); fail(what, i, a, bv); } };
             chk("x", v->FinalPosition[0], bits(b, 0, 9));
             chk("y", v->FinalPosition[1], bits(b, 9, 8));
-            chk("z", p->FinalZ[j], bits(b, 17, 24));
+            u32 fz = p->FinalZ[j];
+            // VTXZ (env): the DS's Z-buffer depth in place of melonDS's (gpu3d_gxfin VTXZ), from the vertex's clip coordinates
+            static const bool vtxz = getenv("VTXZ") != nullptr;
+            if (vtxz && !p->WBuffer && v->Position[3] > 0)
+            {
+                s64 u = (((s64)std::abs((s64)v->Position[2])) << 17) / v->Position[3];
+                u32 nz = (u32)((((v->Position[2] < 0 ? -u : u) + 0x20000) * 0x7FFF) >> 18) << 9;
+                static u64 nv, nd; nv++; nd += nz != fz; fz = nz;
+                static const int rep = atexit(+[] { printf("VTXZ: %llu Z-buffered vertices, %llu with another depth than melonDS's\n", (unsigned long long)nv, (unsigned long long)nd); }); (void)rep;
+            }
+            chk("z", fz, bits(b, 17, 24));
+            if (verbose && g_fail_shown < 40 && (v->FinalPosition[1] != (s32)bits(b, 9, 8) || v->FinalPosition[0] != (s32)bits(b, 0, 9)))
+                fprintf(stderr, "    v%u clipped %d x %d y %d (RTL %u, %u) clip space %d %d %d %d, polygon of %u, viewport %u,%u %ux%u\n", j, v->Clipped, v->FinalPosition[0], v->FinalPosition[1], bits(b, 0, 9), bits(b, 9, 8),
+                        v->Position[0], v->Position[1], v->Position[2], v->Position[3], p->NumVertices, g.Viewport[0], g.Viewport[3], g.Viewport[4], g.Viewport[5]);
             chk("w", p->FinalW[j], bits(b, 41, 16));
             // the record carries the 9 bits the rasterizer reads
             for (int c = 0; c < 3; c++)
@@ -794,7 +858,12 @@ bool check_state(Golden& gd, Rtl& rtl, int frame)
     if (md != g.MatrixMode) { ok = false; fprintf(stderr, "frame %d: save state matrix mode melonDS %u RTL %u\n", frame, g.MatrixMode, md); }
     cmp("POLYGON_ATTR", 0, 0x0D2, g.PolygonAttr); cmp("TEXIMAGE_PARAM", 0, 0x0D4, g.TexParam); cmp("PLTT_BASE", 0, 0x0D6, g.TexPalette);
     cmp("SWAP_BUFFERS", 0, 0x0DD, g.FlushAttributes);
-    for (u32 i = 0; i < 128; i++) cmp("SHININESS", i, 0x180 + i, g.ShininessTable[i]);
+    u32 st[128]; for (u32 i = 0; i < 128; i++) st[i] = ss_word(rtl, 0x180 + i);
+    for (u32 i = 0; i < 32; i++)
+    {
+        const u8* b = &g.ShininessTable[4 * i]; u32 v = gxw_shin(st, i), e = b[0] | b[1] << 8 | b[2] << 16 | (u32)b[3] << 24;
+        if (v != e) { ok = false; if (n++ < 12) fprintf(stderr, "frame %d: save state SHININESS %u melonDS %08X RTL %08X\n", frame, i, e, v); }
+    }
     return ok;
 }
 
@@ -1027,9 +1096,9 @@ int run_trace(const char* path, int max_frames, bool verbose)
             }
             gd.g->FlushRequest = 1;
             gd.g->FlushAttributes = fattr;
+            rtl.m->fill = fill_next(); rtl.m->fill_s = fills_next();
             ds_vblank(gd.g);
             rtl.swapped = false;
-            rtl.order.assign(2048, -1);
             rtl.m->vblank = 1;
             rtl.cycle();
             rtl.m->vblank = 0;
@@ -1044,6 +1113,7 @@ int run_trace(const char* path, int max_frames, bool verbose)
                     return 2;
                 }
             }
+            if (g_fillmid) { rtl.m->fill = !rtl.m->fill; rtl.m->fill_s = !rtl.m->fill_s; }
             if (!compare_frame(gd, rtl, frames, verbose)) bad++;
             if (!check_matrices(gd, rtl, frames)) bad++;
             {
@@ -1072,7 +1142,7 @@ int run_trace(const char* path, int max_frames, bool verbose)
                 last = rtl.cyc;
                 lastf = fframe;
             }
-            rtl.recs.clear();
+            rtl.recs.clear(); rtl.order.assign(2048, -1);   // (not before the VBlank: with PSW the order is out by then)
             frames++;
             g_cur_frame = frames;
             if (max_frames && frames >= max_frames) break;
@@ -1464,6 +1534,12 @@ int run_synth(int nframes, u32 seed, bool verbose)
             if (wt > 50000000) { fprintf(stderr, "synth frame %d: RTL never reached the flush\n", f); dbg(rtl, "stuck"); return 2; }
         }
         if (!rtl.wait_idle()) { fprintf(stderr, "synth frame %d: not idle\n", f); dbg(rtl, "stuck"); return 2; }
+        if (getenv("GEOM_PKREAD") && f == nframes - 1)         // (last: a read behind the SWAP_BUFFERS, and its VBlank 20,000 clocks later)
+        {
+            rtl.pk_vb = rtl.cyc + 20000; u64 c0 = rtl.cyc; rtl.read(seed & 1 ? 0x04000680 : 0x04000640);
+            printf("PKREAD behind a SWAP_BUFFERS: %llu clocks, the VBlank came at 20000\n", (unsigned long long)(rtl.cyc - c0));
+            printf("%d differ\n", bad); return bad ? 2 : 0;
+        }
         u32 st = rtl.read(0x04000600);
         u32 gst = gd.g->Read32(0x04000600);
         if ((st & 0xBF02) != (gst & 0xBF02))
@@ -1478,10 +1554,10 @@ int run_synth(int nframes, u32 seed, bool verbose)
         if (govf != rtl.ovf) { bad++; fprintf(stderr, "synth frame %d: overflow melonDS %d RTL %d\n", f, govf, rtl.ovf); }
         gd.g->DispCnt &= ~(1u << 13);
         rtl.ovf = false;
+        rtl.m->fill = fill_next(); rtl.m->fill_s = fills_next();
         ds_vblank(gd.g);
         rtl.swapped = false;
-        rtl.order.assign(2048, -1);
-        rtl.m->vblank = 1;
+        rtl.pk_swap = false; rtl.m->vblank = 1;
         rtl.cycle();
         rtl.m->vblank = 0;
         for (u64 wt = 0; !rtl.swapped; wt++)
@@ -1489,13 +1565,15 @@ int run_synth(int nframes, u32 seed, bool verbose)
             rtl.cycle();
             if (wt > 1000000) { fprintf(stderr, "synth frame %d: no swap\n", f); return 2; }
         }
+        if (g_fillmid) { rtl.m->fill = !rtl.m->fill; rtl.m->fill_s = !rtl.m->fill_s; }
         if (!compare_frame(gd, rtl, f, verbose)) bad++;
         if (!check_matrices(gd, rtl, f)) bad++;
-        rtl.recs.clear();
+        rtl.recs.clear(); rtl.order.assign(2048, -1);   // (not before the VBlank: with PSW the order is out by then)
     }
     if (rtl.eq_bad) { bad++; printf("EQ: %llu cycles where the reference front disagrees\n", (unsigned long long)rtl.eq_bad); }
     if (g_sws_change) printf("swap bit 0: %llu lists after a swap with the other bit, %llu of them in another order for it\n",
                              (unsigned long long)g_sws_change, (unsigned long long)g_sws_order);
+    if (g_fillss) printf("fill: %llu swaps with it off, %llu on\n", (unsigned long long)g_fill_n[0], (unsigned long long)g_fill_n[1]);
     printf("synth seed %u: %d frames, %llu writes, %llu test results, %d differ (%llu vertex colours beyond 9 bits)\n", seed, nframes,
            (unsigned long long)writes, (unsigned long long)g_tests, bad, (unsigned long long)g_wide_colors);
     return bad ? 2 : 0;
@@ -1728,6 +1806,9 @@ int run_gxcost()
         {"box_test", {}, {}, {0x70, XY(0, 0), XY(0, Q), XY(Q, Q)}, 257.10, true},
         {"box_test_out", {}, {}, {0x70, XY(0x3000, 0), XY(0, Q), XY(Q, Q)}, 102.93, false},
         {"box_test_partial", {}, {}, {0x70, XY(0xE00, 0), XY(0, 0x400), XY(Q, Q)}, 518.97, false},
+        {"viewport", {}, {}, {0x60, (255u << 16) | (191u << 24)}, 0.75, false},
+        {"shininess", {}, {}, cat({0x34}, L(32, 0x40302010)), 30.00, false},
+        {"mtx_mode", {}, {}, {0x10, 2}, 0.75, false},
         {"tri_v16", {}, {0x40, 0}, TRI, 27.70, false},
         {"tri_nrm_v16_l1", {0x29, 0x001F00C1}, {0x40, 0}, NTRI, 28.65, false},
         {"tri_nrm_v16_l4", {0x29, 0x001F00CF}, {0x40, 0}, NTRI, 30.45, false},
@@ -1789,13 +1870,121 @@ int run_gxcost()
         double spec = t.spec ? t.spec : t.ds;
         bool miss = t.gate && std::fabs(per - spec) > 1.5;
         bad += miss || stuck;
-        printf("%-18s %4d %4d %8.2f %8.2f %8.2f %+8.2f %s\n", t.name, n1, n2, per, t.ds, spec, per - spec,
-               stuck ? "STUCK" : miss ? "MISS" : t.gate ? "ok" : "(not gated)");
+        printf("%-18s %4d %4d %8.2f %8.2f %8.2f %+8.2f %s (%llu, %llu)\n", t.name, n1, n2, per, t.ds, spec, per - spec,
+               stuck ? "STUCK" : miss ? "MISS" : t.gate ? "ok" : "(not gated)", (unsigned long long)d1, (unsigned long long)d2);
     }
     printf("gxcost: %d gated rows miss\n", bad);
     return bad ? 1 : 0;
 }
 
+
+// --gxtime FILE [FILTER]: hwref gxtime's rows (sim/gpu3d/gxtime_rows.txt) by its own measure: setup, SWAP_BUFFERS, prefix + n bodies queued
+// behind it, a VBlank, D(n) = GXSTAT idle - the first drop of the FIFO's level, cycles a body = (D(n2) - D(n1)) / (n2 - n1), against the DS's.
+// Without the CPU's polling loop, whose steps the DS's values carry (up to 9 cycles in D, so 0.19 a body with n2 - n1 = 48): a row is
+// within when it is at most 5 % or those 9 cycles away. lat: from the model's last entry of a polygon to the engine's outcome, clocks
+int run_gxtime(const char* path, const char* filt)
+{
+    struct T { std::string name; double ds; int n1, n2; u32 swap; std::vector<std::pair<u32, u32>> l[3]; };
+    std::vector<T> tests;
+    std::vector<std::pair<u32, u32>> S0;
+    FILE* fp = fopen(path, "r");
+    if (!fp) { perror(path); return 2; }
+    static char ln[65536];
+    while (fgets(ln, sizeof ln, fp))
+    {
+        if (ln[0] == '#') continue;
+        std::vector<std::string> f(1);
+        for (char* p = ln; *p && *p != '\n'; p++) if (*p == '|') f.emplace_back(); else f.back() += *p;
+        if (f.size() < 8) continue;
+        T t; t.name = f[0]; t.ds = atof(f[1].c_str()) / 100; t.n1 = atoi(f[2].c_str()); t.n2 = atoi(f[3].c_str());
+        t.swap = strtoul(f[4].c_str(), nullptr, 16);
+        for (int k = 0; k < 3; k++)
+            for (const char* p = f[5 + k].c_str(); *p;)
+            {
+                char* q; u32 c = strtoul(p, &q, 16);
+                while (*q == ':' || *q == ',') { u32 v = strtoul(q + 1, &q, 16); t.l[k].push_back({c, v}); }
+                while (*q == ' ') q++;
+                p = q;
+            }
+        if (t.name == "S0") S0 = t.l[0]; else if (!filt || strstr(t.name.c_str(), filt)) tests.push_back(t);
+    }
+    fclose(fp);
+    Rtl rtl;
+    if (!(rtl.cyc & 1)) rtl.cycle();
+    auto sys = [&](bool req, u32 a, u32 v, bool vb) {
+        bool done = false;
+        for (int k = 0; k < 2; k++)
+        {
+            rtl.m->vblank = vb && k == 0;
+            rtl.m->io_req = req && !done; rtl.m->io_we = 1; rtl.m->io_be = 0xF;
+            rtl.m->io_addr = (a >> 2) & 0xFF; rtl.m->io_wdata = v;
+            rtl.m->clk = 0; rtl.m->tick = rtl.cyc & 1; rtl.m->eval();
+            if (req && !done && !rtl.m->io_wait) done = true;
+            rtl.cycle();
+        }
+        rtl.m->io_req = 0; rtl.m->io_we = 0; rtl.m->vblank = 0;
+        return done;
+    };
+    bool stuck = false;
+    auto emit = [&](const std::vector<std::pair<u32, u32>>& l) {
+        for (auto [c, v] : l)
+            for (int g = 0; !sys(true, 0x04000400 + c * 4, v, false); g++) if (g > 2000000) { stuck = true; return; }
+    };
+    auto busy = [&]() { return (rtl.m->dbg_gxstat >> 27) & 1; };
+    auto idle = [&]() { int g = 0; for (; g < 4000000 && busy(); g++) sys(false, 0, 0, false); if (g == 4000000) stuck = true; };
+    u64 off = 0;
+    auto drain = [&](const T& t, int n) -> u64 {
+        emit(S0); emit(t.l[0]); idle();
+        emit({{0x50, t.swap}}); emit(t.l[1]);
+        for (int k = 0; k < n; k++) emit(t.l[2]);
+        for (int k = 0; k < 20000; k++) sys(false, 0, 0, false);       // (from line 16 to the VBlank, shorter)
+        u32 l0 = (rtl.m->dbg_gxstat >> 16) & 0x1FF;
+        sys(false, 0, 0, true);
+        u64 d = 1, first = 0;
+        for (; busy() && d < 4000000; d++)
+        {
+            if (!first && ((rtl.m->dbg_gxstat >> 16) & 0x1FF) < l0) first = d;
+            sys(false, 0, 0, false);
+        }
+        if (d >= 4000000) stuck = true;
+        off = first;
+        return d - first;
+    };
+    // the clocks from the last word of a body alone (an idle engine) to its first polygon's outcome
+    auto lat = [&](const T& t) -> int {
+        emit(S0); emit(t.l[0]); emit(t.l[1]); idle();
+        auto b = t.l[2]; bool vtx = false;
+        for (auto [c, v] : b) vtx |= c >= 0x23 && c <= 0x28;
+        if (!vtx) return 0;
+        while (b.size() && !(b.back().first >= 0x23 && b.back().first <= 0x28)) b.pop_back();
+        for (size_t i = 0; i + 1 < b.size(); i++) emit({b[i]});
+        for (int k = 0; k < 400; k++) sys(false, 0, 0, false);
+        emit({b.back()});
+        u64 c0 = rtl.cyc;
+        for (int k = 0; k < 600; k++)
+        {
+            rtl.m->clk = 0; rtl.m->tick = rtl.cyc & 1; rtl.m->eval(); rtl.cycle();
+            if (rtl.m->rootp->gpu3d_geom__DOT__oc_valid) { int r = (int)(rtl.cyc - c0); if (rtl.cyc & 1) ; else rtl.cycle(); return r; }
+        }
+        return -1;
+    };
+    int ok = 0, n = 0;
+    printf("%-22s %8s %8s %6s   %6s %6s %6s  lat\n", "gxtime", "DS", "RTL", "ratio", "d1", "d2", "first");
+    for (const T& t : tests)
+    {
+        int la = lat(t);
+        u64 d1 = drain(t, t.n1), d2 = drain(t, t.n2);
+        double per = (double)((s64)d2 - (s64)d1) / (t.n2 - t.n1);
+        bool in = !stuck && (std::fabs(per - t.ds) <= .05 * t.ds || std::fabs(per - t.ds) * (t.n2 - t.n1) < 18.0);
+        ok += in; n++;
+        printf("%-22s %8.2f %8.2f %6.2f %c %6llu %6llu %6llu %4d%s\n", t.name.c_str(), t.ds, per, per / t.ds, in ? ' ' : per > t.ds ? '+' : '-',
+               (unsigned long long)d1, (unsigned long long)d2, (unsigned long long)off, la, stuck ? " STUCK" : "");
+        fflush(stdout);
+        if (stuck) break;
+    }
+    printf("gxtime: %d of %d rows within\n", ok, n);
+    return ok == n ? 0 : 1;
+}
 
 // --swaprace: a SWAP_BUFFERS executed by the DS model in the VBlank clock itself (gpu3d_gxfront flush: the VBlank's
 // clear and the SWAP's set in one clock). For each offset d in 0..3 the VBlank comes d clocks after the clock the
@@ -1916,6 +2105,84 @@ int run_swapmany(int n)
 // 2. The same with a second list right behind the VBlank: when busy ends the engine has done that list (RAM_COUNT, I18), though its
 //    sort of the first came before it. Mutant GXGEOM_SWQ2_MUT.
 // 3. As 1, the VBlank as soon as the model has run the SWAP: what the engine still owes of the list does not show either.
+// --boxtime FILE (boxtime_gen.py): the DS's 816 boxes, each alone and then eight at a time without a gap: GXSTAT busy's cycles against the rule
+// and the DS, and the result bit
+int run_boxtime(const char* path)
+{
+    struct Box { int g, far, m[16]; u32 w[3]; int want, ds2, res; };
+    std::vector<Box> v;
+    FILE* f = fopen(path, "r");
+    if (!f) { printf("boxtime: no %s\n", path); return 2; }
+    for (Box b; fscanf(f, "%d %d", &b.g, &b.far) == 2; v.push_back(b))
+    {
+        for (int& x : b.m) if (fscanf(f, "%d", &x) != 1) return 2;
+        if (fscanf(f, "%u %u %u %d %d %d", &b.w[0], &b.w[1], &b.w[2], &b.want, &b.ds2, &b.res) != 6) return 2;
+    }
+    fclose(f);
+    Rtl r;
+    auto setup = [&](const Box& b) {
+        r.entry(Entry{0x10, 0}); r.entry(Entry{0x15, 0}); r.entry(Entry{0x10, 2}); for (int x : b.m) r.entry(Entry{0x16, (u32)x});
+        r.entry(Entry{0x29, 0x001F00C0u | (u32)b.far << 12}); r.entry(Entry{0x40, 0}); r.entry(Entry{0x41, 0});
+        if (!r.wait_idle()) { printf("boxtime: not idle\n"); exit(2); }
+        for (int i = 0; i < 40; i++) r.cycle();
+    };
+    auto busy = [&] { return (r.read(0x04000600) >> 27 & 1) != 0; };
+    int done = 0;                                         // when the engine was done with the last box
+    int sum = 0;                                          // the engine's sums (box_cyc: less the four cycles that the words and the start take)
+    auto time = [&](size_t i, size_t n) {
+        setup(v[i]);
+        const u64 t0 = r.cyc + (r.cyc & 1);
+        r.box_sum = 0;
+        for (size_t k = 0; k < n; k++) for (u32 w : v[i + k].w) r.entry(Entry{0x70, w});
+        u64 lim = r.cyc + 100000;
+        while (!busy() && r.cyc < lim) r.cycle();
+        while (busy() && r.cyc < lim) r.cycle();
+        sum = r.box_sum; done = (int)(r.box_at - t0) / 2;
+        return (int)(r.cyc - t0) / 2;
+    };
+    const char* off = getenv("BOXT_OFF");                 // (the bench's own cycles before the first word starts and behind the last)
+    const int o = off ? atoi(off) : 0;
+    double ds2 = 0, dsm = 0, sq[3] = {}; int n[3] = {}, mx[3] = {}, bad = 0, resbad = 0, diff = 0, sbad = 0, late = 0, dmax = 0, dmin = 0;
+    for (size_t i = 0; i < v.size(); i++)
+    {
+        const Box& b = v[i];
+        const int t = time(i, 1) - o, d2 = 2 * t - b.ds2, e = t - b.want, res = r.read(0x04000600) >> 1 & 1;
+        sq[b.g] += d2 * d2 / 4.0; n[b.g]++; mx[b.g] = std::max(mx[b.g], abs(d2)); resbad += res != b.res;
+        if (g_debug == 1) printf("B %zu %d %d\n", i, b.want, e);
+        dmax = std::max(dmax, e); dmin = std::min(dmin, e); sbad += sum != b.want; late += e > 1; diff += e < -1 || t > std::max(b.want, done - o) + 4;
+        ds2 += (sum - b.ds2 / 2.0) * (sum - b.ds2 / 2.0); dsm = std::max(dsm, fabs(sum - b.ds2 / 2.0));
+        if ((sum != b.want || e < -1 || t > std::max(b.want, done - o) + 4) && bad++ < 8) printf("boxtime: box %zu: the engine counts %d cycles and takes %d, the rule %d, the DS %.1f\n", i, sum, t, b.want, b.ds2 / 2.0);
+    }
+    printf("boxtime: %zu boxes: %d sums not the rule's (against the DS: rms %.2f, at most %.1f cycles), %d wrong results\n", v.size(), sbad, sqrt(ds2 / v.size()), dsm, resbad);
+    printf("boxtime: their time: %d neither the rule's nor the engine's, %d longer than the rule, the engine not done (%d to %d cycles more)\n", diff, late, dmin, dmax);
+    for (int g = 0; g < 3; g++) printf("boxtime: against the DS, %s %d: rms %.2f, at most %.1f cycles\n", g == 0 ? "along the axes" : g == 1 ? "turned" : "turned, the test", n[g], sqrt(sq[g] / n[g]), mx[g] / 2.0);
+    int eight = 0, off8 = 0, m8 = 0;
+    for (size_t i = 0; i + 8 <= v.size(); i += 8)
+    {
+        bool same = true; int want = 0;
+        for (int k = 0; k < 8; k++) { same &= !memcmp(v[i].m, v[i + k].m, sizeof v[i].m) && v[i].far == v[i + k].far; want += v[i + k].want; }
+        if (!same) continue;
+        const int e = time(i, 8) - o - want; eight++; off8 += sum != want || e < -2; m8 = std::max(m8, e);
+    }
+    printf("boxtime: %d times eight boxes without a gap: %d wrong sums or too short (at most %d cycles longer)\n", eight, off8, m8);
+    // a clipped polygon, a box, a polygon: the box's cycles come off what is left of the first one's (the last costs what it does behind a box alone)
+    auto tri = [&](u32 x) { r.entry(Entry{0x40, 0}); for (u32 w : {0u, x, 0x20u << 10}) r.entry(Entry{0x24, w}); };
+    auto seq = [&](bool clipped, bool behind) {
+        setup(v[0]);
+        const u64 t0 = r.cyc + (r.cyc & 1);
+        if (clipped) tri(0x60);
+        for (u32 w : v[0].w) r.entry(Entry{0x70, w});
+        if (behind) tri(0x20);
+        u64 lim = r.cyc + 100000;
+        while (!busy() && r.cyc < lim) r.cycle();
+        while (busy() && r.cyc < lim) r.cycle();
+        return (int)(r.cyc - t0) / 2;
+    };
+    const int cb = seq(true, false), cbp = seq(true, true), bx = seq(false, false), bp = seq(false, true), more = (cbp - cb) - (bp - bx);
+    printf("boxtime: a polygon behind a box costs %d cycles, with a clipped one before the box %d\n", bp - bx, cbp - cb);
+    return diff || sbad || resbad || off8 || abs(more) > 1;
+}
+
 int run_swapbusy()
 {
     int bad = 0;
@@ -1967,8 +2234,306 @@ int run_swapbusy()
 
 }  // namespace
 
+// --ssload N --seed S: a save state around a waiting swap (gpu3d_gxeng PSW: its sort is done by then). The save program's own text
+// (sw/savestate/ss9.c) reads and replays the engine through its window.
+//  1. From the clock the model runs the SWAP to the VBlank, GXSTAT is busy every clock: the program takes no state there.
+//  2. The words at the first clock GXSTAT is idle after the VBlank (its save) are those of the engine come to rest.
+//  3. Loaded into another engine, itself held at a waiting swap with commands behind it, the next frames are those of the first engine, which
+//     plays on without a save (not melonDS's: the random frames reach DS rules it does not have, --synth).
+// (GXSTAT can be idle under a waiting swap where the SWAP ends the model's queue with time to spare, with PSW or without, as in melonDS's Run:
+//  counted apart. The program looks behind a VBlank only, which has taken the swap)
+namespace ss9
+{
+Rtl* m = nullptr;
+u32 LINE = 400;                             // (clocks a line: short frames, the longest sort fits)
+const u32 LINES = 263;
+struct ref
+{
+    u32 a;
+    operator u32() const
+    {
+        if (a == 0x04000006) { m->cycle(); return (u32)(m->cyc / LINE + 192) % LINES; }
+        return m->read(a);
+    }
+    void operator=(u32 v) const { if (a == 0x04000F1D) m->m->ss_gxpage = v & 0x7F; else m->write(a, v); }
+};
+#define R8(x) (ss9::ref{(u32)(x)})
+#define R16(x) (ss9::ref{(u32)(x)})
+#define R32(x) (ss9::ref{(u32)(x)})
+#define IO 0x04000000u
+#define CTL (IO + 0xF1C)
+#include "ss9_gx.h"
+#undef R8
+#undef R16
+#undef R32
+#undef IO
+#undef CTL
+}
+
+// --mgap N: one matrix command on an engine at rest, then after 0 to N clocks a read of a word it changes: the old one, the new one, or another (never),
+// and the clocks of the read. The DS gives the new clip matrix at once (gxread v1, now_*; gxlatency v4), the old vector matrix right behind a MTX_MULT_3x3
+int run_mgap(int n)
+{
+    struct T { const char* name; u8 cmd; std::vector<u32> p; } ts[] = {
+        { "MTX_IDENTITY", 0x15, {0} }, { "MTX_SCALE", 0x1B, {0x2000, 0x3000, 0x1800} }, { "MTX_TRANS", 0x1C, {0x1000, 0x2000, 0x800} },
+        { "MTX_MULT_3x3", 0x1A, {0xDDB, 0x800, 0, 0xFFFFF800, 0xDDB, 0, 0, 0, 0x1000} },
+        { "MTX_LOAD_4x4", 0x16, {0x700, 0, 0, 0, 0, 0x900, 0, 0, 0, 0, 0xA00, 0, 0x100, 0x200, 0x300, 0x1000} },
+        { "MTX_MULT_4x4", 0x18, {0x1700, 0, 0, 0, 0, 0x900, 0, 0, 0, 0, 0xA00, 0, 0x100, 0x200, 0x300, 0x1000} } };
+    const u32 base[16] = {0x1234, 0x100, 0, 0, 0x80, 0x1100, 0, 0, 0, 0, 0x1080, 0, 0x40, 0x50, 0x60, 0x1000};
+    int bad = 0; auto r = std::make_unique<Rtl>();
+    auto cmd = [&](u8 c, const u32* p, size_t k) { for (size_t i = 0; i < (k ? k : 1); i++) r->write(0x04000400 + 4 * c, k ? p[i] : 0); };
+    for (auto& t : ts) for (u32 ad : {0x04000640u, 0x04000670u, 0x04000680u})
+    {
+        std::string seen; int first_new = -1, last_old = -1; u64 most = 0, least = ~0ull; u32 vo = 0, vn = 0;
+        for (int g = 0; g <= n; g++)
+        {
+            u32 m = 2; cmd(0x10, &m, 1); cmd(0x16, base, 16); if (!r->wait_idle()) return 2;
+            for (int i = g & 1; i; i--) r->cycle();                                       // (both halves of the engine's step)
+            vo = r->read(ad); r->wait_idle();
+            cmd(t.cmd, t.p.data(), t.p.size()); for (int i = 0; i < g; i++) r->cycle();
+            u64 c0 = r->cyc; const u32 v = r->read(ad); const u64 d = r->cyc - c0; if (!r->wait_idle()) return 2;
+            vn = r->read(ad); most = std::max(most, d); least = std::min(least, d);
+            if (vo == vn) continue;
+            if (v == vn) { if (first_new < 0) first_new = g; } else if (v == vo) last_old = g; else { bad++; printf("mgap: %s %08X gap %d: %08X, old %08X new %08X\n", t.name, ad, g, v, vo, vn); }
+        }
+        printf("mgap %-12s %08X %s, old up to a gap of %d, new from %d on; a read %llu to %llu clocks\n", t.name, ad, vo == vn ? "(not changed)" : "", last_old, first_new, (unsigned long long)least, (unsigned long long)most);
+    }
+    return bad ? 2 : 0;
+}
+
+int run_ssload(int n, u32 seed0, bool verbose)
+{
+    const u32 MASK = 0x09FF0000;            // (ss9.c gx_idle)
+    const bool tw = getenv("SSLOAD_TW"), vw = getenv("SSLOAD_VW");     // (the engine at rest behind each test, before each VBlank)
+    u64 n_skip = 0, n_poly = 0, n_early = 0, n_wait = 0, n_sorted = 0, n_late = 0, n_queued = 0, n_two = 0, n_frames = 0;
+    int bad = 0, done = 0;
+    auto used = [](u32 i) { return i < 0x40 || (i >= 0xB0 && i < 0xD0) || i == 0xD0 || i == 0xD2 || i == 0xD4 || i == 0xD6 || i == 0xD7 || i == 0xDD ||
+        i == 0xE1 || (i >= 0x100 && i < 0x140) || (i >= 0x158 && i < 0x164) || (i >= 0x167 && i < 0x16B) || (i >= 0x180 && i < 0x200) ||
+        (i >= 0x400 && i < 0x7F0); };
+    std::mt19937 rng(seed0);
+    auto say = [&](const char* m, int f) { if (verbose) { printf("ssload: "); printf(m, f); printf("\n"); fflush(stdout); } };
+    // the wait for a VBlank from the clock the model has run the SWAP; busy every clock
+    auto held = [&](Rtl& r, u32 wait, bool chk) {
+        for (u64 w = 0; !r.m->dbg_flush; w++) { r.cycle(); if (w > 50000000) { printf("ssload: no flush\n"); return false; } }
+        if (vw && !wait) wait = 1;
+        for (u32 i = 0; i < wait; i++)
+        {
+            r.m->clk = 0; r.m->tick = r.cyc & 1; r.m->eval();
+            if (vw && i + 1 == wait && !r.m->dbg_idle) wait++;
+            if (chk && !(r.m->dbg_gxstat & MASK) && !r.m->rootp->gpu3d_geom__DOT__u_front__DOT__busy) { n_early++; chk = false; }
+            if (chk && !(r.m->dbg_gxstat & MASK)) { if (bad++ < 8) printf("ssload: GXSTAT %08X idle, %u clocks into the wait\n", (u32)r.m->dbg_gxstat, i); return true; }
+            n_wait += chk; r.cycle();
+        }
+        return true;
+    };
+    auto pulse = [](Rtl& r) { r.swapped = false; r.m->vblank = 1; r.cycle(); r.m->vblank = 0; };
+    auto taken = [](Rtl& r) { for (u64 w = 0; !r.swapped; w++) { r.cycle(); if (w > 1000000) { printf("ssload: no swap\n"); return false; } } return true; };
+    auto pick = [&]() -> u32 { switch (rng() % 4) { case 0: return 0; case 1: return rng() % 2000; case 2: return rng() % 20000; default: return 40000; } };
+    for (int it = 0; it < n; it++)
+    {
+        const u32 seed = seed0 + it;
+        int bad0 = bad;
+        Golden gd; g_sws_prev = 0;
+        auto a = std::make_unique<Rtl>(), b = std::make_unique<Rtl>();
+        Gen ga(seed), gb(seed + 100000);
+        const bool fl = g_fill >= 0 && g_fillss;         // (the state's option; the loading core has the other one)
+        a->m->fill = fl && g_fill; b->m->fill = fl && !g_fill;
+        u32 dot = 0x7FFF;
+        auto put = [&](Rtl& r, Rtl* r2 = nullptr) {
+            for (auto [ad, v] : ga.w) { r.write(ad, v); if (r2) r2->write(ad, v); gd.g->Write32(ad, v); if (!drain(gd)) return false; if (ad == 0x04000610) dot = v;
+                const u32 c = ad >= 0x04000440 && ad < 0x040005CC ? (ad & 0x1FC) >> 2 : 0;
+                if (tw && c >= 0x70 && c <= 0x72 && !gd.g->ExecParamCount && !r.wait_idle()) return false; }
+            return true; };
+        // the game that is saved: frames until one ends without a part of a command (a state cannot keep one)
+        std::vector<u32> rf(0x800), rf2(0x800); u32 gxstat = 0; bool skip = false;
+        for (int f = 0;; f++)
+        {
+            if (f == 6) { skip = true; break; }          // (longer random runs leave the clip unit's number range)
+            ga.w.clear(); ga.frame();
+            say("a: frame %d", f);
+            if (!put(*a)) return 2;
+            u32 wait = pick();
+            if (!held(*a, wait, true)) return 2;
+            if (a->m->dbg_idle) n_sorted++; else n_late++;
+            ds_vblank(gd.g);
+            pulse(*a);
+            for (int i = 0; i < 2; i++) a->cycle();
+            ss9::m = a.get();
+            const bool last = f >= 1 && !gd.g->ExecParamCount;
+            if (last)
+            {
+                ss9::gx_wait();
+                gxstat = a->read(0x04000600);
+                for (u32 i = 0; i < 0x800; i++) if (used(i)) rf[i] = ss9::gx(i);
+                a->m->ss_gxpage = 0;
+            }
+            if (!a->swapped && !taken(*a)) return 2;
+            if (!a->wait_idle()) return 2;
+            gd.g->DispCnt &= ~(1u << 13); a->ovf = false;
+            a->recs.clear(); a->order.assign(2048, -1);
+            if (!last) continue;
+            for (u32 i = 0; i < 0x800; i++) if (used(i)) rf2[i] = ss9::gx(i);
+            a->m->ss_gxpage = 0;
+            for (u32 i = 0; i < 0x800; i++) if (rf[i] != rf2[i] && bad++ < 8) printf("ssload seed %u: word %03X %08X at the save, %08X at rest\n", seed, i, rf[i], rf2[i]);
+            break;
+        }
+        if (skip) { n_skip++; continue; }
+        if (getenv("SSLOAD_MUT")) rf[strtoul(getenv("SSLOAD_MUT"), 0, 16)] ^= 8;       // (a planted bug: one word of the state wrong)
+        if (fl) a->m->fill = !g_fill;                    // (the game that plays on: the other option from its next swap)
+        // the game that is thrown away
+        for (int f = 0; f < 2; f++)
+        {
+            gb.w.clear(); gb.frame();
+            say("b: its own frame %d", f);
+            for (auto [ad, v] : gb.w) b->write(ad, v);
+            if (!held(*b, 0, false)) return 2;
+            if (f == 0) { pulse(*b); if (!taken(*b)) return 2; continue; }
+            if (!held(*b, pick(), true)) return 2;
+        }
+        if (rng() % 2)                      // more behind the waiting swap, sometimes a second one, sometimes a part of a command last
+        {
+            gb.w.clear(); gb.frame(); u32 k = rng() % 100;
+            if (k > gb.w.size()) k = gb.w.size();
+            for (u32 i = 0; i < k; i++) b->write(gb.w[i].first, gb.w[i].second);
+            if (rng() % 2) { b->write(0x04000540, rng() & 3); n_two++; }
+            for (u32 i = rng() % 3; i; i--) b->write(0x04000458, rng());
+            n_queued++;
+        }
+        ss9::m = b.get();
+        b->cyc += ss9::LINE * ss9::LINES - b->cyc % (ss9::LINE * ss9::LINES) + 2 * (1 + rng() % 20000);     // (mid-frame)
+        b->vb_per = ss9::LINE * ss9::LINES;
+        say("b: gx_clear %d", 0);
+        ss9::gx_clear();
+        say("b: gx_replay %d", 0);
+        ss9::gx_replay(rf.data(), gxstat);
+        b->vb_per = 0; b->m->ss_gxpage = 0;
+        b->write(0x04000600, gxstat & 0xC0000000); b->write(0x04000610, dot);
+        if (!b->wait_idle()) { printf("ssload seed %u: not idle after the load\n", seed); return 2; }
+        b->recs.clear(); b->order.assign(2048, -1); b->ovf = false;
+        auto words = [&](const char* m, int f) {         // (-v: where the two engines' register files differ, at rest)
+            if (!verbose) return;
+            say(m, f); int k = 0;
+            for (u32 i = 0; i < 0x800; i++) if (used(i) && i != 0x20F)
+            {
+                ss9::m = a.get(); const u32 x = ss9::gx(i); ss9::m = b.get(); const u32 y = ss9::gx(i);
+                if (x != y && k++ < 40) printf("   word %03X: %08X, loaded %08X\n", i, x, y);
+            }
+            a->m->ss_gxpage = b->m->ss_gxpage = 0;
+            printf("   %d words differ; GXSTAT %08X, %08X; CurVertex.. zdot %08X, %08X\n", k, (u32)a->m->dbg_gxstat, (u32)b->m->dbg_gxstat, (u32)a->read(0x04000610), (u32)b->read(0x04000610));
+        };
+        words("after the load %d", 0);
+        // the clip and vector matrix right after the load, before any command: as a game reads them, and as a save reads the register file (its page is set
+        // before each word and taken back after it), in both engines. SSLOAD_NOPAGE: the page not taken back (a planted fault of the check itself)
+        for (u32 k = 0; k < 25; k++)
+        {
+            const u32 ad = k < 16 ? 0x04000640 + 4 * k : 0x04000680 + 4 * (k - 16), w = k < 16 ? 0x40 + k : 0x20 + (k - 16) + (k - 16) / 3;
+            u32 v[4]; int j = 0;
+            for (Rtl* r : {a.get(), b.get()}) { v[j++] = r->read(ad); ss9::m = r; v[j++] = ss9::gx(w); if (!getenv("SSLOAD_NOPAGE")) r->m->ss_gxpage = 0; }
+            if ((v[0] != v[1] || v[2] != v[3] || v[0] != v[2]) && bad++ < 8)
+                printf("ssload seed %u: matrix word %u after the load: %08X, register file %08X; loaded %08X, %08X\n", seed, k, v[0], v[1], v[2], v[3]);
+        }
+        // the loaded game goes on (a vertex's colour, texture coordinate and place are not in a state: sent first)
+        for (int f = 0; f < 3; f++)
+        {
+            ga.w.clear();
+            if (!f) { ga.cmd(0x40, {0}); ga.cmd(0x20, {0x1234}); ga.cmd(0x22, {0x00100020}); ga.cmd(0x23, {0x00200010, 0x30}); }
+            ga.frame();
+            say("both: frame %d", f);
+            if (!put(*b, a.get())) return 2;
+            say("both: written %d", f);
+            for (Rtl* r : {a.get(), b.get()})
+            {
+                say(r == b.get() ? "b: to its swap %d" : "a: to its swap %d", f);
+                if (!held(*r, pick(), r == b.get())) return 2;
+                pulse(*r);
+                if (!taken(*r) || !r->wait_idle()) return 2;
+            }
+            ds_vblank(gd.g);
+            std::string why;
+            const bool cmp = !fl || f;              // (a's list 0 was made before the option changed)
+            if (cmp && a->so_n != b->so_n) why = "count";
+            for (int i = 0; cmp && i < a->so_n && why.empty(); i++)
+            {
+                const auto ra = a->recs.find(a->order[i]), rb = b->recs.find(b->order[i]);
+                if (ra == a->recs.end() || rb == b->recs.end()) why = "a missing record";
+                else if (memcmp(ra->second.h, rb->second.h, sizeof ra->second.h)) why = "a header";
+                else if (ra->second.v != rb->second.v) why = "a vertex";
+                n_poly++;
+            }
+            for (u32 k = 0; k < 25 && why.empty(); k++)
+            {
+                const u32 ad = k < 16 ? 0x04000640 + 4 * k : 0x04000680 + 4 * (k - 16);
+                if (a->read(ad) != b->read(ad)) why = "a matrix";
+            }
+            words("after frame %d", f);
+            if (!why.empty()) { bad++; printf("ssload seed %u: frame %d after the load: %s (%d polygons, %d)\n", seed, f, why.c_str(), a->so_n, b->so_n); }
+            for (Rtl* r : {a.get(), b.get()}) { r->recs.clear(); r->order.assign(2048, -1); r->ovf = false; }
+            n_frames++;
+        }
+        done++;
+        if (bad != bad0) printf("ssload seed %u: %d faults\n", seed, bad - bad0);
+    }
+    printf("ssload: %d loads, %llu frames after them; %llu clocks of waiting swaps, %llu at rest by the VBlank, %llu still at work; "
+           "%llu loads with commands behind the swap, %llu with a second swap; %llu polygons compared; %llu waits idle by the model; %llu seeds without a place to save; %d faults: %s\n", done, (unsigned long long)n_frames,
+           (unsigned long long)n_wait, (unsigned long long)n_sorted, (unsigned long long)n_late, (unsigned long long)n_queued,
+           (unsigned long long)n_two, (unsigned long long)n_poly, (unsigned long long)n_early, (unsigned long long)n_skip, bad, bad ? "FAIL" : "PASS");
+    return bad ? 2 : 0;
+}
+
+// --ssptr ROUNDS: the save states' program and the matrix stacks (sw/savestate/ss9.c gx_clear, gx_replay). Every pair of a saved and a loaded engine's
+// pointer among nine, with the saved error bit, and both engines' projection pointers, in every combination over 8 rounds: after the load all 32
+// stored position and vector matrices, the projection's and the texture's, the current ones, the pointers in the front and in the engine, and
+// GXSTAT are the saved engine's
+int run_ssptr(int rounds, u32 seed)
+{
+    static const u32 P[] = {0, 1, 5, 30, 31, 32, 45, 62, 63};
+    setvbuf(stdout, nullptr, _IOLBF, 0); ss9::LINE = 40;        // (no lists here: short frames)
+    std::mt19937 rng(seed);
+    auto a = std::make_unique<Rtl>(), b = std::make_unique<Rtl>();
+    auto psp = [](Rtl& r) -> u32 { return r.m->rootp->gpu3d_geom__DOT__u_front__DOT__psp; };
+    auto idle = [](Rtl& r) { if (!r.wait_idle()) { printf("ssptr: not idle\n"); exit(2); } };
+    auto setup = [&](Rtl& r, u32 want, bool err, bool proj) {
+        auto mode = [&](u32 m) { r.write(0x04000440, m); };
+        auto load = [&](u32 m) { mode(m); for (int i = 0; i < 16; i++) r.write(0x04000458, (rng() & 0x3FFF) - 0x2000); };
+        for (u32 i = 0; i < 32; i++) { load(2); load(1); r.write(0x0400044C, i); }
+        idle(r); r.write(0x04000448, (psp(r) - want) & 63); idle(r); r.write(0x04000600, 0x8000); idle(r);
+        load(3); r.write(0x0400044C, 0); load(0); r.write(0x0400044C, 0); if (proj) r.write(0x04000444, 0);
+        if (err) { mode(1); r.write(0x04000450, 31); }
+        load(0); load(2); load(1); load(3); mode(rng() & 3); idle(r);
+    };
+    int n = 0, bad = 0; u64 words = 0;
+    for (int round = 0; round < rounds; round++)
+        for (u32 ps : P) for (u32 pl : P)
+        {
+            const u32 k = round + seed + ps + pl; const bool err = k & 1, js = k & 2, jl = k & 4;
+            setup(*a, ps, err, js); setup(*b, pl, rng() & 1, jl);
+            std::vector<u32> rf(0x800);
+            ss9::m = a.get(); const u32 gxstat = a->read(0x04000600);
+            for (u32 i = 0; i < 0x800; i++) rf[i] = i >= 0x260 && i < 0x278 ? 0 : ss9::gx(i);
+            a->m->ss_gxpage = 0;
+            ss9::m = b.get(); b->vb_per = ss9::LINE * ss9::LINES;
+            ss9::gx_clear(); ss9::gx_replay(rf.data(), gxstat);
+            b->vb_per = 0; b->m->ss_gxpage = 0; idle(*b);
+            b->write(0x04000600, gxstat & 0xC0000000); idle(*b);
+            std::string why; int k2 = 0;
+            auto cmp = [&](const char* w, u32 i, u32 x, u32 y) { words++; if (x != y && k2++ < 3) { char t[96]; snprintf(t, sizeof t, " %s %03X %08X, loaded %08X;", w, i, x, y); why += t; } };
+            for (u32 i = 0; i < 0x800; i++) if (i < 0x40 || (i >= 0xB0 && i < 0xD0) || i == 0xD0 || i == 0xD7 || i >= 0x400) { const u32 y = ss9::gx(i); cmp("word", i, rf[i], y); }
+            b->m->ss_gxpage = 0;
+            cmp("the front's pointer", 0, psp(*a), psp(*b));
+            cmp("GXSTAT", 0, gxstat, b->read(0x04000600));
+            if (psp(*a) != ps) { why += " (the setup's pointer is wrong)"; k2++; }
+            for (u32 i = 0; i < 25; i++) { const u32 ad = i < 16 ? 0x04000640 + 4 * i : 0x04000680 + 4 * (i - 16); cmp("result", ad & 0xFFF, a->read(ad), b->read(ad)); }
+            n++;
+            if (n % 81 == 0) printf("ssptr: %d loads so far, %d wrong\n", n, bad + !!k2);
+            if (k2 && bad++ < 12) printf("ssptr: saved pointer %u, loaded engine's %u, error %d, projection %d <- %d: %d words wrong:%s\n", ps, pl, err, js, jl, k2, why.c_str());
+        }
+    printf("ssptr: %d loads, %llu words compared, %d loads wrong: %s\n", n, (unsigned long long)words, bad, bad ? "FAIL" : "PASS");
+    return bad ? 2 : 0;
+}
+
 int main(int argc, char** argv)
 {
+    int ssload = 0, mgap = 0;
     Verilated::commandArgs(argc, argv);
 #if defined(GEOM_CHEAP) && GEOM_CHEAP
     // the RTL has GX cheap timing (gpu3d_gxfront CHEAP): melonDS gets the same table (gx-timing.patch's
@@ -2017,14 +2582,22 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[a], "--mread") && a + 1 < argc) g_mread = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--mpoll")) g_mpoll = true;
         else if (!strcmp(argv[a], "--swapbusy")) return run_swapbusy();
+        else if (!strcmp(argv[a], "--boxtime") && a + 1 < argc) return run_boxtime(argv[a + 1]);
         else if (!strcmp(argv[a], "--lockframe") && a + 1 < argc) { g_lock = true; g_lockframe = atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--synth") && a + 1 < argc) synth = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--seed") && a + 1 < argc) seed = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--timing") && a + 1 < argc) g_timing = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--swords")) g_swords = true;
         else if (!strcmp(argv[a], "--gxcost")) return run_gxcost();
+        else if (!strcmp(argv[a], "--gxtime") && a + 1 < argc) return run_gxtime(argv[a + 1], a + 2 < argc ? argv[a + 2] : nullptr);
         else if (!strcmp(argv[a], "--swsold")) g_swsold = true;
+        else if (!strcmp(argv[a], "--fillmid")) g_fillmid = true;
+        else if (!strcmp(argv[a], "--fills") && a + 1 < argc) g_fills = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--fill") && a + 1 < argc) { g_fill = atoi(argv[++a]); g_fillss = true; }
         else if (!strcmp(argv[a], "--swaprace")) return run_swaprace();
+        else if (!strcmp(argv[a], "--mgap") && a + 1 < argc) mgap = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--ssload") && a + 1 < argc) ssload = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--ssptr") && a + 1 < argc) return run_ssptr(atoi(argv[++a]), seed);
         else if (!strcmp(argv[a], "--swapmany") && a + 1 < argc) return run_swapmany(atoi(argv[++a]));
         else if (!strcmp(argv[a], "--wild")) g_wild = true;
         else if (!strcmp(argv[a], "--edge")) g_edge = true;
@@ -2036,6 +2609,8 @@ int main(int argc, char** argv)
     if (g_dstime) return run_dstime(g_dstime, frames);
     if (trace) return run_trace(trace, frames, verbose);
     if (g_timing) return run_timing(g_timing, seed);
+    if (mgap) return run_mgap(mgap);
+    if (ssload) return run_ssload(ssload, seed, verbose);
     if (synth) return run_synth(synth, seed, verbose);
     fprintf(stderr, "usage: tb_geom --trace gx.bin [--frames N] [-v]\n");
     return 1;

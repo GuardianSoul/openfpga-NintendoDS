@@ -3,7 +3,7 @@
 // answer), with and without 64-byte reads (B16), alone and with the 3D store's 8-word reads waiting on the b port; then single writes.
 `timescale 1ps/1ps
 `default_nettype none
-module tb_mrpace #(parameter integer SBW_LC = 6, parameter bit FG = 0);
+module tb_mrpace #(parameter integer SBW_LC = 6, parameter bit FG = 0, parameter integer STREAM = 1);
     reg clk_mem = 0, clk_sys = 0, clk_cram = 0;
     integer cyc = 0; always @(posedge clk_sys) cyc <= cyc + 1;
     always #4973 clk_mem = !clk_mem;
@@ -22,7 +22,7 @@ module tb_mrpace #(parameter integer SBW_LC = 6, parameter bit FG = 0);
         .mr_n8, .mr_n16, .mr_w4, .mr_wnext);
     wire [21:16] c0a, c1a; wire [15:0] c0dq, c1dq; wire c0w, c1w;
     wire [1:0] adv, cre, ce0, ce1, oe, we, ub, lb;
-    nds_psram #(.T_INIT(200), .B8(1), .BW(1), .BW_EARLY(1), .STREAM(1), .CWF(1), .SBW(1), .SBW_LC(SBW_LC), .FE_RD(0), .B16(1)) dut (.clk_sys, .clk_mem,
+    nds_psram #(.T_INIT(200), .B8(1), .BW(1), .BW_EARLY(1), .STREAM(STREAM), .CWF(1), .SBW(1), .SBW_LC(SBW_LC), .FE_RD(0), .B16(1)) dut (.clk_sys, .clk_mem,
         .reset_sys(rst_sys), .reset_mem(rst_mem), .initialized(init), .s_req(mr_req), .s_we(mr_we), .s_addr({3'd0, mr_addr}), .s_wdata(mr_wdata),
         .s_be(mr_be), .s_ack(mr_ack), .s_rvalid(mr_rv), .s_rdata(rd), .s_n8(mr_n8), .s_n16(mr_n16), .s_w4(mr_w4), .s_wnext(mr_wnext),
         .s_cfg(1'b0), .s_sbw(1'b0), .s_done(), .s_mclk(), .s_to(), .chip_clk_en(cke), .cram0_a(c0a), .cram1_a(c1a), .cram0_dq(c0dq), .cram1_dq(c1dq),
@@ -59,6 +59,38 @@ module tb_mrpace #(parameter integer SBW_LC = 6, parameter bit FG = 0);
                 wn, store ? ", 3D store reading too" : "", gap, real'(f) / n, fm, n16 ? $sformatf(", word 7 to word 8 %.1f / %0d", real'(g) / n, gm) : "",
                 real'(l) / n, lm, real'(x) / (n - 1), xm, real'(cyc - t0) * 8 / (n * wn));
             b_on <= 0;
+        end
+    endtask
+    // 16-byte reads (a single load's line): request to each word, one after the other; then these, 32- and 64-byte reads and single writes at
+    // random, every word against what was written
+    task r4(input bit store, input integer n);
+        integer tr, w, wn, bad, k; integer f, l; reg [11:0] a; reg [31:0] q; begin
+            repeat (60) @(posedge clk_sys);
+            b_on <= store; f = 0; l = 0; bad = 0; dt_on <= 1; a_n16 <= 0; a_n8 <= 0; a_w4 <= 0; a_be <= 4'hF;
+            if (!store) for (int i = 0; i < 256; i++) begin
+                dat[i] = $urandom; a_we <= 1; a_req <= 1; a_addr <= 20'(i); @(posedge clk_sys); while (!a_ack) @(posedge clk_sys); a_req <= 0; @(posedge clk_sys);
+            end
+            a_we <= 0;
+            for (int i = 0; i < n + 400; i++) begin
+                a = 12'($urandom & 255); k = i < 400 ? 0 : $urandom % 5; wn = k == 3 ? 8 : k == 4 ? 16 : 4;
+                if (k == 2) begin dat[a] = $urandom; a_we <= 1; end
+                a_n8 <= k >= 3; a_n16 <= k == 4; a_req <= 1; a_addr <= 20'(a); tr = cyc; w = 0;
+                @(posedge clk_sys); while (!a_ack) @(posedge clk_sys);
+                a_req <= 0; a_we <= 0;
+                while (k != 2 && w < wn) begin
+                    @(posedge clk_sys);
+                    if (a_rv) begin
+                        q = dat[k == 4 ? {a[11:4], 4'(w)} : k == 3 ? {a[11:3], 3'(a[2:0] + 3'(w))} : {a[11:2], 2'(w)}];
+                        if (rd !== q) begin bad++; if (bad < 5) $display("FAIL: kind %0d at %h, word %0d: %h, written %h", k, a, w, rd, q); end
+                        if (i < 400 && w == 0) f += cyc - tr; if (i < 400 && w == 3) l += cyc - tr;
+                        w++;
+                    end
+                end
+                @(posedge clk_sys); repeat ($urandom % 6) @(posedge clk_sys);
+                if (a_rv) begin bad++; $display("FAIL: a word too many"); end
+            end
+            $display("%s: 16-byte reads%s: request to word 0 %.2f, to word 3 %.2f clk_sys; %0d mixed accesses, %0d wrong", bad == 0 ? "PASS" : "FAIL", store ? ", 3D store reading too" : "", real'(f) / 400, real'(l) / 400, n, bad);
+            b_on <= 0; dt_on <= 0; a_n8 <= 1; a_n16 <= 0;
         end
     endtask
     // single-word writes in a row, each raised gap clocks after the ack of the one before: a DMA from VRAM (the gap: its read)
@@ -136,8 +168,10 @@ module tb_mrpace #(parameter integer SBW_LC = 6, parameter bit FG = 0);
             b_on <= 0; dt_on = 0;
         end
     endtask
+    initial if ($test$plusargs("r4")) begin #4000000000; $display("FAIL: stuck: req %b ack %b rv %b strm %b sk %0d busy %b own %0d a_we %b a_n8 %b addr %h st %0d", a_req, a_ack, a_rv, dut.strm, dut.sk, dut.busy, arb.own, a_we, a_n8, a_addr, dut.state); $finish; end
     initial begin
         #100000; rst_mem = 0; @(posedge clk_sys); rst_sys = 0; wait (init);
+        if ($test$plusargs("r4")) begin r4(1'b0, 800); r4(1'b1, 800); $finish; end
         run(0, 0, 0); run(0, 0, 4); run(1, 0, 0); run(1, 0, 4); run(0, 1, 0); run(1, 1, 0);
         run(0, 0, -1); run(1, 0, -1); run(0, 1, -1); run(1, 1, -1);
         for (int x = 0; x < 13; x++) wrun(0, x);

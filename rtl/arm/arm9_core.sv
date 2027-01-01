@@ -24,6 +24,8 @@ module arm9_core import arm_pkg::*; #(
   // bit 1: LDM without base write-back, or with it and the PC in the list (the base is written with the PC's load, which
   // writes no register; an LDM with write-back and no PC needs the register file's one write port a ninth time)
   parameter int         BLK1 = 0,
+  // STS: an STM's words carry d_seq as an LDM's do (arm9_mem VPC: the DS's time of the whole STM)
+  parameter bit          STS = 1'b0,
   parameter bit         BB = 1'b0,        // a load's base write-back beside the load (b_*), not as a uop of its own
   parameter bit         MULH = 1'b0,      // a long multiply's product and accumulator added in two 32-bit halves, one a uop
   parameter bit         REQ1 = 1'b0,      // M's waiting request is held in arm9_mem's W registers alone (d_ld, d_ldw), no copy here
@@ -47,13 +49,46 @@ module arm9_core import arm_pkg::*; #(
   // SPS: the SPSRs are written without asking for the stall, which no writer meets
   parameter bit          SPS = 1'b0,
   // RSC: a register shift's mask and carry select from the forwarded amount and from the saved one apart, picked last
+  // KRT: the shifter's mask from its edge, four bits, and two mode bits, instead of 17 mask bits decoded in D from the amount (two decoders with
+  // RSC). With T[b] = rotate > 31 - b a left shift keeps bit b where T is 1, a right one where it is 0; a rotate and no shift keep all (RRX: all but
+  // bit 31), 32 or more none. The edge is the rotate amount where the mask has one, else 0, which makes T 0 everywhere: an even bit (g_keep_pair
+  // uses no other but bit 31) is five inputs, the same for all of them. A copy of the rotate, so that this puts no load on the rotator's own
+  parameter bit          KRT = 1'b0,
   parameter bit          RSC = 1'b0,
   // TLX: the fetch queue's two ring slots hold the answer's word as it is; a Thumb one is expanded as it becomes the head
   parameter bit          TLX = 1'b0,
+  // TLS (needs TLX): one Thumb expansion for the head, wherever its word comes from. With two entries in the queue (q_n[1], a register) the next
+  // head is the ring's first, otherwise the answer; so the expander takes that one's halfword, and the ring keeps the raw word alone (which half
+  // follows from the head's PC). The same words in the head on the same clocks (checked against the shift queue below)
+  parameter bit          TLS = 1'b0,
   // BRL: a block transfer's register list without the second Thumb expansion, and the register its first word goes to picked last
   parameter bit          BRL = 1'b0,
   // BTG: a branch's offset by two of its halfword's bits and its target in one addition; a Thumb branch's operand A is LR, whatever its kind
   parameter bit          BTG = 1'b0,
+  // ADR1: E's address from one adder (docs/results/room-a9adr-20261224). temp_base + 4 had an adder of its own, and the sum, the temporary
+  // base, A and M's repeated request met in three muxes behind the two. They are operands of the one adder now, chosen before its carry
+  // chain by registers and m_rq, so nothing is left between the shifted offset's sum and the RAMs' addresses. Needs TMX (temp_wb from the
+  // ALU's result) and REQ1 (the waiting request is in arm9_mem's W registers)
+  parameter bit          ADR1 = 1'b0,
+  // FPR (docs/results/room-a9pc-20261227): the fetch PC steps, holds and restarts in its adder's operands (a step of 0 without a fetch, the reset
+  // address in place of both), and a refused answer's address comes by the registers' load: no cell is left between the adder and fpc
+  parameter bit          FPR = 1'b0,
+  // BLS (same page): a Thumb BL suffix's target, the prefix's sum plus its own offset, from the PC + 4/8 adder. No suffix reads PC + 4 (it stands in
+  // eu.pcv, which neither operand takes then), and an exception in a suffix's place, whose link is PC + 4, keeps it
+  parameter bit          BLS = 1'b0,
+  // PCK (same page): PC + 12, which the operands of a shift by a register read, from the PC + 4/8 adder by its constant instead of a cell per bit
+  // behind two adders. Thumb keeps PC + 4 there (an exception's link is taken from it); its shifts by a register name r0-r7 only
+  parameter bit          PCK = 1'b0,
+  // LNK (same page): a BL prefix's link, PC + 4 + its offset, from the PC + 4/8 adder too: the offset starts at bit 12, beside the 4. The link then
+  // has two sources a bit (PC + 4 here, a call's PC + 2/4), which its registers choose between by themselves
+  parameter bit          LNK = 1'b0,
+  // TBW (ADR1, REQ1): a multiple transfer's running address is arm9_mem's W address (d_wa), not a copy of its own (temp_base). Both take the
+  // address adder's sum as a uop leaves E, but W takes it in every clock without a stall. So while the transfer's next uop isn't in E yet, or
+  // is one without a request, the adder gives W's address back unchanged: only a uop that is there and asks for memory adds the 4 (e_tinc)
+  parameter bit          TBW = 1'b0,
+  // KIM: a branch's target and an address's immediate offset from port B's constant (kconst), which takes the immediate for a branch too, not
+  // from a second register of it (eu.imm). A uop with an immediate target reads nothing on port B unless it is that immediate
+  parameter bit          KIM = 1'b0,
   // SLC: the stall from the answer's two halves (arm9_mem DE3) and one kept term of registers, a single cell after them
   parameter bit          SLC = 1'b0,
   parameter bit         OHB = 1'b0,
@@ -63,6 +98,14 @@ module arm9_core import arm_pkg::*; #(
   // STL: a fetch refused because a store to the ITCM took the port is simply fetched again; the fetches behind it do not go
   // one at a time (i_one, which is for a refusal that lasts)
   parameter bit         STL = 1'b0,
+  // DS5: the issue waits a clock before a store for each d_xs (a store's hit), before any uop for each d_xi (the ITCM's one port)
+  parameter bit         DS5 = 1'b0,
+  // SKP: an instruction whose condition fails costs a clock, as by the TRM (hwref run 36's walker: skipped loads that read each other's
+  // registers cost the DS nothing more). Its other steps are dropped once the flags are settled (dk), and nothing waits for a load, product
+  // or second clock that E's failed uop will not have. A block transfer or LDR PC right behind its CMP: one clock more
+  parameter bit         SKP = 1'b0,
+  // IFW: after a jump while an instruction line is still coming in, nothing issues until it is over (i_fp; arm9_mem IFW)
+  parameter bit         IFW = 1'b0,
   parameter             RF_STYLE = "M10K"   // "MLAB", "M10K", or "M10K_BMLAB" (port B in an MLAB: g_rfkb)
 ) (
   input  logic        clk,
@@ -97,6 +140,7 @@ module arm9_core import arm_pkg::*; #(
   output logic        d_tid,
   output logic        d_priv,
   output logic        d_we,
+  output logic        d_swp,            // a SWP's load is waiting for its word (nds_fabric SWPL)
   output logic [1:0]  d_size,
   output logic [3:0]  d_be,
   output logic [31:0] d_addr,
@@ -104,12 +148,14 @@ module arm9_core import arm_pkg::*; #(
   input  logic [31:0] d_rdata,
   input  logic [31:0] d_lw_it, d_lw_dt, d_lw_rs,   // d_rdata's sources (arm9_mem): d_ls_it ? it : d_ls_dt ? dt : rs
   input  logic        d_ls_it, d_ls_dt,
+  input  logic        d_xs, d_xi,
+  input  logic        i_fp,
   input  logic        d_ok,
   input  logic        d_ok_e, d_ok_t,   // SLC: d_ok is their OR
   input  logic        d_abort,
   input  logic [1:0]  d_wait,
   input  logic        d_hold,           // arm9_mem RDP: the refused access is not sent again yet (its uncached read's answer is not next)
-  output logic        d_seq,            // the request is an LDM transfer and the next one follows it
+  output logic        d_seq,            // the request is an LDM's (STS: or an STM's) transfer and the next one follows it
   output logic [3:0]  d_cnt,            // an LDM's first transfer, sent with its address: the LDM's words (8: 8 or more), else 0
   output logic        d_kill,
   output logic        d_ld,             // REQ1: arm9_mem's W registers take the request (E's; they hold while M waits: its request)
@@ -308,6 +354,20 @@ module arm9_core import arm_pkg::*; #(
   assign fetch_en = run[0] && !halted && !rst && !(e_exec && eu.wfi) &&
                     (flush || (!(i_one && f1_v) && ({1'b0, q_n} + {2'b00, f1_v}) <= 3'd2));
   assign i_req  = fetch_en;
+  // the next fetch PC (bit 0 is always 0: r_tgt clears it, +2/+4 keep it)
+  logic [31:1] fpc_n;
+  generate if (FPR) begin : g_fpr
+    (* keep = 1 *) wire f_ld = f_rew && !flush && !rst;
+`ifdef ARM9_FPR_MUT
+    wire [31:1] f_nx = (rst ? 31'd0 : f_pc[31:1]) + (rst ? reset_pc0[31:1] : {29'd0, !f_th, f_th});                    // (mutant: steps without a fetch)
+`else
+    wire [31:1] f_nx = (rst ? 31'd0 : f_pc[31:1]) + (rst ? reset_pc0[31:1] : {29'd0, fetch_en && !f_th, fetch_en && f_th});
+`endif
+    assign fpc_n = f_ld ? f1_pc[31:1] : f_nx;
+  end else begin : g_fpr0
+    assign fpc_n = rst ? reset_pc0[31:1] : !flush && f_rew ? f1_pc[31:1] : fetch_en ? f_pc[31:1] + (f_th ? 31'd1 : 31'd2) : f_pc[31:1];
+  end endgenerate
+  always_ff @(posedge clk) fpc <= {fpc_n, 1'b0};
   assign i_tid  = 1'b0;
   assign i_priv = (cpsr[4:0] != M_USR);
   assign i_addr = {f_pc[31:2], 2'b00};
@@ -340,13 +400,39 @@ module arm9_core import arm_pkg::*; #(
       $display("arm9_core: ERROR: i_rhw %h is not the answer's halfword %h at %0t", i_rhw,
                f1_pc[1] ? i_rdata[31:16] : i_rdata[15:0], $time);
   // synthesis translate_on
-  arm_thumb u_thumb (.hw(a_hw), .v5(1'b1), .arm(tx_arm), .kind(tx_kind), .boff(tx_boff), .pcalign(tx_pcalign));
+  wire [31:0] tail_word = q_w[q_rp ? 2 : 1];
+  wire [2:0]  tail_kind = q_kind[q_rp ? 2 : 1];
+`ifdef ARM9_TLS_HALF_MUT
+  wire        tail_hi = q_hpc[1];                                     // (mutant: the head's own half again)
+`else
+  wire        tail_hi = q_hpc[1] ^ h_th;                              // TLS: entry 1's pc[1]: the other half in Thumb state, 0 in ARM state
+`endif
+  wire [15:0] tail_hw = !TLS ? q_hw[q_rp ? 2 : 1] : tail_hi ? tail_word[31:16] : tail_word[15:0];
+`ifdef ARM9_TLS_SEL_MUT
+  wire        x_ring = TLS && q_n == 2'd2;                            // (mutant: with three entries the head takes the answer)
+`else
+  wire        x_ring = TLS && q_n[1];
+`endif
+  wire [15:0] x_hw = x_ring ? tail_hw : a_hw;                         // the halfword and the word that can become the head on this clock
+  wire [31:0] x_w  = x_ring ? tail_word : i_rdata;
+`ifdef ARM9_TLS_COND_MUT
+  wire        tail_bc = 1'b0;                                         // (mutant: a conditional branch from the ring is always taken)
+`else
+  wire        tail_bc = tail_kind == TK_B && !tail_hw[13];            // B<cond>: its condition; every other expansion's is always
+`endif
+  wire [3:0]  x_cond = !x_ring ? i_rtop[3:0] : tail_bc ? tail_hw[11:8] : 4'hE;
+  arm_thumb u_thumb (.hw(x_hw), .v5(1'b1), .arm(tx_arm), .kind(tx_kind), .boff(tx_boff), .pcalign(tx_pcalign));
   // the condition field from arm9_mem's per-way decode (i_rtop), the rest from u_thumb (RC13b #2611 -0.510 ns)
-  assign a_ins = f1_th ? {i_rtop[3:0], tx_arm[27:0]} : i_rdata;
+  assign a_ins = f1_th ? {x_cond, tx_arm[27:0]} : x_w;
   // synthesis translate_off
+  // the answer's own expansion, for the checks (TLS: u_thumb may be busy with the ring's word)
+  logic [31:0] sm_arm; logic [2:0] sm_kind; logic sm_pcalign;
+  arm_thumb u_thumb_sim (.hw(a_hw), .v5(1'b1), .arm(sm_arm), .kind(sm_kind), .boff(), .pcalign(sm_pcalign));
+  wire [31:0] sm_ins = f1_th ? {i_rtop[3:0], sm_arm[27:0]} : i_rdata;
+  initial if (TLS && !TLX) $fatal(1, "arm9_core: TLS needs TLX");
   always_ff @(posedge clk)
-    if (!rst && f_take && f1_th && i_rtop !== {tx_kind, tx_arm[31:28]})   // (a refused answer reads 0)
-      $display("arm9_core: ERROR: i_rtop %h is not u_thumb's kind / condition %h at %0t", i_rtop, {tx_kind, tx_arm[31:28]}, $time);
+    if (!rst && f_take && f1_th && i_rtop !== {sm_kind, sm_arm[31:28]})   // (a refused answer reads 0)
+      $display("arm9_core: ERROR: i_rtop %h is not u_thumb's kind / condition %h at %0t", i_rtop, {sm_kind, sm_arm[31:28]}, $time);
   // synthesis translate_on
   // Rebuild the translated Rd bits from the saved halfword at the head.
   // The I-cache way select no longer feeds these two bits through Thumb
@@ -354,14 +440,16 @@ module arm9_core import arm_pkg::*; #(
   logic [31:0] head_thumb;
   arm_thumb u_thumb_rd (.hw(f_hw), .v5(1'b1), .arm(head_thumb), .kind(), .boff(), .pcalign());
   assign h_w = {q_w[0][31:14], h_th ? head_thumb[13:12] : q_w[0][13:12], q_w[0][11:0]};
-  wire [31:0] fill_word = {a_ins[31:14], i_rdata[13:12], a_ins[11:0]};
+  wire [31:0] fill_word = {a_ins[31:14], x_w[13:12], a_ins[11:0]};
   // The two tail slots do not decode. Translate these bits of the
   // saved Thumb halfword as its slot becomes the head.
-  wire [31:0] tail_word = q_w[q_rp ? 2 : 1];
-  wire [15:0] tail_hw = q_hw[q_rp ? 2 : 1];
   logic [31:0] tail_thumb;
   logic        tail_pcalign;
-  arm_thumb u_thumb_tail (.hw(tail_hw), .v5(1'b1), .arm(tail_thumb), .kind(), .boff(), .pcalign(tail_pcalign));
+  generate if (!TLS) begin : g_tail
+    arm_thumb u_thumb_tail (.hw(tail_hw), .v5(1'b1), .arm(tail_thumb), .kind(), .boff(), .pcalign(tail_pcalign));
+  end else begin : g_tail0
+    assign tail_thumb = 32'h0; assign tail_pcalign = 1'b0;
+  end endgenerate
   // TLX (#4420: arm9_mem f_tg -> the way -> i_rhw -> u_thumb -> q_w[1], q_w[2], -0.380 ns, 19 of 22 endpoints; #4418 -> q_pa -0.426):
   // the ring needs no expansion on the way in, as the halfword is there too (q_hw) and registers are early
   wire         tail_th = q_th[q_rp ? 2 : 1];
@@ -490,7 +578,6 @@ module arm9_core import arm_pkg::*; #(
       off = {{6{h_w[23]}}, h_w[23:0], (h_w[31:25] == 7'b1111101) & h_w[24], 1'b0};
     c_tgt  = BTG ? btg_tgt : h_pc + (h_th ? 32'd4 : 32'd8) + off;
     c_bl2  = h_th && bl_v && (f_hw[15:11] == 5'b11111 || (f_hw[15:11] == 5'b11101 && !f_hw[0]));
-    c_bl2t = (bl_t + {20'h0, f_hw[10:0], 1'b0}) & {30'h3FFFFFFF, f_hw[12], 1'b1};
   end
 
 `ifndef SYNTHESIS
@@ -520,6 +607,8 @@ module arm9_core import arm_pkg::*; #(
 
   uop9_t       u, u0;
   logic        more;
+  logic        dk;                     // SKP: the head's condition fails, by settled flags: this uop is its last
+  logic        e_pass;                 // E's condition holds
   logic [1:0]  nstep;
   // D keeps a block transfer at the queue head until its last uop.
   // The cursor is the lowest remaining register, so the head still has
@@ -607,7 +696,24 @@ module arm9_core import arm_pkg::*; #(
   end endgenerate
 
   // the head's PC + 4/8 and + 2/4, one adder each: the decode's and the queue's next head (aa-grind 2026-12-19)
-  wire  [31:0] pc8_h = h_pc + (h_th ? 32'd4 : 32'd8);
+`ifdef ARM9_BLS_MUT
+  wire         bl_suf = BLS && c_cls == C_TBR && (c_kind == TK_BL2 || c_kind == TK_BLX2);      // (mutant: an interrupt's link behind a BL prefix is the call's target)
+`else
+  wire         bl_suf = BLS && c_cls == C_TBR && (c_kind == TK_BL2 || c_kind == TK_BLX2) && !(h_ab || take_fiq || take_irq);
+`endif
+`ifdef ARM9_PCK_MUT
+  wire         pc_rs = PCK && c_cls == C_DP && c_ins[4];                                 // (mutant: an immediate operand with bit 4 set reads PC + 12, too)
+`else
+  wire         pc_rs = PCK && c_cls == C_DP && !c_ins[25] && c_ins[4];
+`endif
+  wire         bl_pre = LNK && c_cls == C_TBR && c_kind == TK_BL1 && !(h_ab || take_fiq || take_irq);
+`ifdef ARM9_LNK_MUT
+  wire  [19:0] bl_hi  = {9'h0, f_hw[10:0] & {11{bl_pre}}};                                 // (mutant: the prefix's offset without its sign)
+`else
+  wire  [19:0] bl_hi  = {{9{f_hw[10]}}, f_hw[10:0]} & {20{bl_pre}};
+`endif
+  wire  [31:0] pc8_h = (bl_suf ? bl_t : h_pc) + (bl_suf ? {20'h0, f_hw[10:0], 1'b0} : {bl_hi, 8'h0, !h_th, h_th || pc_rs, 2'b00});
+  assign c_bl2t = (BLS ? pc8_h : bl_t + {20'h0, f_hw[10:0], 1'b0}) & {30'h3FFFFFFF, f_hw[12], 1'b1};
   wire  [31:0] link4_h = h_pc + (h_th ? 32'd2 : 32'd4);
   always_comb begin
     logic [31:0] ins;
@@ -711,7 +817,7 @@ module arm9_core import arm_pkg::*; #(
         end else if (ins[4]) begin
           // register-specified shift: Rs into temp_amt first (the DS: 2 cycles)
           u.sh_type = {1'b0, ins[6:5]};
-          u.pcv = u.pcv_c;                       // h_pc + 12
+          if (!PCK) u.pcv = u.pcv_c;             // h_pc + 12 (PCK: pc8_h is, in ARM state)
           if (ustep == 2'd0) begin
             u.amt_save = 1'b1;
             u.alu = AL_MOV;
@@ -974,6 +1080,8 @@ module arm9_core import arm_pkg::*; #(
           if (list != 16'h0) begin
             more = 1'b1; nstep = 2'd1;
           end
+          // ADR1: the temporary base is the address adder's result, so the adder gets what the base is, with a request or without one
+          if (ADR1) u.maddr = ins[23] ? MA_A : MA_SUM;
           if (blk_mg) begin
             u.blk_pu = 1'b1;                // the next word is 4 after this one
             u.maddr = ins[23] ? MA_A : MA_SUM;
@@ -987,6 +1095,7 @@ module arm9_core import arm_pkg::*; #(
               u.bwen = BB && ins[21];         // (the base isn't in the list: blk_mc)
             end else begin
               u.mem = MO_STORE;
+              u.mseq = STS;
               u.lc = nrl_r;
 `ifndef ARM9_BLKPC_MUT
               u.c_pc = 1'b0;                  // (the default takes list bits 11:8, r8-r11, for an Rs of 15; the list has another word, so this one is never the PC)
@@ -996,6 +1105,9 @@ module arm9_core import arm_pkg::*; #(
         end else if (ustep == 2'd2 || (ustep == 2'd1 && ins[20] && fwb && rl_pc_only)) begin
           u.wen = 1'b1;
           u.wsrc = WS_TWB;
+`ifndef ARM9_TBW2_MUT
+          if (TBW) u.maddr = MA_TADDR;           // (no request: W's address stays for the PC's load behind it; mutant without it)
+`endif
           u.lw = rn;
           more = ustep == 2'd1;
           nstep = 2'd3;
@@ -1021,6 +1133,7 @@ module arm9_core import arm_pkg::*; #(
             nstep = lastx ? 2'd2 : 2'd1;
           end else begin
             u.mem = MO_STORE;
+            u.mseq = STS && !lastx;
             u.lc = r; c_bank = bcl;
             u.c_pc = (r == 4'hF);
             u.wen = ins[21] && lastx;
@@ -1062,7 +1175,7 @@ module arm9_core import arm_pkg::*; #(
             u.wen = 1'b1;
             u.wsrc = WS_LINK;
             u.lw = 4'hE;
-            u.link = c_tgt;
+            u.link = LNK ? pc8 : c_tgt;
           end
           default: begin                       // BL / BLX suffix
             u.ra = phys_regk(4'hE, mcl); u.la = 4'hE;
@@ -1324,28 +1437,61 @@ module arm9_core import arm_pkg::*; #(
   logic [4:0]  m_bwa, b_a;
   logic [3:0]  m_lbw, b_l;
   logic [31:0] b_d;
+  wire e_n = cpsr[31], e_cc = cpsr[29], e_vflag = cpsr[28];
+`ifdef ARM9_COND_STALE_Z_MUT
+  logic delayed_z;
+  always_ff @(posedge clk) delayed_z <= !rst && cpsr[30];
+  wire e_eq_z = delayed_z;
+`else
+  wire e_eq_z = cpsr[30];
+`endif
+  wire e_hi = e_cc && !cpsr[30];
+  wire e_ge = e_n == e_vflag;
+  wire e_gt = e_ge && !cpsr[30];
+  wire [14:0] e_predicates = {1'b1, !e_gt, e_gt, !e_ge, e_ge, !e_hi, e_hi,
+                             !e_vflag, e_vflag, !e_n, e_n, !e_cc, e_cc, !e_eq_z, e_eq_z};
   logic e_ldx;                         // E's uop loads (its value is in W two clocks later)
   assign e_ldx = eu.valid && eu.wen && eu.wsrc == WS_MEM;
+  // SKP: what E's and M's uops hold back, they hold back only if they run
+  wire e_on = !SKP || e_pass, m_on = !SKP || m_exec;
+  // the flags a uop leaving D will find in E are cpsr's now, unless a uop in E (the ALU's) or up to W (MSR, S on a product, a restore) writes them
+  logic [2:0] fw;
+  always_ff @(posedge clk)
+    if (rst) fw <= 3'd0; else if (!stall) fw <= {fw[1:0], d_go && (u.mflag || u.mq || u.msr || u.restore)};
+  wire f_uns = fw != 3'd0 || (eu.valid && eu.flags != FL_NONE);
+  logic [14:0] d_cd;
+  always_comb for (int c = 0; c < 15; c++) d_cd[c] = u0.cond == 4'(c);
+`ifndef SYNTHESIS
+  // an instruction's later steps never see other flags than its first
+  always_ff @(posedge clk)
+    if (!rst && dk && d_go && ustep != 2'd0 && ((eu.valid && e_exec && eu.pc == h_pc) || (m_v && m_exec && m_pc == h_pc)))
+      $error("arm9_core SKP: step %0d dropped, an earlier one ran (pc %h)", ustep, h_pc);
+`endif
+`ifdef ARM9_SKPF_MUT
+  assign dk = SKP && h_v && !inject && !h_ab && (d_cd & e_predicates) == 15'd0;              // (mutant: by flags still being written)
+`else
+  assign dk = SKP && h_v && !inject && !h_ab && !f_uns && (d_cd & e_predicates) == 15'd0;
+`endif
   always_comb begin
     logic h_ld, h_bh, h_mul, h_amt, h_mf, h_wpc, h_exc, h_bub, h_sl, h_b, psrw;
     // load-use: the value comes from W, so a reader waits while the load is in E (bytes/halfwords: also in M)
-    h_ld  = e_ldx && rd_f(eu.lw);
-    h_bh  = m_v && m_ld && m_wen && m_ldbh && rd_f(m_lw);
+    h_ld  = e_ldx && e_on && rd_f(eu.lw);
+    h_bh  = m_v && m_on && m_ld && m_wen && m_ldbh && rd_f(m_lw);
     // a product is written in W, read from the last-write bypass after it
-    h_mul = (eu.valid && eu.mulw && eu.wen && rd_f(eu.lw)) || (m_v && m_mulw && m_wen && rd_f(m_lw));
+    h_mul = (eu.valid && e_on && eu.mulw && eu.wen && rd_f(eu.lw)) || (m_v && m_on && m_mulw && m_wen && rd_f(m_lw));
     // a register-specified shift whose amount was written right before waits one clock (SHA: it does not, as on the DS)
     h_amt = !SHA && c_cls == C_DP && !c_ins[25] && c_ins[4] && ustep == 2'd0 && eu.valid && eu.wen && eu.lw == c_ins[11:8];
     // product flags are written in W
-    h_mf  = ((eu.valid && (eu.mflag || eu.mq)) || (m_v && (m_mflag || m_mq))) && psr_user(u);
+    h_mf  = ((eu.valid && e_on && (eu.mflag || eu.mq)) || (m_v && m_on && (m_mflag || m_mq))) && psr_user(u);
     // nothing issues behind a load into the PC (it redirects from W)
-    h_wpc = (eu.valid && eu.wpc) || (m_v && m_wpc);
+    h_wpc = (eu.valid && e_on && eu.wpc) || (m_v && m_on && m_wpc);
     // CPSR/SPSR writers wait until no memory access ahead of them can still abort
     psrw  = u.exc || u.msr || u.restore || u.set_thumb || u.clr_thumb || u.wfi;
-    h_exc = psrw && ((eu.valid && eu.mem != MO_NONE) || (m_v && m_mem));
+    h_exc = psrw && ((eu.valid && e_on && eu.mem != MO_NONE) || (m_v && m_on && m_mem));
     // E busy a second clock (MUL/MLA, the long multiplies' last uop)
-    h_bub = eu.valid && eu.mbub;
+    h_bub = eu.valid && e_on && eu.mbub;
     // the DS: a load right behind a store waits one clock
-    h_sl  = u.mem == MO_LOAD && eu.valid && eu.mem == MO_STORE;
+    h_sl  = u.mem == MO_LOAD && eu.valid && e_on && eu.mem == MO_STORE;
     // BB: one base waits at a time (b_*). This uop's base reaches it three clocks from now; until then the one ahead, of
     // another register, needs a clock in which W writes nothing
     h_b   = BB && u.bwen && ((eu.valid && eu.bwen && eu.lbw != u.lbw) ||
@@ -1356,7 +1502,24 @@ module arm9_core import arm_pkg::*; #(
 `endif
     hold  = h_ld || h_bh || h_mul || h_amt || h_mf || h_wpc || h_exc || h_bub || h_sl || h_b;
   end
-  assign have = h_v && !hold;
+  logic lk;
+  always_ff @(posedge clk) lk <= !rst && IFW && i_fp && (lk || flush);
+  // (a SWP's store goes right behind its load, whatever is owed: gen_skip.py found the gap)
+`ifdef ARM9_SWPG_MUT
+  assign have = h_v && !hold && !(DS5 && (xi != 2'd0 || xs != 2'd0 && u.mem == MO_STORE));   // (as before 2026-12-29)
+`else
+  assign have = h_v && !hold && !lk && !(DS5 && !u.st_temp && (xi != 2'd0 || xs != 2'd0 && u.mem == MO_STORE));
+`endif
+  // DS5: the clocks owed; a clock without a store pays all of the stores', a stalled one none
+  logic [1:0]  xs, xi;
+  wire  [1:0]  xs_n = stall ? xs : (h_v && u.mem == MO_STORE && xs != 2'd0) ? xs - 2'd1 : 2'd0;
+  wire  [1:0]  xi_n = stall || xi == 2'd0 ? xi : xi - 2'd1;
+  always_ff @(posedge clk)
+    if (rst || !DS5) begin xs <= 2'd0; xi <= 2'd0; end
+    else begin
+      xs <= xs_n + 2'(d_xs && xs_n != 2'd3);
+      xi <= xi_n + 2'(d_xi && xi_n != 2'd3);
+    end
   assign d_go = have && !stall && !flush;
 
   // Register file: three read ports, one write port; the read address is
@@ -1452,6 +1615,7 @@ module arm9_core import arm_pkg::*; #(
   // maddr + 4 -> temp_addr, -3.06 ns)
   logic [31:0] temp_base;
   logic        temp_inc;
+  logic        e_tinc;                 // TBW: the uop in E is there and asks for memory at the running address
   assign temp_addr = temp_base + {29'd0, temp_inc, 2'b00};
   logic [7:0]  temp_amt;
   logic [2:0]  temp_sh_type;
@@ -1462,20 +1626,8 @@ module arm9_core import arm_pkg::*; #(
   logic        w_fw;
   // Decode the condition with D's uop. The flags must still be live in E.
   logic [14:0] e_condition;
-  wire e_n = cpsr[31], e_cc = cpsr[29], e_vflag = cpsr[28];
-`ifdef ARM9_COND_STALE_Z_MUT
-  logic delayed_z;
-  always_ff @(posedge clk) delayed_z <= !rst && cpsr[30];
-  wire e_eq_z = delayed_z;
-`else
-  wire e_eq_z = cpsr[30];
-`endif
-  wire e_hi = e_cc && !cpsr[30];
-  wire e_ge = e_n == e_vflag;
-  wire e_gt = e_ge && !cpsr[30];
-  wire [14:0] e_predicates = {1'b1, !e_gt, e_gt, !e_ge, e_ge, !e_hi, e_hi,
-                             !e_vflag, e_vflag, !e_n, e_n, !e_cc, e_cc, !e_eq_z, e_eq_z};
-  assign e_exec = eu.valid && (|(e_condition & e_predicates)) && !m_rdr && !w_rdr;
+  assign e_pass = |(e_condition & e_predicates);
+  assign e_exec = eu.valid && e_pass && !m_rdr && !w_rdr;
 `ifndef SYNTHESIS
   always_ff @(posedge clk)
     if (!rst && eu.valid && !m_rdr && !w_rdr &&
@@ -1596,6 +1748,7 @@ module arm9_core import arm_pkg::*; #(
            (BB ? {32{oh[5]}} & b_d : 32'h0);
   endfunction
   logic        kb_imm;                  // port B's constant is the immediate (else the PC value)
+  wire         kb_i = kb_imm || KIM && eu.rdr == RD_IMM;           // (KIM: or a branch's target)
   // port B's constant, chosen in D and registered with the uop (#2367: kb_imm -> e_b -> m_wd, -0.777 ns): E's
   // operand AND-OR takes it as one term, without kb_imm's select and its fanout
   logic [31:0] kconst;
@@ -1638,15 +1791,15 @@ module arm9_core import arm_pkg::*; #(
       $error("arm9_core: ERROR: mode class %0d, cpsr mode %h", mcl, cpsr_s[4:0]);
   // simulation: the selects are one-hot, so this is the AND-OR it replaces
   always_ff @(posedge clk)
-    if (!rst && eu.valid && (e_a !== ohpick(oh_a, rf_a, eu.pcv) || e_b !== ohpick(oh_b, rf_b, kb_imm ? eu.imm : eu.pcv) ||
+    if (!rst && eu.valid && (e_a !== ohpick(oh_a, rf_a, eu.pcv) || e_b !== ohpick(oh_b, rf_b, kb_i ? eu.imm : eu.pcv) ||
                              e_c !== ohpick(oh_c, rf_c, eu.pcv_c)))
       $error("arm9_core: operand mux differs from the one-hot AND-OR (selects %b %b %b, pc %h)", oh_a, oh_b, oh_c, eu.pc);
   always_ff @(posedge clk)
     if (!rst && oh_b[2] && e_bw !== w_wd)
       $error("arm9_core: port B's W register %h, w_wd %h (pc %h)", e_bw, w_wd, eu.pc);
   always_ff @(posedge clk)
-    if (!rst && eu.valid && kconst !== (kb_imm ? eu.imm : eu.pcv))
-      $error("arm9_core: kconst %h, port B's constant %h (pc %h)", kconst, kb_imm ? eu.imm : eu.pcv, eu.pc);
+    if (!rst && eu.valid && kconst !== (kb_i ? eu.imm : eu.pcv))
+      $error("arm9_core: kconst %h, port B's constant %h (pc %h)", kconst, kb_i ? eu.imm : eu.pcv, eu.pc);
   always_ff @(posedge clk)
     if (!rst && eu.valid) begin
       logic [31:0] xo, yo;
@@ -1665,7 +1818,7 @@ module arm9_core import arm_pkg::*; #(
   // simulation: the registered selects give what the compares in E would
   always_ff @(posedge clk)
     if (!rst && eu.valid && (e_a !== (eu.a_pc ? eu.pcv : fwd(eu.ra, rf_a)) ||
-                             e_b !== (eu.b_imm ? eu.imm : eu.b_pc ? eu.pcv : fwd(eu.rb, rf_b)) ||
+                             e_b !== (eu.b_imm ? eu.imm : eu.b_pc ? (KIM && eu.rdr == RD_IMM ? eu.imm : eu.pcv) : fwd(eu.rb, rf_b)) ||
                              e_c !== (eu.c_pc ? eu.pcv_c : fwd(eu.rc, rf_c))))
       $error("arm9_core: bypass select differs from the E compare (pc %h)", eu.pc);
 `endif
@@ -1774,11 +1927,24 @@ module arm9_core import arm_pkg::*; #(
   shc_t        shc_e, shc_r;                                    // (rot and keep not used)
   assign shc_e = shctl(eu.sh_type, e_c[7:0]);
   assign shc_r = shctl(u.sh_reg ? temp_sh_type : u.sh_type, u.sh_reg ? temp_amt : u.sh_amt);
-  wire  [4:0]  kr_amt   = shift_by_register ? temp_amt[4:0] : immediate_amount;
-  wire         kr_left  = (shift_immediate && immediate_type == 2'd0) || (shift_by_register && temp_sh_type == SH_LSL);
-  wire         kr_right = (shift_immediate && ^immediate_type) || (shift_by_register && (temp_sh_type == SH_LSR || temp_sh_type == SH_ASR));
-  wire         kr_none  = (shift_immediate && ^immediate_type && immediate_amount == 5'd0) || (shift_by_register && temp_sh_type < SH_ROR && |temp_amt[7:5]);
-  wire         kr_rrx   = (shift_immediate && &immediate_type && immediate_amount == 5'd0) || (shift_by_register && temp_sh_type > SH_ROR);
+  // The instruction's class comes last (#4614 -0.169, #4620 -0.175 ns: q_cls -> the decode -> kr_left / kr_amt -> 32 compares ->
+  // e_shc.keep): instruction bit 4 alone tells a register's shift (1) from an immediate's (0; a load's or store's register offset has it 0,
+  // or it is undefined), so the amount and the type follow it, and whether the uop shifts at all only gates the finished mask
+`ifdef ARM9_KRL_MUT
+  wire         kr_on    = shift_by_register;                                            // (mutant: an immediate shift never masks)
+`else
+  wire         kr_on    = shift_immediate || shift_by_register;
+`endif
+`ifdef ARM9_KRS_MUT
+  wire         kr_sel   = c_ins[5];                                                     // (mutant: the type's low bit, not bit 4)
+`else
+  wire         kr_sel   = c_ins[4];
+`endif
+  wire  [4:0]  kr_amt   = kr_sel ? temp_amt[4:0] : immediate_amount;
+  wire         kr_left  = kr_sel ? temp_sh_type == SH_LSL : immediate_type == 2'd0;
+  wire         kr_right = kr_sel ? (temp_sh_type == SH_LSR || temp_sh_type == SH_ASR) : ^immediate_type;
+  wire         kr_none  = kr_sel ? temp_sh_type < SH_ROR && |temp_amt[7:5] : ^immediate_type && immediate_amount == 5'd0;
+  wire         kr_rrx   = kr_sel ? temp_sh_type > SH_ROR : &immediate_type && immediate_amount == 5'd0;
 `ifdef ARM9_RSC_MUT
   wire         ke_none  = 1'b0;                                                         // (mutant: an amount of 32 or more keeps bits)
 `else
@@ -1790,10 +1956,34 @@ module arm9_core import arm_pkg::*; #(
   generate
     for (bit_index = 0; bit_index < 32; bit_index++) begin : g_keep_rsc
       wire ke = eu.sh_type == SH_LSL ? e_c[4:0] > 5'(bit_index) : e_c[4:0] > 5'(31 - bit_index);
-      wire kr = !(kr_none || (kr_left && kr_amt > 5'(bit_index)) || (kr_right && kr_amt > 5'(31 - bit_index)) || (bit_index == 31 && kr_rrx));
+      wire kr = !(kr_on && (kr_none || (kr_left && kr_amt > 5'(bit_index)) || (kr_right && kr_amt > 5'(31 - bit_index)) || (bit_index == 31 && kr_rrx)));
       assign d_keep_rsc[bit_index] = rs_e ? !(ke_none || (ke_on && ke) || (bit_index == 31 && ke_rrx)) : kr;
     end
   endgenerate
+  // KRT's mode, {the mask has an edge, keep where T is 0, keep bit 31}: of a register's shift (E's Rs or the saved amount; never RRX), of an
+  // immediate's (#0: LSL none, LSR and ASR by 32, ROR as RRX), and 011 where the uop shifts nothing or rotates an immediate
+  function automatic logic [2:0] km_reg(input logic [2:0] ty, input logic hi, input logic z);
+`ifdef ARM9_KRT_Z_MUT
+    return ty >= SH_ROR ? 3'b011 : {!hi, !hi && ty != SH_LSL, !hi && (ty == SH_LSL || z)};      // (mutant: a left shift by 0 keeps nothing)
+`elsif ARM9_KRT_ON_MUT
+    return ty >= SH_ROR ? 3'b011 : {1'b1, !hi && (ty != SH_LSL || z), !hi && (ty == SH_LSL || z)};      // (mutant: a shift by more than 32 has an edge)
+`else
+    return ty >= SH_ROR ? 3'b011 : {!hi, !hi && (ty != SH_LSL || z), !hi && (ty == SH_LSL || z)};
+`endif
+  endfunction
+  wire         km_zi = immediate_amount == 5'd0;
+`ifdef ARM9_KRT_RRX_MUT
+  wire  [2:0]  km_i  = immediate_type == 2'd0 ? {1'b1, km_zi, 1'b1} : immediate_type == 2'd3 ? 3'b011 : {1'b1, !km_zi, 1'b0};      // (mutant: RRX keeps bit 31)
+`else
+  wire  [2:0]  km_i  = immediate_type == 2'd0 ? {1'b1, km_zi, 1'b1} : immediate_type == 2'd3 ? {2'b01, !km_zi} : {1'b1, !km_zi, 1'b0};
+`endif
+`ifdef ARM9_KRT_HI_MUT
+  wire         km_he = |e_c[7:6], km_ht = |temp_amt[7:6];                                                                     // (mutant: 32 to 63 taken for 0 to 31)
+`else
+  wire         km_he = |e_c[7:5], km_ht = |temp_amt[7:5];
+`endif
+  wire  [2:0]  d_km  = rs_e ? km_reg(eu.sh_type, km_he, e_c[4:0] == 5'd0) : !kr_on ? 3'b011 :
+                       kr_sel ? km_reg(temp_sh_type, km_ht, temp_amt[4:0] == 5'd0) : km_i;
   shc_t        d_shc;
   always_comb begin
     d_shc = shctl(d_sh_type, d_amt);
@@ -1858,7 +2048,33 @@ module arm9_core import arm_pkg::*; #(
   logic [31:0] keep_before_rotate, keep_after_rotate;
   logic        sh_fasr, sh_frrx;
   logic [2:0]  sh_csel;
-  assign sc      = e_shc;
+  logic [1:0]  e_km;                                            // KRT: keep where T is 0, keep bit 31
+  logic [4:0]  e_kb;                                            // KRT: the mask's edge (bit 0 for the checks alone)
+  wire  [4:0]  d_kb = d_rot & {5{d_km[2]}};
+  wire  [31:0] krt_keep;
+  generate
+    for (bit_index = 0; bit_index < 32; bit_index++) begin : g_krt
+      if (bit_index == 31) assign krt_keep[bit_index] = e_km[0];
+`ifdef ARM9_KRT_EDGE_MUT
+      else if (bit_index % 2 == 0) assign krt_keep[bit_index] = e_km[1] ^ (e_kb[4:1] >= 4'(15 - bit_index / 2));   // (mutant: the edge two bits off)
+`else
+      else if (bit_index % 2 == 0) assign krt_keep[bit_index] = e_km[1] ^ (e_kb[4:1] > 4'(15 - bit_index / 2));
+`endif
+      else assign krt_keep[bit_index] = e_km[1] ^ (e_kb > 5'(31 - bit_index));                                     // (for the checks: nothing reads it)
+    end
+  endgenerate
+  always_comb begin
+    sc = e_shc;
+    if (KRT) sc.keep = krt_keep;
+  end
+`ifndef SYNTHESIS
+  // simulation: the mask D's edge and mode give is the decoded one, for every instruction at the head
+  logic [31:0] krt_ref;
+  always_comb for (int b = 0; b < 32; b++) krt_ref[b] = b == 31 ? d_km[0] : d_km[1] ^ (d_kb > 5'(31 - b));
+  always_ff @(posedge clk)
+    if (!rst && h_v && !stall && KRT && krt_ref !== d_keep)
+      $error("arm9_core KRT: mask %h, not %h (edge %0d, mode %b, pc %h)", krt_ref, d_keep, d_kb, d_km, h_pc);
+`endif
   assign sh_rot  = sc.rot;
   // The mask has a single boundary. Its parity is the rotate's low
   // bit for either direction, including RRX. An odd position thus
@@ -2019,14 +2235,15 @@ module arm9_core import arm_pkg::*; #(
   // rotator -> sh_out -> a_off -> address adder -> w_addr, -0.411 ns at 0 C). The same as a_imm ? imm : sh_none ? e_b
   // : sh_out
   logic [31:0] a_ot;
+  wire [31:0] e_imm = KIM ? kconst : eu.imm;
   wire a_rotated = !a_imm && !sh_none;
   always_comb
     for (int i = 0; i < 32; i++) begin
 `ifdef ARM9_AOFF_MUT
-      a_ot[i] = a_imm ? eu.imm[i] : sh_none ? ((sh_fasr & e_b[31]) | (sh_frrx & cpsr[29] & (i == 31))) :
+      a_ot[i] = a_imm ? e_imm[i] : sh_none ? ((sh_fasr & e_b[31]) | (sh_frrx & cpsr[29] & (i == 31))) :
                 ((sh_fasr & e_b[31]) | (sh_frrx & cpsr[29] & (i == 31)));   // (mutant: an unshifted register offset as the fill)
 `else
-      a_ot[i] = a_imm ? eu.imm[i] : sh_none ? e_b[i] : ((sh_fasr & e_b[31]) | (sh_frrx & cpsr[29] & (i == 31)));
+      a_ot[i] = a_imm ? e_imm[i] : sh_none ? e_b[i] : ((sh_fasr & e_b[31]) | (sh_frrx & cpsr[29] & (i == 31)));
 `endif
       a_off[i] = sh_rot[0] ? (a_rotated && keep_after_rotate[i] ? x_rot4[(i + 1) % 32] : a_ot[i])
                           : (a_rotated && keep_before_rotate[i] ? x_rot4[i] : a_ot[i]);
@@ -2042,11 +2259,42 @@ module arm9_core import arm_pkg::*; #(
   // One address carry chain for both signs. The extra low bit supplies
   // subtraction's +1 without a second arithmetic operation or result mux.
   wire         a_sub = (eu.alu == AL_SUB);
-  wire [32:0]  a_addsub = {e_a, 1'b1} + {a_off ^ {32{a_sub}}, a_sub};
-  assign a_sum = a_addsub[32:1];
   logic [31:0] maddr_o;                // maddr when it is not the address adder's sum
   assign maddr_o = (eu.maddr == MA_A) ? e_a : temp_addr;
-  assign maddr = (eu.maddr == MA_SUM) ? a_sum : maddr_o;
+  // ADR1: two selects for the adder. 10 A + offset, 11 A - offset, 00 A alone, 01 the temporary base with its + 4, or, while M's request goes
+  // out again, that request's address: arm9_mem's W registers hold it (d_wa), and only the bits the RAMs read are asked for then (d_ld is 0,
+  // so nobody loads the others)
+  wire         a_on  = !m_rq && eu.maddr == MA_SUM;
+  wire         a_alt = m_rq || (a_on ? a_sub : eu.maddr == MA_TADDR);
+`ifdef ARM9_TBW_MUT
+  wire         a_inc = !m_rq && eu.maddr == MA_TADDR && temp_inc;                    // (mutant: a uop still waited for steps the address)
+`else
+  wire         a_inc = !m_rq && (TBW ? e_tinc : eu.maddr == MA_TADDR) && temp_inc;
+`endif
+`ifndef SYNTHESIS
+  initial if (TBW && !(ADR1 && REQ1)) $error("arm9_core TBW: needs ADR1 and REQ1");
+  always_ff @(posedge clk)
+    if (TBW && !rst && e_exec && !m_rq && eu.maddr == MA_TADDR && d_wa !== temp_base)
+      $error("arm9_core TBW: W's address %h, the running address %h (pc %h)", d_wa, temp_base, eu.pc);
+`endif
+  generate if (ADR1) begin : g_adr1
+    wire [31:0] a_t = TBW ? d_wa : {temp_base[31:15], m_rq ? d_wa[14:2] : temp_base[14:2], temp_base[1:0]};
+    // bit 2's first operand is chosen in front of the adder's cell, whose inputs take the + 4 beside the offset
+    (* keep = 1 *) wire a_x2 = !a_on && a_alt ? a_t[2] : e_a[2];
+    wire [31:0] a_x = {!a_on && a_alt ? a_t[31:3] : e_a[31:3], a_x2, !a_on && a_alt ? a_t[1:0] : e_a[1:0]};
+`ifdef ARM9_ADR1_MUT
+    wire [31:0] a_y = {a_on ? a_off[31:3] ^ {29{a_alt}} : 29'h0, a_on ? a_off[2] ^ a_alt : a_alt && temp_inc, a_on ? a_off[1:0] ^ {2{a_alt}} : 2'b00};   // (mutant: M's repeated request 4 too far)
+`else
+    wire [31:0] a_y = {a_on ? a_off[31:3] ^ {29{a_alt}} : 29'h0, a_on ? a_off[2] ^ a_alt : a_inc, a_on ? a_off[1:0] ^ {2{a_alt}} : 2'b00};
+`endif
+    wire [32:0] a_addsub = {a_x, 1'b1} + {a_y, a_on && a_alt};
+    assign a_sum = a_addsub[32:1];
+    assign maddr = a_sum;
+  end else begin : g_adr0
+    wire [32:0]  a_addsub = {e_a, 1'b1} + {a_off ^ {32{a_sub}}, a_sub};
+    assign a_sum = a_addsub[32:1];
+    assign maddr = (eu.maddr == MA_SUM) ? a_sum : maddr_o;
+  end endgenerate
   // A block-transfer setup uses the same address sum for its saved
   // writeback and (for decrement modes) the first transfer's base.
   logic        tb_s;
@@ -2055,11 +2303,11 @@ module arm9_core import arm_pkg::*; #(
     tb_s = ((eu.taddr == TA_NEXT || eu.taddr == TA_ADDR) && eu.maddr == MA_SUM) ||
            (eu.taddr == TA_BLOCK && !eu.blk_u);
     tb_o = (eu.taddr == TA_BLOCK) ? e_a : maddr_o;
-    tb_n = tb_s ? a_sum : tb_o;
+    tb_n = ADR1 || tb_s ? a_sum : tb_o;          // (ADR1: maddr is the same wherever temp_base loads: TA_BLOCK's MA_A / MA_SUM go with blk_u)
   end
 `ifndef SYNTHESIS
   always_ff @(posedge clk)
-    if (!rst && e_exec && eu.maddr == MA_SUM && (eu.mem != MO_NONE || eu.taddr == TA_ADDR) && a_sum !== sum33[31:0])
+    if (!rst && e_exec && !(ADR1 && m_rq) && eu.maddr == MA_SUM && (eu.mem != MO_NONE || eu.taddr == TA_ADDR) && a_sum !== sum33[31:0])
       $error("arm9_core: address adder %h, ALU %h", a_sum, sum33[31:0]);
 `endif
 
@@ -2072,13 +2320,16 @@ module arm9_core import arm_pkg::*; #(
   // SWP's load already saved Rm in the M replay register. A byte
   // swap needs only its low byte, which is unmodified by replication.
   assign st_data = eu.st_temp ? (REQ1 ? d_wd : m_dwd) : e_c;
+  always_ff @(posedge clk) if (rst) d_swp <= 1'b0; else if (!stall) d_swp <= e_live && eu.st_save;
 `ifndef SYNTHESIS
   logic [31:0] swp_original;
   logic        swp_first = 1'b0;
   always_ff @(posedge clk) begin
     if (!rst && e_live && eu.st_save) swp_original <= e_c;
     if (!stall) swp_first <= e_live && eu.st_save;
+`ifndef ARM9_SWPG_MUT
     if (!rst && e_live && eu.st_temp && !swp_first) $error("arm9_core: SWP's second half not right behind the first at %h", eu.pc);
+`endif
     if (!rst && e_live && eu.st_temp &&
         (eu.msize == MS_B ? st_data[7:0] !== swp_original[7:0]
                           : st_data !== swp_original))
@@ -2123,7 +2374,7 @@ module arm9_core import arm_pkg::*; #(
   assign d_we     = rq_m ? m_dwe : (eu.mem == MO_STORE);
   assign d_size   = rq_m ? m_dsz : eu.msize;
   assign d_be     = rq_m ? m_dbe : e_be;
-  assign d_addr[14:2]           = m_rq ? (REQ1 ? d_wa[14:2] : m_da[14:2]) : maddr[14:2];
+  assign d_addr[14:2]           = m_rq && !ADR1 ? (REQ1 ? d_wa[14:2] : m_da[14:2]) : maddr[14:2];
   assign {d_addr[31:15], d_addr[1:0]} = rq_m ? {m_da[31:15], m_da[1:0]} : {maddr[31:15], maddr[1:0]};
   assign d_wdata  = rq_m ? m_dwd : e_wdata;
   assign cp_req   = m_rq ? m_cp : e_creq;
@@ -2188,7 +2439,7 @@ module arm9_core import arm_pkg::*; #(
   // simulation: temp_wb against its write under e_live (the stalled form), wherever a uop reads it
   logic [31:0] twb_ref;
   always_ff @(posedge clk) begin
-    if (e_live && eu.taddr == TA_BLOCK) twb_ref <= a_sum;
+    if (e_live && eu.taddr == TA_BLOCK) twb_ref <= ADR1 ? sum33[31:0] : a_sum;
     if (!rst && e_exec && eu.wsrc == WS_TWB && twb !== twb_ref)
       $error("arm9_core: temp_wb %h, the stalled form's %h (pc %h)", twb, twb_ref, eu.pc);
   end
@@ -2196,7 +2447,7 @@ module arm9_core import arm_pkg::*; #(
 `ifndef SYNTHESIS
   // simulation: list setup uses a plain immediate add or subtract.
   always_ff @(posedge clk) begin
-    if (!rst && e_live && eu.taddr == TA_BLOCK && a_sum !== sum33[31:0])
+    if (!rst && e_live && eu.taddr == TA_BLOCK && !(ADR1 && eu.blk_u) && a_sum !== sum33[31:0])
       $error("arm9_core: block writeback %h, the ALU's %h (pc %h)", a_sum, sum33[31:0], eu.pc);
     if (!rst && e_live && (eu.taddr == TA_NEXT || eu.taddr == TA_ADDR || eu.taddr == TA_BLOCK) &&
         tb_n !== ((eu.taddr == TA_BLOCK) ? (eu.blk_u ? opa : sum33[31:0]) : maddr))
@@ -2268,7 +2519,7 @@ module arm9_core import arm_pkg::*; #(
     // e_rdr alone (#2842 5asR: cpsr_s -> condition -> e_exec inside the target case -> r_tgt -> i_addr -> ITCM
     // address, -0.750 ns)
     case (eu.rdr)
-      RD_IMM:  e_tgt = eu.imm;
+      RD_IMM:  e_tgt = e_imm;
       RD_ALU:  if (eu.rdx) e_tgt = e_b;
       default: ;
     endcase
@@ -2637,8 +2888,7 @@ module arm9_core import arm_pkg::*; #(
   always_ff @(posedge clk) begin
     if (sp_we) begin spsr_m[sp_wa] <= sp_wd; sp_vld[sp_wa] <= 1'b1; end
     if (rst) begin
-      fpc <= {reset_pc0[31:1], 1'b0}; fth <= 1'b0;   // (PC bit 0 is always 0: r_tgt clears it, +2/+4 keep it;
-                                                     //  written as a constant so synthesis drops the loop, aa-grind)
+      fth <= 1'b0;
       f1_v <= 1'b0; ep <= 1'b0; i_one <= 1'b0;
       q_n <= 2'd0; q_rp <= 1'b0;
       cpsr_s <= psr13({24'h0, 8'hD3});
@@ -2666,12 +2916,7 @@ module arm9_core import arm_pkg::*; #(
       f1_th <= f_th;
       f1_ep <= flush ? !ep : ep;
       if (flush || f_rew) ep <= !ep;
-      if (!flush && f_rew) begin fpc <= {f1_pc[31:1], 1'b0}; fth <= f1_th; end
-      else begin
-        fpc[31:1] <= fetch_en ? f_pc[31:1] + (f_th ? 31'd1 : 31'd2) : f_pc[31:1];
-        fpc[0] <= 1'b0;
-        fth <= f_th;
-      end
+      fth <= !flush && f_rew ? f1_th : f_th;          // (fpc: fpc_n)
       if (flush) i_one <= 1'b0;
 `ifdef ARM9_STL_MUT
       else if (f_rew) i_one <= !STL;                 // (mutant: never one at a time)
@@ -2683,7 +2928,7 @@ module arm9_core import arm_pkg::*; #(
       begin
         logic pop;
         logic [1:0] rs;                     // the ring slot the answer goes into (1 or 2)
-        pop = have && !stall && !inject && !mf;     // (not d_go: a flush clears the queue anyway)
+        pop = have && !stall && !inject && (!mf || dk);     // (not d_go: a flush clears the queue anyway)
         // (docs/arm9-fetch-queue.md, design B) the answer goes into the first free slot every clock, taken or not: an
         // answer not taken lies beyond the count and is overwritten. i_ok (f_take) reaches only q_n, no data register
         // (RC10 #2361: I-tag -> i_ok -> f_take -> the slot's enable -> q_w -0.588); the shift queue kept in
@@ -2692,9 +2937,17 @@ module arm9_core import arm_pkg::*; #(
         if (q_n == 2'd1 || q_n == 2'd2) begin        // behind the head: entry q_n's ring slot
           q_w[rs]  <= TLX ? i_rdata : {fill_word[31:7], i_rdata[6], fill_word[5:2], i_rdata[1], fill_word[0]};
           q_th[rs] <= f1_th; q_ab[rs] <= i_abort;
-          q_hw[rs] <= a_hw; q_cls[rs] <= a_cls; q_kind[rs] <= f1_th ? i_rtop[6:4] : TK_ARM; q_pa[rs] <= f1_th && tx_pcalign;
+          if (!TLS) begin q_hw[rs] <= a_hw; q_pa[rs] <= f1_th && tx_pcalign; end
+          q_cls[rs] <= a_cls; q_kind[rs] <= f1_th ? i_rtop[6:4] : TK_ARM;
         end
-        if (pop && q_n >= 2'd2) begin               // the head takes entry 1 from the ring
+        if (TLS) begin
+          if (q_n == 2'd0 || pop) begin             // the head takes entry 1 from the ring, or the answer
+            q_w[0]  <= fill_word; q_hw[0] <= x_hw; q_pa[0] <= f1_th && tx_pcalign;
+            q_th[0] <= q_n[1] ? q_th[q_rp ? 2 : 1] : f1_th; q_ab[0] <= q_n[1] ? q_ab[q_rp ? 2 : 1] : i_abort;
+            q_cls[0] <= q_n[1] ? q_cls[q_rp ? 2 : 1] : a_cls; q_kind[0] <= q_n[1] ? tail_kind : f1_th ? i_rtop[6:4] : TK_ARM;
+          end
+          if (pop && q_n[1]) q_rp <= !q_rp;
+        end else if (pop && q_n >= 2'd2) begin      // the head takes entry 1 from the ring
           q_w[0] <= tail_next;
           q_th[0] <= q_th[q_rp ? 2 : 1]; q_ab[0] <= q_ab[q_rp ? 2 : 1];
           q_hw[0] <= q_hw[q_rp ? 2 : 1]; q_cls[0] <= q_cls[q_rp ? 2 : 1]; q_kind[0] <= q_kind[q_rp ? 2 : 1];
@@ -2730,7 +2983,7 @@ module arm9_core import arm_pkg::*; #(
         bl_v <= 1'b0;
       end else if (d_go) begin
         if (!inject) begin
-          ustep <= more ? nstep : 2'd0;
+          ustep <= more && !dk ? nstep : 2'd0;
           if (c_cls == C_BLK) rl_r <= blk_mg ? lowest16(rl_rest) : nrl_r;
           bl_v <= (c_kind == TK_BL1) && c_cls == C_TBR;
           if (!BLT && c_kind == TK_BL1) bl_t <= c_tgt;
@@ -2739,6 +2992,7 @@ module arm9_core import arm_pkg::*; #(
       end
       if (!stall) begin
         eu <= u;
+        if (dk) eu.last <= 1'b1;
         for (int c = 0; c < 15; c++) e_condition[c] <= u.cond == 4'(c);
         fs_a <= fsel(u.ra); fs_b <= fsel(u.rb); fs_c <= fsel(u.rc);
         oh_a <= VIS ? oh_a_vis : TMX ? oh_a_next : onehot(fsel(u.ra), u.a_pc); oh_b <= onehot(fsel(u.rb), u.b_imm || u.b_pc); oh_c <= oh_c_next;
@@ -2748,18 +3002,22 @@ module arm9_core import arm_pkg::*; #(
         e_bw <= m_ld ? m_ldv : m_wd;          // (masked in E by oh_b[2])
 `endif
         kb_imm <= u.b_imm;
-`ifdef ARM9_KCONST_MUT
+`ifdef ARM9_KIM_MUT
+        kconst <= u.b_imm ? u.imm : u.pcv;                                       // (mutant: a branch's target isn't there)
+`elsif ARM9_KCONST_MUT
         kconst <= u.pcv;
 `else
-        kconst <= u.b_imm ? u.imm : u.pcv;
+        kconst <= (u.b_imm || KIM && u.rdr == RD_IMM) ? u.imm : u.pcv;
 `endif
+        e_tinc <= d_go && u.maddr == MA_TADDR && u.mem != MO_NONE;
         e_wd_sum <= result_is_sum(u.alu) && u.wsrc != WS_LINK && u.wsrc != WS_TWB;
         e_wd_sat <= u.alu == AL_QADD || u.alu == AL_QSUB;
         e_swap <= u.alu == AL_RSB || u.alu == AL_RSC || u.alu == AL_QADD || u.alu == AL_QSUB;
         e_inv  <= u.alu == AL_SUB || u.alu == AL_CMP || u.alu == AL_SBC || u.alu == AL_RSB || u.alu == AL_RSC || u.alu == AL_QSUB;
         a_imm <= u.b_imm && u.sh_type == SH_LSL && !u.sh_reg && u.sh_amt == 8'd0;
         e_shc <= d_shc;
-        e_shc.keep <= RSC ? d_keep_rsc : d_keep;
+        e_shc.keep <= KRT ? 32'h0 : RSC ? d_keep_rsc : d_keep;
+        e_km <= KRT ? d_km[1:0] : 2'b11; e_kb <= KRT ? d_kb : 5'd0;
         e_shc.rot <= d_rot;
         if (!u.sh_reg) e_shc.fasr <= e_fasr_n;
         e_shn <= u.sh_type == SH_LSL && !u.sh_reg && u.sh_amt == 8'd0;
@@ -3003,7 +3261,7 @@ module arm9_core import arm_pkg::*; #(
     else begin
       logic pop;
       logic [1:0] n;
-      pop = have && !stall && !inject && !mf;
+      pop = have && !stall && !inject && (!mf || dk);
       n = so_n;
       if (pop) begin
         for (int e = 0; e < 2; e++) begin
@@ -3015,8 +3273,8 @@ module arm9_core import arm_pkg::*; #(
       end
       if (f_take && !flush) begin
         if (n == 2'd0) so_hpc <= f1_pc;
-        so_w[n]  <= a_ins; so_th[n] <= f1_th; so_ab[n] <= i_abort;
-        so_hw[n] <= a_hw; so_cls[n] <= a_cls; so_kind[n] <= f1_th ? tx_kind : TK_ARM; so_pa[n] <= f1_th && tx_pcalign;
+        so_w[n]  <= sm_ins; so_th[n] <= f1_th; so_ab[n] <= i_abort;
+        so_hw[n] <= a_hw; so_cls[n] <= a_cls; so_kind[n] <= f1_th ? sm_kind : TK_ARM; so_pa[n] <= f1_th && sm_pcalign;
         n = n + 2'd1;
       end
       so_n <= flush ? 2'd0 : n;
@@ -3035,7 +3293,7 @@ module arm9_core import arm_pkg::*; #(
         // (TLX: a Thumb slot of the ring is the raw word; its expansion is checked as it becomes the head)
         if (TLX && i != 0 && q_th[k]) expected = q_w[k];
         if ((i == 0 ? h_w !== so_w[i] : q_w[k] !== expected) ||
-            q_th[k] !== so_th[i] || q_ab[k] !== so_ab[i] || q_hw[k] !== so_hw[i] ||
+            q_th[k] !== so_th[i] || q_ab[k] !== so_ab[i] || (!(TLS && i != 0) && q_hw[k] !== so_hw[i]) ||
             q_cls[k] !== so_cls[i] || q_kind[k] !== so_kind[i] || (!(TLX && i != 0) && q_pa[k] !== so_pa[i]))
           $error("arm9_core: queue entry %0d %h, the shift queue's %h", i, q_w[k], so_w[i]);
       end

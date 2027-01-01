@@ -468,8 +468,8 @@ static u32 c_ph, c_r, c_set, c_jp, c_x, c_y, c_idle, c_tq, c_fbq, c_act, c_kind,
 #define PTS_ID   0x31505444u  /* "DTP1" */
 #define PT_NONE  0xFFFFu      /* (y 255: no point) */
 static u32 c_pt[4], c_run, c_walk, c_start, c_age, c_end;  /* (c_run 4: setup's picture is on screen, its buffer free) */
-#define K_TOUCH  1            /* the menu's codes: 0 None, 1 Touch, 2 Circle, 3 Big Circle, 4-7 Swipe Up Left Down Right, 8 Rub */
-#define K_RUB    8
+#define K_TOUCH  1            /* the menu's codes: 0 None, 1 Touch, 2 Circle, 3 Big Circle, 4-7 Swipe Up Left Down Right, 8 Rub, 9 Blow (the microphone's, all in hardware) */
+#define K_RUB    8u
 #define W_START  (1u << 14)
 #define W_STOP   (1u << 15)
 #define W_CARD   (1u << 13)
@@ -578,7 +578,7 @@ static void ctl_step(void)
             if (!tog || c_age == 180 || SD(PTS_W) != PTS_ID) {
                 for (u32 b = 0; b < 4; b++) {
                     c_pt[b] = PT_NONE;
-                    if (tog && c_set >> 4 * b & 15) c_walk |= 1u << b;
+                    if (tog && (c_set >> 4 * b & 15) - 1 < K_RUB) c_walk |= 1u << b;
                 }
                 SD(PTS_W) = 0;
                 if (c_walk) { c_run = 1; c_card = 5; c_on = 0; c_mc = M_DONE; ctl = W_START; }
@@ -624,8 +624,8 @@ static void ctl_step(void)
         } else if (!touch) c_act = 0;
         else {
             u32 b, k = 0;
-            for (b = 0; b < 4; b++) if (hit >> b & 1 && (k = c_set >> 4 * b & 15)) break;
-            if (k) {                                /* a press starts a gesture, taking over from a running one */
+            for (b = 0; b < 4; b++) if (hit >> b & 1 && (k = c_set >> 4 * b & 15) - 1 < K_RUB) break;
+            if (b < 4) {                             /* a press starts a gesture, taking over from a running one */
                 if (k >> 2 == 1) {                  /* a swipe reads on the turned screen: CW one direction on, CCW one back */
                     u32 rot = c_set >> 20 & 3;
                     k = 4 | ((k + (rot == 2 ? 1 : rot == 1 ? 3 : 0)) & 3);

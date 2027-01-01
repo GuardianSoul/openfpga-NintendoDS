@@ -23,7 +23,7 @@ static void flush(FILE* f, uint32_t frame, uint32_t polys, uint32_t verts, const
 	fputc('F', f);
 	put32(f, frame); put32(f, polys); put32(f, verts);
 	put32(f, g->dispcnt); put32(f, g->flushattr);
-	fputc(g->alpharef, f);
+	fputc(g->dispcnt & 4 ? g->alpharef : 0, f);   // the renderer's reference, as the census writes it: 0 with the alpha test off
 	fwrite(g->toon, 2, 32, f);
 	fwrite(g->edge, 2, 8, f);
 	put32(f, g->fogcolor); put32(f, g->fogoffset);

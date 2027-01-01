@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""settle.py RTL.pkl EXC.txt PAIRS.pkl OUT.pkl [ZEROS]: for the launch registers of a two-clock path within one clock
+"""settle.py RTL.pkl EXC.txt PAIRS.pkl OUT.pkl [ZEROS [GONE.txt]]: for the launch registers of a two-clock path within one clock
 (set_multicycle_path -setup 2, launch and capture register on the same clock), the registers that tell when they are
 settled.
 
@@ -18,7 +18,7 @@ clocks) before the edge:
 - logic starts as free variables (that can only add cases): every net a logic cell drives, and in a second try
   the nets whose logic reads none of the registers g's next value depends on, a register of their state machines
   or L. While the proof fails on such variables the cells behind them are evaluated instead; what still fails
-  after that, or goes over the size limit, is no witness.
+  after that is no witness; what goes over the size limit is given to a SAT solver with every cell evaluated.
 - states that cannot occur are left out, by two kinds of invariant from power-up on: the pairs of registers PAIRS
   proves never 1 together (pairs.py, pairscheck.py), and the state machines proven here to have at most one state
   at a time. Quartus names a state machine's registers PREFIX.STATE and stores the reset state inverted; a group
@@ -28,6 +28,8 @@ clocks) before the edge:
   proof of all pairs of states in one piece goes over the size limit, each pair is proven by itself: together they say
   the same. (NDSPlay082's first fit, #4505: the fabric's state machine was given up at the limit without a word, 7 of
   the fabric's 8 witnesses went with it, 856 pins failed in xrob.py instead of 18, and restore.py put back far too much.)
+  A pair that is over the limit too goes to the SAT solver. (150d1cac9: one of the fabric's 28 pairs, S_FR with S_WAIT, was; again
+  its machine was given up, and firstedge.py had 1,201 places to prove one by one for want of its witnesses.)
 An asynchronous clear changes a register without a clock edge: L may have one only when g has the same one and
 v = 1 (the clear closes the witness with it), and g may have one only when v = 1. Registers with a preset or an
 asynchronous load, or that power up 1, are not used.
@@ -40,6 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.setrecursionlimit(1000000)
 import xrob
 from nl import BDD, Over, CONST, LOUT, cell_fn
+from aigcec import AIG, cec
 
 class NoX:
     """no launch point is unknown: plain next-state functions"""
@@ -99,6 +102,10 @@ def main(argv):
     pmap = collections.defaultdict(set)
     for a, b in pairs: pmap[a].add(b); pmap[b].add(a)
     regs = {c['ports']['q'][0]: n for n, c in N.cells.items() if c['type'] == 'dffeas'}
+    # launch registers that are not in this netlist any more: the constraints name what the RTL synthesis left, and merging nets that are always equal
+    # (seed letter j) can leave a register without a reader. Only what samecheck.py lists, and only if the netlist has nothing of that name
+    took = {l.strip() for l in open(argv[6])} if len(argv) > 6 and argv[6] != '-' else set()
+    took = {q for q in took if q not in regs and q not in N.drv and q not in R.drvany and q not in N.asink and not N.rd.get(q)}
     def clock(q): return R.ck(N.cells[regs[q]], 'clk')
     def usable(q):
         return (q in regs and R.launch(q)[0] == 'reg' and port(R, regs[q], 'prn') is None and port(R, regs[q], 'aload') is None
@@ -185,11 +192,17 @@ def main(argv):
             def build(e):
                 B = e.B; na, nb = nextv(e, a), nextv(e, b)
                 return B.AND(B.AND(atmost(e, G, r0), B.NOT(na[1] if a != r0 else na[0])), B.NOT(nb[1] if b != r0 else nb[0]))
-            return prove(build) or prove(build, set(G))
+            lim = False
+            for keep in (None, set(G)):
+                if prove(build, keep): return True
+                lim |= why[0] == 'limit'
+            if not lim: return False
+            nsat[0] += 1; e = Abs(R, AIG(), None, None); f = build(e); ok = f == 0 or cec(e.B, f, 0, 120) is True; nsat[1] += ok      # every cell evaluated
+            return ok
         for r0 in G + [None]:
             if not breaks(G, r0) and all(one(r0, a, b) for i, a in enumerate(G) for b in G[i + 1:]): return [r0]
         return None
-    ngroups = 0; two = []
+    ngroups = 0; two = []; nsat = [0, 0]                              # proofs over the size limit, and those of them the SAT solver made
     for (pre, ck), G in sorted(by.items()):
         if len(G) < 2 or len(G) > 40 or len({port(R, regs[q], 'clrn') for q in G}) != 1: continue
         ngroups += 1
@@ -279,7 +292,7 @@ def main(argv):
         return f
     supm = {}
     def sup(g):
-        """the launch points g's next value depends on, with the other registers of their state machines; None when too large"""
+        """the launch points g's next value depends on, with the other registers of their state machines"""
         if g not in supm:
             e = Abs(R, BDD(LIM), None, None)
             try:
@@ -288,23 +301,44 @@ def main(argv):
                 for q in list(s):
                     if q in mate: s |= set(onehot[mate[q]][0])
                 supm[g] = s
-            except Over: supm[g] = None
+            except Over:                                              # too large as a function: all that its logic is wired to, which can only be more.
+                s = {g}                                               # (test only chooses with it what starts as a free variable: the proof is the same)
+                for p, ss in N.cells[regs[g]]['ports'].items():
+                    if p in ('q', 'clk') or p in xrob.ASYNC_PORTS['dffeas']: continue
+                    for x in ss: s |= R.cone(x)[1]
+                for q in list(s):
+                    if q in mate: s |= set(onehot[mate[q]][0])
+                supm[g] = s
+                print('  %s: too large as a function, its registers taken from the wiring: %d' % (xrob.short(g)[-40:], len(s)))
             e.B.free()
         return supm[g]
     def test(q, g, v):
         s = sup(g)
-        if s is None: return False
         keep = s | {q}
         if q in mate: keep |= set(onehot[mate[q]][0])
         def build(e):
             x1, x0 = nextv(e, g); return care(e, e.B.AND(maychange(e, q), e.B.NOT(x0 if v else x1)), keep)
-        return prove(build) or prove(build, keep)
+        if prove(build): return True
+        lim = why[0] == 'limit'
+        if prove(build, keep): return True
+        return (lim or why[0] == 'limit') and bysat(q, g, v, keep)
+    def bysat(q, g, v, keep):
+        """the same condition with every cell evaluated (no free variables), for ABC's SAT solver: where the BDDs go over their size limit"""
+        nsat[0] += 1; e = Abs(R, AIG(), None, None); B = e.B; x1, x0 = nextv(e, g)
+        f = B.AND(maychange(e, q), B.NOT(x0 if v else x1))
+        for pre in sorted({mate[r] for r in keep if r in mate}): f = B.AND(f, atmost(e, *onehot[pre]))
+        for a in [n for n in e.vid if n in pmap]:
+            for b in pmap[a]:
+                if a < b and b in e.vid: f = B.AND(f, B.NOT(B.AND(e.var(a)[0], e.var(b)[0])))
+        ok = f == 0 or cec(B, f, 0, 120) is True; nsat[1] += ok
+        return ok
 
     out = collections.defaultdict(list); nw = 0; used = set()
     for x in RU.exc:
         if x['kind'] != 'multicycle_path' or x['opts'] != ['-setup', '2'] or not x['fnode'] or not x['tnode'] or x['fclk'] or x['tclk']: continue
-        L = sorted(q for q in x['fnode'] if usable(q))
-        if len(L) != len(x['fnode']): print('constraint %d: %d of its %d launch points are not plain registers: no witness' % (x['id'], len(x['fnode']) - len(L), len(x['fnode']))); continue
+        L = sorted(q for q in x['fnode'] if usable(q)); lost = [q for q in x['fnode'] if not usable(q) and q not in took]
+        if lost: print('constraint %d: %d of its %d launch points are not plain registers: no witness' % (x['id'], len(lost), len(x['fnode']))); continue
+        if len(L) != len(x['fnode']): print('constraint %d: %d of its %d launch registers are not in this netlist any more: nothing starts there' % (x['id'], len(x['fnode']) - len(L), len(x['fnode'])))
         cks = {clock(q) for q in L}
         if len(cks) != 1: print('constraint %d: launch registers of %d clocks: no witness' % (x['id'], len(cks))); continue
         ck = cks.pop(); Ls = set(L)
@@ -343,6 +377,7 @@ def main(argv):
         for g, v in alive:
             ms = sorted({mate[r] for r in sup(g) | Ls if r in mate}); used |= set(ms)
             print('    %s = %d%s' % (xrob.short(g), v, ('   (state machines: ' + ', '.join(xrob.short(m) for m in ms) + ')') if ms else ''))
+    if nsat[0]: print('over the size limit as BDDs: %d proofs, %d of them made by the SAT solver' % tuple(nsat))
     for pre in sorted(used):
         G, r0 = onehot[pre]; print('state machine %s: %d registers, at most one state at a time%s' % (xrob.short(pre), len(G), '' if r0 is None else ', %s stored inverted' % r0.split('.')[-1]))
     pickle.dump({q: sorted(set(w)) for q, w in out.items()}, open(outp, 'wb'))

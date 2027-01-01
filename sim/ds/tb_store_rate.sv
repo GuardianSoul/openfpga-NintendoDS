@@ -13,7 +13,7 @@ module tb_store_rate #(parameter integer SBW_EARLY = 0);
     logic a_req = 0, a_ack, a_rvalid, a_wnext, a_n16 = 0; logic [21:2] a_addr = 0;
     nds_g3d_store #(.SL(9), .CL(10), .DROP(1), .WQ_AW(6), .URG(1), .VTX_RGB_PACK(1), .VTX_FIN(1), .WBLK(1), .LBLK(1), .FLINK(1), .ORDX(1)) dut (
         .clk, .rst, .po_valid, .po_ready, .po_type, .po_data(128'd0), .po_index, .po_wv, .po_wk, .po_wd,
-        .so_we(z1), .so_pos(z11), .so_idx(z11), .so_done(z1), .so_count({z1,z11}), .drawing(), .lists_bld(), .frame_go(z1), .abort(1'b0), .diag_ld(),
+        .so_we(z1), .so_pos(z11), .so_idx(z11), .so_done(z1), .l230(z1), .so_count({z1,z11}), .drawing(), .lists_bld(), .frame_go(z1), .abort(1'b0), .diag_ld(),
         .ps_line_req(z1), .ps_line_y(z11[7:0]), .y_lim(9'd255), .ps_valid(), .ps_ready(1'b1), .ps_type(), .ps_data(), .ps_vdata(),
         .p_req(g_req), .p_we(g_we), .p_addr(g_addr), .p_wdata(g_wdata), .p_n8(g_n8), .p_w4(g_w4), .p_wnext(g_wnext),
         .p_ack(g_ack), .p_rvalid(g_rvalid), .p_rdata(mr_rdata), .p_wdrained(1'b1), .p_urg(g_urg));

@@ -397,3 +397,175 @@ module gpu2d_ram_be_as #(
     end
 `endif
 endmodule
+
+// The palettes (gpu2d PALH): written 32 bits wide with byte enables, read 16 bits wide (raddr[0] the half), so no half is chosen behind the RAM. The same
+// two M10Ks, each with half the bits of every color. A read of a word written at the same edge gives the old one; astall holds the read address in the
+// M10K. CPU: the write port also reads (the word at waddr, new data at a write), as nds_tdp_ram's port A.
+module gpu2d_ram_pal #(
+    parameter int AW = 9,
+    parameter bit CPU = 0
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [3:0]    be,
+    input  logic [AW-1:0] waddr,
+    input  logic [31:0]   wdata,
+    output logic [31:0]   wq,
+    input  logic          astall,
+    input  logic [AW:0]   raddr,
+    output logic [15:0]   rdata
+);
+`ifdef ALTERA_RESERVED_QIS
+    generate if (CPU) begin : g_td
+    altsyncram #(
+        .operation_mode                     ("BIDIR_DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (32),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (16),
+        .widthad_b                          (AW + 1),
+        .numwords_b                         (2 << AW),
+        .width_byteena_a                    (4),
+        .width_byteena_b                    (2),
+        .byte_size                          (8),
+        .outdata_reg_a                      ("UNREGISTERED"),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .indata_reg_b                       ("CLOCK0"),
+        .wrcontrol_wraddress_reg_b          ("CLOCK0"),
+        .byteena_reg_b                      ("CLOCK0"),
+        .read_during_write_mode_port_a      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_port_b      ("NEW_DATA_NO_NBE_READ"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0         (clk),
+        .address_a      (waddr),
+        .data_a         (wdata),
+        .wren_a         (we),
+        .byteena_a      (be),
+        .q_a            (wq),
+        .address_b      (raddr),
+        .addressstall_b (astall),
+        .data_b         (16'd0),
+        .wren_b         (1'b0),
+        .byteena_b      (2'b11),
+        .q_b            (rdata)
+    );
+    end else begin : g_sd
+    assign wq = 32'd0;
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (32),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (16),
+        .widthad_b                          (AW + 1),
+        .numwords_b                         (2 << AW),
+        .width_byteena_a                    (4),
+        .byte_size                          (8),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .clock_enable_input_a               ("BYPASS"),
+        .clock_enable_input_b               ("BYPASS"),
+        .clock_enable_output_b              ("BYPASS"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0         (clk),
+        .address_a      (waddr),
+        .data_a         (wdata),
+        .wren_a         (we),
+        .byteena_a      (be),
+        .address_b      (raddr),
+        .addressstall_b (astall),
+        .q_b            (rdata)
+    );
+    end endgenerate
+`else
+    logic [3:0][7:0] mem [0:(1<<AW)-1];
+    // synthesis translate_off
+    initial for (int i = 0; i < (1<<AW); i++) mem[i] = '0;
+    // synthesis translate_on
+    logic [AW:0]     ra_h = '0;
+    wire  [AW:0]     ra = astall ? ra_h : raddr;
+    always_ff @(posedge clk) begin
+        logic [31:0] w;
+        w = mem[waddr];
+        for (int l = 0; l < 4; l++) if (we && be[l]) w[l*8 +: 8] = wdata[l*8 +: 8];
+        if (we) mem[waddr] <= w;
+        wq <= w;
+        rdata <= ra[0] ? mem[ra[AW:1]][3:2] : mem[ra[AW:1]][1:0];
+        if (!astall) ra_h <= raddr;
+    end
+`endif
+endmodule
+
+// Simple dual-port RAM, four 9-bit lanes with a write enable each, one registered read that holds its word while re is low. A read of the
+// address written at the same edge gives the OLD word, by name: Quartus inferred the ARM7 store buffer's block (nds_arm7_port g_sb.g_be)
+// as "Don't care" although the RTL reads old data there, and on the Pocket a byte store merged into a word was lost (NDSPlay108, cpuduo.nds).
+module gpu2d_ram_be9_old #(
+    parameter int AW = 3
+) (
+    input  logic          clk,
+    input  logic [3:0]    we,
+    input  logic [AW-1:0] waddr,
+    input  logic [35:0]   wdata,
+    input  logic          re,
+    input  logic [AW-1:0] raddr,
+    output logic [35:0]   rdata
+);
+`ifdef ALTERA_RESERVED_QIS
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .width_a                            (36),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (36),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .width_byteena_a                    (4),
+        .byte_size                          (9),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .address_reg_b                      ("CLOCK0"),
+        .rdcontrol_reg_b                    ("CLOCK0"),
+        .address_aclr_b                     ("NONE"),
+        .outdata_aclr_b                     ("NONE"),
+        .clock_enable_input_a               ("BYPASS"),
+        .clock_enable_input_b               ("BYPASS"),
+        .clock_enable_output_b              ("BYPASS"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .power_up_uninitialized             ("FALSE"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0         (clk),
+        .address_a      (waddr),
+        .data_a         (wdata),
+        .wren_a         (|we),
+        .byteena_a      (we),
+        .address_b      (raddr),
+        .rden_b         (re),
+        .q_b            (rdata)
+    );
+`else
+    logic [3:0][8:0] mem [0:(1 << AW) - 1];
+    initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0;
+    always_ff @(posedge clk) begin
+        for (int b = 0; b < 4; b++) if (we[b]) mem[waddr][b] <= wdata[9 * b +: 9];
+        if (re) rdata <= mem[raddr];
+`ifdef RAM_BE9_NEW_MUT
+        for (int b = 0; b < 4; b++) if (re && we[b] && waddr == raddr) rdata[9 * b +: 9] <= wdata[9 * b +: 9];   // (mutant: the new word, as the chip did)
+`endif
+    end
+`endif
+endmodule

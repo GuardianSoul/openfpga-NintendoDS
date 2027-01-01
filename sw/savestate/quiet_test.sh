@@ -2,7 +2,7 @@
 # quiet_test.sh [-DSS_WFI_MUT]: ss9.c's quiet() by itself, on registers in a table: which frames a save takes
 cd "$(dirname "$0")" || exit 1; t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 python3 - > $t/q.h <<'P'
-s = open('ss9.c').read(); i = s.index('static u32 quiet('); print(s[i:s.index('static u32 again(void)', i)])
+s = open('ss9.c').read(); i = s.index('static u32 quiet('); print(s[i:s.index('\n}\n', i) + 3])
 P
 cat > $t/t.c <<'C'
 #include <stdio.h>
@@ -24,11 +24,11 @@ static u32 rd(u32 a)
 static const u32 cfg[4] = { 0, 0, 150, 30 };
 static struct { u32 quiet7; struct { u32 pc; } r9; } SS = { 3, { 0x02001234 } };
 #define S (&SS)
-static u32 card9(u32 rom) { return rom; }
+static u32 blk; static u32 card9(u32 rom) { return !(rom && blk); }   // (blk: a block of the card under way)
 static u32 gx_idle(void) { return !H.busy; }
 #include "q.h"
-static int bad;
-static void t(const char* n, u32 slept, u32 f, u32 want) { u32 g = quiet(slept, f); if (g != want) { bad++; printf("FAIL: %s, frame %u: %u, not %u\n", n, f, g, want); } H = H0; }
+static int bad; static u32 STK;
+static void t(const char* n, u32 slept, u32 f, u32 want) { u32 g = quiet(slept, f, STK); if (g != want) { bad++; printf("FAIL: %s, frame %u: %u, not %u\n", n, f, g, want); } H = H0; }
 int main(void)
 {
     H0.op = 0xEE070F90; H = H0;                 // MCR p15, 0, r0, c7, c0, 4
@@ -37,6 +37,7 @@ int main(void)
     H.op = 0xEE070F9A; t("another CP15 write", 0, 151, 0);
     H.op = 0xE1A00000; t("elsewhere", 0, 151, 0); H.op = 0xE1A00000; t("elsewhere", 0, 180, 0); H.op = 0xE1A00000; t("elsewhere", 0, 181, 1);
     H.op = 0xE1A00000; t("elsewhere, the DS asleep", 1, 5, 1);
+    blk = 1; t("a block under way", 1, 160, 0); STK = 0x80; t("a block not begun", 1, 160, 1); blk = 0; STK = 0;
     for (int c = 0; c < 4; c++)
     {
         H.dma[c] = 0xBC400070; t("a list DMA on", 0, 160, 0); H.dma[c] = 0xBC400070; t("a list DMA on", 0, 181, 1); H.dma[c] = 0xFC400070; t("the same with its IRQ", 0, 160, 0);

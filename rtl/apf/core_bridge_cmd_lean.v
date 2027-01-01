@@ -18,7 +18,7 @@
 
 // DT_SDP (core_top_ds): the data table in one simple-dual-port M10K (nds_dt_sdp: the bridge's accesses first, the
 // core's reads report datatable_hold); 0: mf_datatable, a true-dual-port pair of blocks, as the template
-module core_bridge_cmd_lean #(parameter DT_SDP = 0) (
+module core_bridge_cmd_lean #(parameter DT_SDP = 0, parameter DOCK = 0) (
 
 input   wire            clk,
 output  reg             reset_n,
@@ -65,6 +65,7 @@ input   wire    [31:0]  savestate_maxloadsize,
 
 output  reg             osnotify_inmenu,
 output  wire    [31:0]  osnotify_cart,      // (NDS) 0x00B1's parameter word's bits 24, 16, 15, 7:0 (core_top_ds GC_DIAG)
+output  reg             osnotify_docked = 0, // (NDS) DOCK: 0x00B2's bit 0, the Pocket is in the Dock
 output  reg             host_other = 0,     // (NDS) a host command other than 0x000x and the savestates' 0x00Ax is being parsed
 
 output  reg             savestate_start,        // core should detect rising edge on this,
@@ -445,6 +446,11 @@ always @(posedge clk) begin
             // bit 24 Play Cartridge, 16 power, 15 a GBA cartridge, 7:0 the adapter): kept, answered OK, not an error
             cart_note <= {host_20[24], host_20[16:15], host_20[7:0]};
             hstate <= ST_DONE_OK;
+        end
+        16'h00B2: begin
+            // (NDS, 2026-12-31) OS Notify: Docked State, sent as the Pocket goes into and out of the Dock (DOCK 0: an unknown command, as before)
+            if (DOCK) osnotify_docked <= host_20[0];
+            hstate <= DOCK ? ST_DONE_OK : ST_DONE_ERR;
         end
         default: begin
             hstate <= ST_DONE_ERR;

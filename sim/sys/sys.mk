@@ -7,7 +7,7 @@ SYS_RTL    := rtl/ds/nds_dsp_add.sv rtl/ds/nds_dsp_add2.sv rtl/sys/sys_ram.sv rt
               rtl/sys/sys_math.sv rtl/sys/sys_dma.sv rtl/sys/nds_sys.sv
 SYS_TB     := $(SYS_BUILD)/obj/Vnds_sys
 SYS_ARGS   ?=
-SYS_VFLAGS := --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
+SYS_VFLAGS := $(SYS_VX) $(if $(SQD),-GSQD=1) $(if $(DVD),-GDVD=1) $(SYS_DEF) --cc --exe --build -j 8 -O3 --x-assign fast --x-initial fast \
               -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNUSEDSIGNAL --top-module nds_sys
 
 .PHONY: test-sys sys-mutate
@@ -19,7 +19,7 @@ $(SYS_TB): $(SYS_RTL) sim/sys/tb_sys.cpp sim/sys/golden_sys.h sim/sys/sys.mk
 	  || { tail -40 $(SYS_BUILD)/verilator.log; exit 1; }
 
 test-sys: $(SYS_TB)
-	$(SYS_TB) $(SYS_ARGS)
+	$(SYS_TB) $(if $(SQD),--sqd) $(if $(DVD),--dvd) $(SYS_ARGS)
 
 # Deliberate bugs the tests must catch (sim/sys/mutate.sh)
 sys-mutate:

@@ -206,10 +206,10 @@ echo "PROJECT_REVISION = \"$top\"" > $top.qpf
            arm/arm9_mem.sv arm/arm_cpu.sv arm/cdc_req.sv arm/cdc_fifo.sv arm/cdc_a7.sv arm/cpu_domain.sv \
            ds/nds_dsp_add.sv ds/nds_dsp_add2.sv sys/sys_ram.sv sys/sys_irq.sv sys/sys_timers.sv sys/sys_ipc.sv sys/sys_math.sv sys/sys_dma.sv sys/nds_sys.sv \
            gpu2d/gpu2d_pkg.sv gpu2d/gpu2d_ram.sv gpu2d/gpu2d_cache.sv gpu2d/gpu2d_bg.sv gpu2d/gpu2d_obj.sv gpu2d/gpu2d.sv \
-           ds/nds_ram.sv ds/nds_lcache.sv ds/nds_arm7_port.sv ds/nds_arm7_port_min.sv ds/nds_fabric.sv ds/nds_vram.sv ds/nds_io.sv ds/nds_disp_refs.sv ds/nds_disp.sv \
+           ds/nds_ram.sv ds/nds_lcache.sv ds/nds_arm7_port.sv ds/nds_arm7_port_min.sv ds/nds_fabric.sv ds/nds_vram.sv ds/nds_io.sv ds/nds_disp_refs.sv ds/nds_disp.sv ds/nds_vslot.sv ds/nds_ff.sv \
            sound/sound_ram.sv sound/sound.sv \
            gpu3d/gpu3d_pkg.sv gpu3d/gpu3d_div4.sv gpu3d/gpu3d_ram.sv gpu3d/gpu3d_edge.sv gpu3d/gpu3d_front.sv gpu3d/gpu3d_fpass.sv gpu3d/gpu3d_raster.sv \
-           gpu3d/gpu3d_gxu_pkg.sv gpu3d/gpu3d_gxrom.sv gpu3d/gpu3d_gxrom_us.sv gpu3d/gpu3d_gxrom_ul.sv gpu3d/gpu3d_gxrom_uv.sv gpu3d/gpu3d_gxrom_uw.sv gpu3d/gpu3d_gxrom_uf.sv gpu3d/gpu3d_gxrom_up1.sv gpu3d/gpu3d_gxrom_up2.sv gpu3d/gpu3d_gxrom_up3.sv gpu3d/gpu3d_gxrom_up3m.sv gpu3d/gpu3d_gxrom_up3mc.sv gpu3d/gpu3d_gxrom_up3mf.sv gpu3d/gpu3d_gxrom_up3mfn.sv gpu3d/gpu3d_gxrom_up3mv.sv gpu3d/gpu3d_gxrom_up3ml.sv gpu3d/gpu3d_gxrom_up3mu.sv gpu3d/gpu3d_gxrom_up3mt.sv gpu3d/gpu3d_gxrom_up3mtn.sv gpu3d/gpu3d_gxrom_up3mx.sv gpu3d/gpu3d_gxrom_up3my.sv gpu3d/gpu3d_gxrom_up3mz.sv gpu3d/gpu3d_gxclip.sv gpu3d/gpu3d_gxcull.sv gpu3d/gpu3d_gxlight.sv gpu3d/gpu3d_gxvfin.sv gpu3d/gpu3d_gxfin.sv gpu3d/gpu3d_gxdiv.sv gpu3d/gpu3d_gxfront.sv gpu3d/gpu3d_gxeng.sv gpu3d/gpu3d_gxsort.sv gpu3d/gpu3d_geom.sv ds/nds_blk_arb.sv ds/nds_g3d_plane.sv ds/nds_l3d_xscroll.sv ds/nds_fr_arb.sv ds/nds_mr_arb.sv ds/nds_g3d_store.sv ds/nds_g3d_ring.sv ds/nds_gpu3d.sv \
+           gpu3d/gpu3d_gxu_pkg.sv gpu3d/gpu3d_gxrom.sv gpu3d/gpu3d_gxrom_us.sv gpu3d/gpu3d_gxrom_ul.sv gpu3d/gpu3d_gxrom_uv.sv gpu3d/gpu3d_gxrom_uw.sv gpu3d/gpu3d_gxrom_uf.sv gpu3d/gpu3d_gxrom_up1.sv gpu3d/gpu3d_gxrom_up2.sv gpu3d/gpu3d_gxrom_up3.sv gpu3d/gpu3d_gxrom_up3m.sv gpu3d/gpu3d_gxrom_up3mc.sv gpu3d/gpu3d_gxrom_up3mf.sv gpu3d/gpu3d_gxrom_up3mfn.sv gpu3d/gpu3d_gxrom_up3mv.sv gpu3d/gpu3d_gxrom_up3ml.sv gpu3d/gpu3d_gxrom_up3mu.sv gpu3d/gpu3d_gxrom_up3mt.sv gpu3d/gpu3d_gxrom_up3mtn.sv gpu3d/gpu3d_gxrom_up3mx.sv gpu3d/gpu3d_gxrom_up3my.sv gpu3d/gpu3d_gxrom_up3mz.sv gpu3d/gpu3d_gxrom_up3mz2.sv gpu3d/gpu3d_gxrom_up3mz3.sv gpu3d/gpu3d_gxrom_up3mz4.sv gpu3d/gpu3d_gxrom_up3mz5.sv gpu3d/gpu3d_gxrom_up3mz6.sv gpu3d/gpu3d_gxrom_up3mz7.sv gpu3d/gpu3d_gxclip.sv gpu3d/gpu3d_gxcull.sv gpu3d/gpu3d_gxlight.sv gpu3d/gpu3d_gxvfin.sv gpu3d/gpu3d_gxfin.sv gpu3d/gpu3d_gxdiv.sv gpu3d/gpu3d_gxfront.sv gpu3d/gpu3d_gxeng.sv gpu3d/gpu3d_gxsort.sv gpu3d/gpu3d_geom.sv ds/nds_blk_arb.sv ds/nds_g3d_plane.sv ds/nds_l3d_xscroll.sv ds/nds_fr_arb.sv ds/nds_mr_arb.sv ds/nds_g3d_store.sv ds/nds_g3d_ring.sv ds/nds_gpu3d.sv \
            ds/nds_cart.sv ds/nds_gbaslot.sv ds/nds_spi.sv ds/nds_rtc.sv ds/nds_rtc_fw.sv ds/nds_wifi.sv ds/nds_wifi_mc.sv ds/nds_top.sv; do
     echo "set_global_assignment -name SYSTEMVERILOG_FILE \"$root/rtl/$f\""
   done
@@ -355,6 +355,8 @@ set_multicycle_path -hold 2 -from $prd -to [get_registers "$pp|s_rdata\[*\]"]
 # the clk_sys edge that wrote it (nds_psram's own check in every simulation: never under two). The same two edges.
 # Not the word read from it: a burst write (PSRAM_SBW) loads one into the chips' data registers every clk_mem from a register of its own
 # (swq, clk_mem), which Quartus puts into the memory as bwd_rtl_0|...|dataout_reg: one clock. (Until NDSPlay082 this line gave it two.)
+# With BWM (core_top_ds RAM_MOVE 8192) the words lie in an M10K instead, g_bmk.wbuf: nothing here may name it. Its address registers and its
+# output are on clk_mem, so the way from it to the chips has one clock, and bwd is gone.
 set pbw [get_keepers -nowarn "$pp|*bwd*"]
 set pbw [remove_from_collection $pbw [get_keepers -nowarn "$pp|*bwd*dataout_reg*"]]
 if {[get_collection_size $pbw] > 0} {
@@ -397,7 +399,8 @@ set_multicycle_path -hold 2 -from $bpc -to [get_clocks $clk_mem]
 # (tb_ds_pocket.sv counts a word there as an error), so the hold check
 # moves to the edge before it (#519: -0.091 ns hold there). Setup stays one
 # cycle, and take's own path (bt -> bs) is not relaxed.
-set crd [get_registers "*|nds_cart_cache:cache|r_data\[*\] *|nds_sdram_bport:bp_cache|r_data\[*\]"]
+# (SD_RLAT bit 3: bp_cache has no r_data, the words come from the FIFO's own registers, rdata, which the fitter puts into its memory block: q_b)
+set crd [get_registers "*|nds_cart_cache:cache|r_data\[*\] *|nds_sdram_bport:bp_cache|r_data\[*\] *|nds_sdram_words:words_bus|nds_dcfifo:words|rdata\[*\] *|nds_sdram_words:words_bus|nds_dcfifo:words|altsyncram:*|q_b\[*\]"]
 set_multicycle_path -hold 1 -from $crd -to [get_clocks $clk_sys]
 # gpu3d_raster's P12 operand copies of the span descriptor (p12_ma = ad,
 # p12_mc = abase << 17: the multiply-add lanes). sd_cur changes only when the
@@ -428,14 +431,15 @@ set_false_path -hold -from [get_registers "$r3d|sd_nx.*"] -to $sdc3
 # p12_ma/p12_mc load straight from sd_nx at a span load (raster C15, 2026-10-29), the same edge as sd_cur: no hold to protect
 set_false_path -hold -from [get_registers "$r3d|sd_nx.*"] -to $p12c
 # gpu3d_front's coverage divider (gpu3d_div4 u_epdiv with DH and NH: it keeps no copy of its operands, but reads them
-# from the span stage's registers in every step). ps_ylen, ps_xlen and ps_neg load at the end of SS_EPS, ep_sx and ep_neg
-# at the end of SS_EP; SS_EPM sets the start register, the start clears the remainder and the quotient, and only the step
-# after that takes the operands: two clocks or more after any of them has changed, and they hold until the divider is done. The
+# from the span stage's registers in every step). ep_sx, ep_neg, ep_sub, ep_ylen and ed_den load at the end of SS_EP (without
+# gpu3d_front's SD1 ps_ylen, ps_xlen and ps_neg, at the end of SS_EPS, are read in place of the last three); SS_EPM sets the
+# start register, the start clears the remainder and the quotient, and only the step after that takes the operands: two clocks
+# or more after any of them has changed, and they hold until the divider is done. The
 # timing analysis gave the way from them one clock: multiplier, adder, bit select and two subtractions into n_lo[0]
 # (#4338: ep_sx[8] -> n_lo[0] -0.395 ns at slow 0C). tools/netopt/twoclock.py proves it on the synthesis's netlist in
 # every netlist build (letter Z); in simulation gpu3d_div4 stops on an operand that changes while it runs.
 set epf {*|gpu3d_front:u_front}
-set epo [get_registers -nowarn "$epf|ep_sx\[*\]* $epf|ep_neg $epf|ep_neg~* $epf|ps_neg $epf|ps_neg~* $epf|ps_ylen\[*\]* $epf|ps_xlen\[*\]*"]
+set epo [get_registers -nowarn "$epf|ep_sx\[*\]* $epf|ep_neg $epf|ep_neg~* $epf|ep_sub $epf|ep_sub~* $epf|ep_ylen\[*\]* $epf|ed_den\[*\]* $epf|ps_neg $epf|ps_neg~* $epf|ps_ylen\[*\]* $epf|ps_xlen\[*\]*"]
 set epr [get_registers -nowarn "$epf|gpu3d_div4:g_dsep.u_epdiv|r\[*\]* $epf|gpu3d_div4:g_dsep.u_epdiv|n_lo\[*\]*"]
 if {[get_collection_size $epo] > 0 && [get_collection_size $epr] > 0} {
     set_multicycle_path -setup 2 -from $epo -to $epr
@@ -602,7 +606,8 @@ if {[get_collection_size $a7_fr] > 0} {
 # The cart's read register (nds_cart io_rdata) captures under rd = io_req (nds_io cart_req), S_GO's second clock, as the
 # other I/O (RC11 #2443/#2444/#2436: fabric addr -> cart_reg -> io_rdata, cone -23 / -28 / -11 ns TNS at all three fits).
 # The display's parameter RAM (nds_disp u_pr): its CPU writes (pr_io, ar_we) are all under wr = io_req && io_we, S_GO's
-# second clock; its other writes (clears, the pending half pw_v) and its read address take nothing from the fabric
+# second clock; its other writes (clears, the pending half pw_v) take nothing from the fabric, and its read address does so
+# under io_req alone (nds_disp PRD: cr, the CPU's read of a display register; without PRD not at all)
 # (RC11 #2449 1asR: fabric addr -> u_pr porta we / datain -1.90 ns; nds_sdp_ram cone -25 ns TNS).
 # The save states' register (nds_ss, 0x04000F1C): all it takes from the fabric is under io_req, so the same (#4413: fabric addr -> gxpage
 # -0.989 ns, 8 endpoints, checked against one clock). Proof with planted bugs: sim/ds/fab2clk/run.sh
@@ -623,7 +628,7 @@ set fab_tr [get_registers -nowarn $fab_to]
 # nds_io disp_hit is used one clock after the address, not two (reviews-0831 constraints 1)
 set fab_tr [remove_from_collection $fab_tr [get_registers -nowarn {*|nds_io:u_io|g_disp_early.disp_hit*}]]
 # the memories read on every clock: their address registers take the address in the first of the two clocks as well
-set fab_ck [get_registers -nowarn {*|sys_ipc:*|*address_reg* *|sys_math:*|*address_reg* *|sys_ram64be:u_regs|*porta_address_reg*}]
+set fab_ck [get_registers -nowarn {*|sys_ipc:*|*address_reg* *|sys_math:*|*address_reg* *|sys_ram64be:u_regs|*porta_address_reg* *|sys_ram32bz:*|*porta_address_reg*}]
 set fab_tr [remove_from_collection $fab_tr $fab_ck]
 post_message -type info "Fabric request, one clock: [get_collection_size $fab_ck] memory address registers taken out of the two"
 if {[get_collection_size $fab_fr] > 0 && [get_collection_size $fab_tr] > 0} {
@@ -791,8 +796,10 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
     # cpsr_s, the D hit -> d_ok -> e_live -> cpsr_s, the condition -> redirect -> i_addr_r -> f_tm, operand B -> m_wd;
     # card 3f (#2496 7asR): operand B -> address adder -> the ITCM / DTCM port B address and w_ra
     # RC12c-full #2571 1asR: w_pg -> region match -> d_ok -> stall -> e_live -> mq_acch -0.178 (routes across the chip)
+    # NDSPlay116 #4720 9asR: operand B -> address adder -> vp_dm -0.035, -0.255 at 0 C (and vp_a beside it): same adder as w_pg and w_addr
     set t1_to [get_registers -nowarn [list "${a9}q_w\[*" "${a9}q_cls\[*" "${a9}e_bw\[*" "${a9}w_wd\[*" "${a9}m_res\[*" \
       "${a9}cpsr_s\[*" "${a9}m_wd\[*" "${a9}m_da\[*" "${m9}w_pg\[*" "${m9}w_addr\[*" "${m9}f_tm" "${m9}f_tm~*" \
+      "${m9}vp_a" "${m9}vp_a~*" "${m9}vp_dm\[*" \
       "${m9}w_ra\[*" "${m9}arm9_ram:u_itcm|*~portb_address_reg*" "${m9}arm9_ram:u_dtcm|*~portb_address_reg*" \
       "${a9}mq_acch\[*" "${a9}q_hpc\[*" "${a9}q_kind\[*" "${a9}q_hw\[*" "*|gpu2d_bg:u_bg|s4.kb\[*"]]
     # RC12f #2580 1asR: w_pg -> region match -> stall -> pop -> the queue's load enable -> q_hpc / q_kind (-0.272,
@@ -828,7 +835,8 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
   post_message -type info "H1b fitter hold margin: clk_sys -> [get_collection_size $h1_fr] pump write registers at 0.2 ns"
   # H2: the sound unit's write data w6 -> its run RAM's port A data-in register (RC12f 2690c7b75 #2590 1asR
   # u_snd|w6[27] -> sound_run_ram u_run ~porta_datain_reg33 hold -0.004 at the fast 0C corner, the one failing path)
-  set h2_fr [get_registers -nowarn "*|sound:g_snd.u_snd|w6\[*"]
+  # (w5 and w7 too since the run state is one M10K, sound RUN1: w7[22:16] and w5[15:0] go straight to its data-in registers)
+  set h2_fr [get_registers -nowarn [list "*|sound:g_snd.u_snd|w5\[*" "*|sound:g_snd.u_snd|w6\[*" "*|sound:g_snd.u_snd|w7\[*"]]
   set h2_to [get_registers -nowarn "*|sound:g_snd.u_snd|sound_run_ram:u_run|*~porta_datain_reg*"]
   if {[get_collection_size $h2_fr] > 0 && [get_collection_size $h2_to] > 0} {
     set_min_delay -from $h2_fr -to $h2_to 0.2
@@ -1183,7 +1191,13 @@ if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofex
   # T1's registers: a9_mwd was 0.45 and a9_wa below 0.70, on m_wd and on w_addr, cpsr_s and the ITCM's address. Both 1.00 now.
   # Fitter-only margin; sign-off unchanged. (A q_cls / mcl -> oh_b guide was dropped after #3374 3asR: with it the
   # I-tag -> q_cls fetch cone failed at -1.270 ns, q_cls being pulled out of the bound ARM9 fetch region.)
+  # rst_vs, gx_enta (NDSPlay116 #4721 11asR): the reset behind its global net -> nds_vslot busy[0] -0.469; the program address -> pop ->
+  # the command queue's read address -0.273 and cu_mm -0.112. 0.6 ns and more to spare in the eleven fits before.
   foreach {label launch latch margin} {
+    rst_vs  {*|rst_ds_s}
+            {*|nds_vslot:g_vslot.u_vslot|busy[*]*} 0.40
+    gx_enta {*|gpu3d_gxeng:u_eng|pi[*]*}
+            {*|gpu3d_gxfront:u_front|gpu3d_ram*:g_ent.u_ent|*~portb_address_reg* *|gpu3d_gxeng:u_eng|cu_mm[*]*} 0.40
     a9_fasr {*|arm9_core:g_a9c.u_core9|cpsr_s[*]*}
             {*|arm9_core:g_a9c.u_core9|e_shc.fasr*} 0.45
     a9_blv  {*|arm9_mem:u_mem9|dtcm_mask[*]*}
@@ -1371,10 +1385,18 @@ ds_map() { ds_synth && cap_places; }
 # eight placements (#4444 -0.172, #4477 -0.121, #4490 -0.791 ns). With all three in X33, its own choice in the 15 others from #4434
 # to #4490, the path had at least +1.5 ns; the places here are #4440's (+2.9 ns). A setting for the fitter only, written after the
 # synthesis: the netlist and the stored steps of seed letter Z stay the same. A block is named NAME~mac_I in the netlist route and
-# NAME~mac after the normal synthesis; result.txt says where the three are (CAPTURE BLEND)
-cap_at="Add22:X33_Y25 Add24:X33_Y21 Add26:X33_Y23"
+# NAME~mac after the normal synthesis; result.txt says where the three are (CAPTURE BLEND). Quartus numbers gpu2d_bg's adders, so a change in
+# front of them gives the three other names (22, 24 and 26 until NDSPlay110; 21, 23 and 25 in #4704, which so went without the places): with
+# seed letter Z they are read from the netlist, as the sums of products that take the capture's second source (q_cb); else these
+cap_at="Add21:X33_Y25 Add23:X33_Y21 Add25:X33_Y23"
+cap_names() {         # FILE.vqm: the three names
+  awk '/^cyclonev_mac / { n = match($0, /gpu2d_bg:u_bg\|Add[0-9]+~mac/) ? substr($0, RSTART + 14, RLENGTH - 18) : "" }
+       n != "" && /gpu2d_bg:u_bg\|q_cb\[/ { print n; n = "" }  /^\);/ { n = "" }' "$1" | sort -V | paste -sd ' '
+}
 cap_places() {
   local a n
+  n=$([ ! -f $top.vqm ] || cap_names $top.vqm)
+  case "$n" in *' '*' '*' '*) ;; *' '*' '*) cap_at=$(set -- $n; echo "$1:X33_Y25 $2:X33_Y21 $3:X33_Y23") ;; esac
   echo >> $top.qsf    # Quartus leaves the file without a last line end
   for a in $cap_at; do for n in mac mac_I; do
     echo "set_location_assignment DSP_${a#*:}_N0 -to \"core_top:ic|nds_top:ds|nds_disp:u_disp|gpu2d:u_gpu2d|gpu2d_bg:u_bg|${a%:*}~$n\""
@@ -1385,6 +1407,8 @@ ds_synth() {
   quartus_map $top > map.log 2>&1 || return $?
   case "$qmode" in *Z*)
     case "$qmode" in *Y*) export NETOPT_SEQ=1 ;; esac
+    # j: registers and cells that hold the same value from power-up on become one, before anything else (seqsame.py; with Y)
+    case "$qmode" in *j*) export NETOPT_SAME=1 ;; esac
     # variants for fits that measure them (tools/netopt/README.md): W without the restructuring step, U with the
     # synthesis estimate's own prices in it, V with four- and five-input cells narrowed by existing cells too
     case "$qmode" in *W*) export NETOPT_RESTRUCT=0 ;; esac
@@ -1407,10 +1431,16 @@ ds_synth() {
     # f: the fog density's clear straight from registers, no longer behind the multiplier and the adder (fogsat.py)
     case "$qmode" in *f*) export NETOPT_FOGSAT=1 ;; esac
     # K: windows of up to 200 cells mapped again by ABC, where no price list calls the result dearer and no path loses the
-    # room the placed fits left it (remap.py)
-    case "$qmode" in *K*) export NETOPT_REMAP=1 ;; esac
-    # S: paths that were short of time in placed fits (tools/netopt/hot.txt) made shorter, for some more ALMs (sooner.py)
+    # room the placed fits left it (remap.py). KK: once more behind y, on other windows. KKK: a third time behind S, by its list of late paths
+    case "$qmode" in *K*K*K*) export NETOPT_REMAP=3 ;; *K*K*) export NETOPT_REMAP=2 ;; *K*) export NETOPT_REMAP=1 ;; esac
+    # y: cells in front of an adder go into the adder's own cells, and small adders become plain logic with the cells round them (addin.py)
+    case "$qmode" in *y*) export NETOPT_ADDIN=1 ;; esac
+    # S: paths that were short of time in placed fits (tools/netopt/hotsoon.txt) made shorter, for some more ALMs (sooner.py)
     case "$qmode" in *S*) export NETOPT_SOON=1 ;; esac
+    # x: buses whose cells read three selects or more read a code of them, two cells in an ALM instead of one (encode.py)
+    case "$qmode" in *x*) export NETOPT_CODE=1 ;; esac
+    # n: cell inputs that make no difference at any register, memory, multiplier or pin go, or one net takes the place of several (obs.py, obs.cpp)
+    case "$qmode" in *n*) export NETOPT_OBS=1 ;; esac
     # b: the short route, for a small change of the RTL: the finished netlist of an earlier build (tools/netopt/base.txt) with the new RTL's logic
     # where an input's function differs, in place of all the steps above (graft.py). The seed string keeps the base's letters
     case "$qmode" in *b*) export NETOPT_SHORT=1 ;; esac
@@ -1502,6 +1532,12 @@ foreach g {u_mem9 u_p7 u_core u_a7 g_a7ds.u_a7 u_dma u_fabric u_gpu2d u_ppu g_3d
 }
 # the worst paths once more with the pieces of wire they run on: a wire that goes round shows where, and why
 catch { report_timing -setup -to_clock "ic|core_pll|pll|general\[5\].gpll~PLL_OUTPUT_COUNTER|divclk" -npaths 10 -pairs_only -detail full_path -show_routing -file timing_routes.log -panel_name "routes" }
+# where the fitter put every cell, "<place> <cell>" a line: how the registers share the ALMs, and places a later fit can start from
+catch {
+  set f [open placement.log w]
+  foreach_in_collection c [get_cells -compatibility_mode *] { puts $f "[get_cell_info -location $c] [get_cell_info -name $c]" }
+  close $f
+}
 # setup in every corner: the default one is not always the worst (#372 failed
 # only at Slow 1100mV 0C)
 foreach cond [get_available_operating_conditions] {

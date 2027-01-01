@@ -61,7 +61,9 @@ module nds_bundle_cdc #(parameter integer W = 32, parameter bit SOURCE_HOLDS = 0
 endmodule
 
 // RS: flops on the write pointer into rclk (1: wclk and rclk from one PLL, timed as one group; nds_sync N)
-module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter integer RS = 2) (
+// SPLIT n: the word's n low bits stand in a memory of their own, same words in the same clocks. The fitter moves a block's read registers into the block, but
+// only if none of them is short of time: so bits with time to spare are kept apart from those without (sim/ds/tb_dcfifo_split.sv)
+module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter integer RS = 2, parameter integer SPLIT = 0) (
     input wire wclk,
     input wire wreset,                      // clears overflow (wclk)
     input wire wr,                  // dropped (and overflow set) when full
@@ -79,7 +81,7 @@ module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter
     function automatic [A:0] gray(input [A:0] b);
         gray = b ^ (b >> 1);
     endfunction
-    reg [W-1:0] mem [0:(1<<A)-1];
+    reg [W-1:SPLIT] mem [0:(1<<A)-1];
     reg [A:0] wbin = 0, wgray = 0, rbin = 0, rgray = 0;
     // words popped (rd), Gray-coded to wclk: wempty (rgray counts loads into
     // rdata, ahead of the pop)
@@ -100,7 +102,7 @@ module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter
     assign full = wgray == {~rgray_w[A:A-1], rgray_w[A-2:0]};
     always @(posedge wclk) begin
         if (wr && !full) begin
-            mem[wbin[A-1:0]] <= wdata;
+            mem[wbin[A-1:0]] <= wdata[W-1:SPLIT];
             wbin <= wbin + 1'b1;
             wgray <= gray(wbin + 1'b1);
         end
@@ -114,12 +116,21 @@ module nds_dcfifo #(parameter integer W = 32, parameter integer A = 4, parameter
     wire load = stored && (!out_v || rd);
     always @(posedge rclk) begin
         if (load) begin
-            rdata <= mem[rbin[A-1:0]];
+            rdata[W-1:SPLIT] <= mem[rbin[A-1:0]];
             rbin <= rbin + 1'b1;
             rgray <= gray(rbin + 1'b1);
             out_v <= 1;
         end else if (rd) out_v <= 0;
         if (rd && out_v) begin pbin <= pbin + 1'b1; pgray <= gray(pbin + 1'b1); end
     end
+    generate if (SPLIT != 0) begin : g_lo
+        reg [SPLIT-1:0] mem [0:(1<<A)-1];
+        always @(posedge wclk) if (wr && !full) mem[wbin[A-1:0]] <= wdata[SPLIT-1:0];
+`ifdef DCFIFO_SPLIT_MUT
+        always @(posedge rclk) if (load) rdata[SPLIT-1:0] <= mem[rbin[A-1:0] + 1'b1];   // (mutant: the next word's low bits)
+`else
+        always @(posedge rclk) if (load) rdata[SPLIT-1:0] <= mem[rbin[A-1:0]];
+`endif
+    end endgenerate
 endmodule
 `default_nettype wire

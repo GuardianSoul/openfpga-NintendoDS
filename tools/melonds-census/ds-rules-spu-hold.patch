@@ -1,5 +1,5 @@
 # Apply after ds-rules-spu-capsrc.patch: SOUNDxCNT bit 15 (hold), docs/ds-rules.md R416. DS_RULE_SPU_HOLD 1: an ended
-# one-shot keeps its last sample (measured); 2: a channel stopped by hand too (an assumption, dsunits "sstop" asks the DS).
+# one-shot keeps its last sample (measured); 2: the whole rule, in ds-rules-spu-dstrip.patch.
 --- a/src/SPU.cpp
 +++ b/src/SPU.cpp
 @@ -506,6 +506,9 @@

@@ -7,6 +7,7 @@
 `timescale 1ns/1ps
 module tb_ioram;
     parameter bit MA1 = 0;        // the new side's divider and square root too (nds_sys MA1, GL_CUT 512)
+    parameter bit RGL = 0;        // the new side's CPU words from one block (nds_sys RGL)
     logic clk = 0; always #5 clk = !clk;
     logic rst = 1, tick = 0;
     logic io_req = 0, io_we = 0, io_cpu = 0;
@@ -55,7 +56,7 @@ module tb_ioram;
         .math_late(), .dbg_dma_run(), .dma_lat_lost(S.ll) MP);
     `define CM ,
     `IO(nds_io, n_io, `CM .MR_X(1), n_i, n_sr, n_rd, `CM .mrs_o(msel) `CM .mrr_o(mreq) `CM .mri_o(mi) `CM .mrb_o(mb) `CM .mrm_o(mk) `CM .mrv_o(mo))
-    `SYS(nds_sys, n_sy, `CM .RG1(1) `CM .MA1(MA1), n_s, n_i.sq, n_sr, `CM .mx_sel(msel) `CM .mx_req(mreq) `CM .mx_i(mi) `CM .mx_be(mb) `CM .mx_mk(mk) `CM .mx_or(mo))
+    `SYS(nds_sys, n_sy, `CM .RG1(1) `CM .RGL(RGL) `CM .MA1(MA1), n_s, n_i.sq, n_sr, `CM .mx_sel(msel) `CM .mx_req(mreq) `CM .mx_i(mi) `CM .mx_be(mb) `CM .mx_mk(mk) `CM .mx_or(mo))
     `IO(old_nds_io, o_io, , o_i, o_sr, o_rd, )
     `SYS(old_nds_sys, o_sy, , o_s, o_i.sq, o_sr, )
     // the new side's CPU reads of the RAM, tied into old_nds_sys's reg_gnt (ioram.sh)

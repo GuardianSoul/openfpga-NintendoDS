@@ -5,7 +5,8 @@ READBACK is quartus_cdb --vqm of the project after quartus_map read the netlist 
 quartus_map tidies what it reads: it folds constants through logic cells, drops a register's synchronous clear or
 load that is tied off, and removes logic and registers that no pin, RAM, DSP or other register can see. The same
 is worked out here on PROVEN (constants folded, what is then unread marked), and the rest must be in READBACK once
-each: every logic cell with the same functions of the same nets, every register, RAM, MLAB, DSP and DDIO atom with
+each: every logic cell with the same functions of the same nets (an adder cell
+whose carry is unread may be a plain cell with its sum), every register, RAM, MLAB, DSP and DDIO atom with
 the same parameters and input signals (net and polarity), the PLL atoms, now elaborated from RTL, with the same
 parameters and connections. A pin the normal flow leaves undriven must read back as it does there (a plain constant
 assignment, no buffer primitive); nothing may be added. A register quartus_map removed as stuck (its data input a constant 0: zero from power-up on) is
@@ -83,7 +84,10 @@ def index(N):
     return ix, pl
 ia, pa = index(A); ib, pb = index(B)
 def par(c): return {k: v.lower() if k == 'mixed_port_feed_through_mode' else v.replace('db/', '').replace('mif/', '') for k, v in c['params'].items()}
-KC = {}; STUCK = []       # nets of PROVEN that are constant once constants are folded; registers stuck at 0
+# nets of PROVEN that are constant: those of tables without inputs, and what is constant once constants are folded; registers stuck at 0.
+# A table without inputs that only holds clock enables at 1 is gone after the read-back (#4711: the step of obs.py found that an enable makes no
+# difference): each of its readers is compared with the constant, like those of ~GND, so the table itself may be missing
+KC = dict(KN[id(A)]); NT = len(KC); STUCK = []
 def canonA(s):
     b, inv = A.res(s)
     if b in KC: return ('const', KC[b] ^ (1 if inv else 0))
@@ -150,7 +154,7 @@ def regsig(c, cf):
     sl = k('sload', ('const', 0))
     return (k('d', ('const', 0)), k('ena', ('const', 1)), k('sclr', ('const', 0)), sl, None if sl == ('const', 0) else k('asdata', None),
             tuple(sorted((p, tuple(cf(x) for x in P[p])) for p in P if p not in ('d', 'ena', 'sclr', 'sload', 'asdata', 'q'))))
-def same_lc(ca, cb):
+def same_lc(ca, cb, cp=None):
     """two logic cells: the same outputs as the same functions of the same nets. quartus_map moves inversions between
     a cell's mask and its inputs and drops an input a mask does not use, so masks and port lists are not compared"""
     oa = set(ca['ports']) & set(LOUT); ob = set(cb['ports']) & set(LOUT)
@@ -167,14 +171,34 @@ def same_lc(ca, cb):
             if v[0] == 'const': return v[1]
             f = Bm.var(nets.index(repr(v[0]))); return Bm.NOT(f) if v[1] else f
         return I
-    fa = cell_fn(Bm, ca, mk(la)); fb = cell_fn(Bm, cb, mk(lb))
+    fa = cell_fn(Bm, ca, mk(la)); fb = cell_fn(Bm, cp or cb, mk(lb))
+    if cp: return fa['sumout'] == fb['combout']
     return all(fa[o] == fb[o] for o in ob)
+def asplain():
+    """an adder cell of PROVEN whose carry nothing live reads can come back as a plain cell: its sum is then the plain output, under
+    another net name (#4683: bit 0 of an adder whose other bits were unread). Such a net of READBACK is taken for the sum only if
+    the plain output is the same function of the same nets as the sum was; its readers are then compared as any other. Cells in a
+    row are found one after the other, each by inputs already compared"""
+    done = set(); more = True
+    while more:
+        more = False
+        for k, n in ia.items():
+            if k[0] != LC or k in done or k not in ib: continue
+            ca = A.cells[n]; cb = B.cells[ib[k]]; oa = set(ca['ports']) & set(LOUT)
+            if 'sumout' not in oa or set(cb['ports']) & set(LOUT) != {'combout'}: continue
+            if any(ca['ports'][o][0] in seen_ for o in oa - {'sumout'}): continue
+            if not same_lc({**ca, 'ports': {p: v for p, v in ca['ports'].items() if p in ('sumout',) or p not in LOUT}},
+                           {**cb, 'ports': {('sumout' if p == 'combout' else p): v for p, v in cb['ports'].items()}}, cb): continue
+            db[B.res(cb['ports']['combout'][0])[0]] = (k[1], 'sumout', 0); done.add(k); more = True
+    return done
+PL = asplain()
 st = collections.Counter(); bad = []
 for k, n in ia.items():
     m = ib.get(k); ca = A.cells[n]
     if m is None:
         if ca['type'] in (LC, 'dffeas') and (n not in live or all(ca['ports'][o][0] in KC for o in OUTS[ca['type']] if o in ca['ports'])):
-            st['removed by quartus_map: constant or unread in the proven netlist (%s)' % ca['type']] += 1
+            st['tables without inputs that quartus_map put into their readers as a constant' if any(ca['ports'][o][0] in KN[id(A)] for o in OUTS[ca['type']] if o in ca['ports'])
+               else 'removed by quartus_map: constant or unread in the proven netlist (%s)' % ca['type']] += 1
         else: bad.append(('missing after the read-back', n))
         continue
     cb = B.cells[m]
@@ -183,7 +207,8 @@ for k, n in ia.items():
         else: bad.append(('register differs', n))
         continue
     if ca['type'] == LC:
-        if same_lc(ca, cb): st[LC + ' (same functions of the same nets)'] += 1
+        if k in PL: st[LC + ' (an adder cell as a plain one: the carry unread, the same sum)'] += 1
+        elif same_lc(ca, cb): st[LC + ' (same functions of the same nets)'] += 1
         else: bad.append(('logic cell differs', n))
         continue
     if par(ca) != par(cb): bad.append(('parameters differ', n)); continue
@@ -224,7 +249,7 @@ for a, v in A.alias.items():
     if b not in B.alias and b not in db and not any(b == x for x in B.drv): bad.append(('alias missing after the read-back', a)); continue
     if canon(A, da, a) != canon(B, db, b): bad.append(('alias differs', a)); continue
     st['pins and renamed nets, same source and polarity'] += 1
-print('  constants folded in the proven netlist: %d nets; registers stuck at 0 from power-up on (data input a constant 0): %d %s' % (len(KC), len(STUCK), [x[-50:] for x in STUCK[:6]]))
+print('  tables without inputs in the proven netlist: %d; constants folded in it: %d nets; registers stuck at 0 from power-up on (data input a constant 0): %d %s' % (NT, len(KC) - NT, len(STUCK), [x[-50:] for x in STUCK[:6]]))
 for k, v in sorted(st.items()): print('  %6d %s' % (v, k))
 for b in bad[:12]: print('  DIFFERS: %s: %s' % (b[0], str(b[1])[-110:]))
 print('read-back check: %d differences  RESULT %s' % (len(bad), 'PASS' if not bad else 'FAIL'))

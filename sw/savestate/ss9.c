@@ -22,8 +22,8 @@ enum { LOAD_ROM = 1 };                  // (mutant, as before 2026-12-24)
 #endif
 enum { GIVE_UP = FRAMES_MAX };                 // frames: no save at all. After cfg[2] frames awake: the first frame with nothing under way
 #define MAGIC 0x5353444Eu               // "NDSS"
-#define VERSION 3u                      // 2: IF in struct ss (a state of version 1 loads with none pending). 3: DISP_1DOT_DEPTH among the
-                                        // registers kept (before: its reset value)
+#define VERSION 4u                      // 2: IF in struct ss (a state of version 1 loads with none pending). 3: DISP_1DOT_DEPTH among the
+                                        // registers kept (before: its reset value). 4: struct ss pos (before: 0, the channel's start)
 _Static_assert(__builtin_offsetof(struct ss, step) == 0x258 && sizeof(struct ss) <= 0x400, "tools/ds/ss_why.py REC; the window's next part");
 struct head { u32 magic, version, bytes, sum, game, main_bytes; };
 
@@ -190,7 +190,7 @@ static u32 c5(const u32* p, u32 sh) { return (p[0] >> sh & 31) | (p[1] >> sh & 3
 // a colour: its command's parameter, bit 31 set (an engine that takes the materials and lights in hardware), or three words
 static u32 raw5(const u32* w, u32 m, u32 v) { return w[0] >> 31 ? w[0] & m : v; }
 static void frame_end(void);
-__attribute__((noinline, minsize)) static void gx_replay(const u32* rf, u32 gxstat)     // (once a load: small, not fast)
+__attribute__((noinline, minsize, target("thumb"))) static void gx_replay(const u32* rf, u32 gxstat)     // (once a load: small, not fast)
 {
     mode(2);
     for (u32 l = 0; l < 4; l++)
@@ -204,19 +204,25 @@ __attribute__((noinline, minsize)) static void gx_replay(const u32* rf, u32 gxst
     }
     g(0x4C0, raw5(rf + 0x158, 0x7FFF7FFF, c5(rf + 0x158, 0) | c5(rf + 0x15B, 9) << 16));
     g(0x4C4, raw5(rf + 0x15E, 0x7FFFFFFF, c5(rf + 0x15E, 0) | (rf[0x0E1] & 1) << 15 | c5(rf + 0x161, 0) << 16));
-    for (u32 i = 0; i < 128; i += 4) g(0x4D0, rf[0x180 + i] | rf[0x181 + i] << 8 | rf[0x182 + i] << 16 | rf[0x183 + i] << 24);
-    for (u32 i = 0; i < 31; i++)
+    for (u32 i = 0; i < 32; i++) g(0x4D0, gxw_shin(rf + 0x180, i));
+    for (u32 i = 0; i < 32; i++)
     {
         mode(2); mtx(rf + 0x600 + 16 * i);      // (sets both)
         mode(1); mtx(rf + 0x400 + 16 * i);
         g(0x44C, i);
     }
     gx_wait();
+#ifdef SS_PTR_MUT                       // (mutant, as before: upward only, by pushes, over the entries on the way)
     for (u32 i = R32(IO + 0x600) >> 8 & 31; i != (rf[0x0D7] & 31); i = (i + 1) & 31) g(0x444, 0);
-    // (a push stores: the entries it went over again)
-    for (u32 i = 0; i < (rf[0x0D7] & 31); i++) { mode(2); mtx(rf + 0x600 + 16 * i); mode(1); mtx(rf + 0x400 + 16 * i); g(0x44C, i); }
-    mode(0); gx_wait();
-    if ((gxstat >> 13 & 1) != (R32(IO + 0x600) >> 13 & 1)) { if (gxstat >> 13 & 1) g(0x444, 0); else g(0x448, 1); }
+#else
+    // the stack pointer, all six bits of it: a POP goes any distance either way and writes no entry (what it loads is written below)
+    g(0x448, (gx(0x0D7) - rf[0x0D7]) & 63); gx_wait();
+#endif
+    // the error this and entry 31 raise, and the projection's pointer with it (0); then the game's own
+    R32(IO + 0x600) = 0x8000;
+    if (gxstat >> 15 & 1) g(0x450, 31);
+    mode(0);
+    if (gxstat >> 13 & 1) g(0x444, 0);
     mtx(rf + 0x0B0); g(0x44C, 0);
     mode(3); mtx(rf + 0x0C0); g(0x44C, 0);
     mode(0); mtx(rf + 0x000);
@@ -237,7 +243,7 @@ static void frame_end(void)             // the next VBlank's start
 }
 
 // whatever the DS was drawing is dropped (a load)
-__attribute__((noinline, minsize)) static void gx_clear(void)     // (once a load: small, not fast)
+__attribute__((noinline, minsize, target("thumb"))) static void gx_clear(void)     // (once a load: small, not fast)
 {
     R32(IO + 0x600) = 0x8000;
     for (u32 i = 0; i < 128; i++) R32(IO + 0x400) = 0;      // the parameters a packed word still waits for (4 x 32), then nothing
@@ -269,9 +275,15 @@ __attribute__((noinline, minsize, used)) u32 last9(u32 ok)
 #ifdef SS_ANS_MUT                       // (mutant: the block first, then the answer)
     if (ok == C_DONE) for (; (c = R32(IO + 0x1A4)) >> 31;) if (c >> 23 & 1) (void)R32(0x04100010);
 #endif
+    // (a load that is done: C_DONE without a page. Its request may be gone: a wake's load is answered before it runs, so the next one,
+    // a save, can come in the middle of it. That one gets its own trap at the next VBlank, not this load's DONE, an empty state)
+#ifdef SS_LATE_MUT                      // (mutant, as before: the request as it is now)
     if (R32(CTL) & S_LOAD && ok & C_DONE)
+#else
+    if (ok == C_DONE)
+#endif
     {
-        R8(CTL) = C_RUN | C_DONE | C_MODE;
+        if (R32(CTL) & S_LOAD) R8(CTL) = C_RUN | C_DONE | C_MODE;
         while (R32(CTL) & S_LOAD) ;
         ok = 1 << 16;                   // (DONE would answer a request that came since)
         while ((c = R32(IO + 0x1A4)) >> 31)
@@ -290,8 +302,16 @@ __attribute__((noinline, minsize, used)) u32 last9(u32 ok)
         if (R32(IO + a + 8) >> 31) continue;                            // (a refused load: the card's DMA never stopped)
         i32(a); i32(a + 4); R32(IO + a + 8) = c;
     }
+#ifndef SS_STUCK_MUT                    // (mutant: the block never comes)
+    if (ok == 1 << 16 && S->gxstat & STUCK) i32(0x1A4);                 // the command once more, its DMA waiting
+#endif
     return ok;
 }
+
+// (ss.h STUCK) a save with the ARM9's card block asked for and not begun: a Pocket that serves no card read while it waits for
+// a state (GTA Chinatown Wars, the maintainer 2026-12-28: an error after 300 frames) never ends it. No word for the last 2,500 looks (0.5 ms), after cfg[2]
+// frames of waiting: the block is one that has not begun (a block lies in one 4 KiB page, which the Pocket writes in one command). The game that was
+// saved gets its block when the Pocket serves again (nds_apf_host LINK_FIX 16384); a load gives the command again (last9)
 
 // the card, if the ARM9's: no save command under way (busy, or the chip held selected) and, for a save, no ROM transfer
 static u32 card9(u32 rom)
@@ -310,9 +330,9 @@ static void save_wren(void)
     R16(IO + 0x1A0) = 0;
 }
 
-static u32 quiet(u32 slept, u32 n)
+static u32 quiet(u32 slept, u32 n, u32 stuck)
 {
-    if (S->quiet7 != 3 || !card9(1)) return 0;
+    if (S->quiet7 != 3 || !card9(!stuck)) return 0;
 #ifndef SS_WFI_MUT                      // (mutant: any frame)
     // GXSTAT is idle too while the engine holds a part of a command, which a state cannot keep. An ARM9 stopped just behind a wait
     // for interrupt (MCR p15, 0, Rd, c7, c0, 4) has nothing half sent, nor has a list DMA (start mode 7) that is not on.
@@ -329,11 +349,16 @@ static u32 quiet(u32 slept, u32 n)
     return !(R16(IO + 0x1A0) & 0x40) && !(R32(IO + 0x604) & 0xFFF) && !(R32(IO + 0x64) >> 31);
 }
 
+static __attribute__((noinline)) void regs7(void)       // the ARM7's registers, where it can see them
+{
+    for (u32 i = 0; i < 0x520; i += 4) R32(0xFFFF6800 + i) = R32(K7 + i);
+}
+
 static u32 again(void) { R8(CTL) = C_RUN; R8(CTL) = 0; return 0; }          // the trap falls; the next VBlank raises it
 
 __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
 {
-    u32 st = R32(CTL), load = st & S_LOAD, slept = st & S_SLEEP, ok = 1, work = 0, v = 0, ver = VERSION;
+    u32 st = R32(CTL), load = st & S_LOAD, slept = st & S_SLEEP, ok = 1, work = 0, v = 0, ver = VERSION, stuck = 0;
     R8(CTL + 1) = 0x80;                 // the lid closed: the game puts the DS to sleep
     u32 n = S->count + 1;
     S->count = n;
@@ -342,15 +367,21 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
     // (a film reads the card without a gap. A save waits here for the block under way, which the card's DMA ends while the game stands
     // still. A load does not wait: the block may need the Pocket, which may serve none before the answer: last9)
 #ifndef SS_FILM_MUT                     // (mutant: a save looks once a frame)
-    if (!load && n > cfg[2]) for (u32 i = 0; i < 5000 && R32(IO + 0x1A4) >> 31; i++) ;
+    if (!load && n > cfg[2])
+    {
+        u32 i = 5000, c;
+        while ((c = R32(IO + 0x1A4)) >> 31 && --i) if (c >> 23 & 1) stuck = i;
+        stuck = !i && (!stuck || stuck > 2500) ? STUCK : 0;
+    }
 #endif
-    if (!S->in7 || (load ? !(S->quiet7 & 2) || !card9(LOAD_ROM) : !(slept || n > cfg[2]) || !quiet(slept, n)))
+    if (!S->in7 || (load ? !(S->quiet7 & 2) || !card9(LOAD_ROM) : !(slept || n > cfg[2]) || !quiet(slept, n, stuck)))
     {
         if (n < GIVE_UP) return again();
         S->count = 0; R8(CTL) = C_RUN;
         return C_ERR;
     }
     R8(CTL) = C_RUN | C_MODE;
+    regs7();                            // (ss7.c places)
     S->go = load ? GO_LOAD : GO_SAVE;
 
     // ---- what the DS has in registers, then the machine held still
@@ -362,7 +393,7 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         if (!load || (S->c9.dma[i] >> 27 & 7) != 5) R32(IO + 0xB8 + 12 * i) = 0;
     }
     S->if9 = R32(IO + 0x214);
-    S->capcnt = R32(IO + 0x64); S->gxstat = R32(IO + 0x600);
+    S->capcnt = R32(IO + 0x64); S->gxstat = R32(IO + 0x600) | stuck;
     R32(IO + 0x64) = 0; R32(IO) = 0; R32(IO + 0x1000) = 0;
     R16(IO + 0x304) = 0x820F;           // everything on: a unit that is off gives and takes nothing
     n = 0;
@@ -436,6 +467,7 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         get(&h, 1); get(m, BLK / 4);
         for (u32 i = 0; i < 0x200; i++) { R32(0x05000000 + 4 * i) = m[i]; R32(0x07000000 + 4 * i) = m[0x200 + i]; }
         cpw(m + 0x400, (u32*)S, __builtin_offsetof(struct ss, state_end) / 4);
+        for (u32 i = 0; i < 16; i++) S->pos[i] = ver < 4 ? 0 : m[0x400 + __builtin_offsetof(struct ss, pos) / 4 + i];
         if (ver < 2) S->if9 = S->if7 = 0;
         if (ver < 3) R32(K9 + 0x610) = 0x7FFF;
         // (a FIFO with words in it is not empty: a send FIFO IRQ pending with them came from this program's own reading at
@@ -449,7 +481,7 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         R32(SRAM + 0x28808) = cheats_from(R32(0x023FF880), R32(0x023FF884));        // the cheats' list (sw/cheats/cheat.h started)
     }
 back:
-    for (u32 i = 0; i < 0x520; i += 4) R32(0xFFFF6800 + i) = R32(K7 + i);   // the ARM7's registers, where it can see them
+    regs7();
 
     // ---- the registers back (the order of census's io9.txt), POWCNT1 last
     R8(CTL + 1) = 0x80;
